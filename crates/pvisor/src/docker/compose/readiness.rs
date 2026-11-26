@@ -2,6 +2,8 @@
 use super::*;
 use health::{Healthcheck, State};
 
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Condition {
     #[default]
@@ -196,29 +198,6 @@ impl Project {
         })
     }
 
-    pub(super) fn wait_dependencies(
-        &self,
-        store: &Store,
-        service: &str,
-        deadline: Instant,
-    ) -> anyhow::Result<()> {
-        for (dependency, condition) in self.document.services[service].depends_on.entries() {
-            // Project::up has already started this dependency in topological
-            // order. A fast-exiting process need not remain running for the
-            // dependent to start. This is distinct from --wait readiness.
-            if condition == Condition::Started {
-                continue;
-            }
-            let instances = self.instances(store, std::slice::from_ref(&dependency))?;
-            ensure!(
-                instances.len() == 1,
-                "dependency {dependency} has no unique container"
-            );
-            self.wait_condition(store, &instances[0], condition, deadline)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn wait_ready(
         &self,
         store: &Store,
@@ -243,40 +222,44 @@ impl Project {
         condition: Condition,
         deadline: Instant,
     ) -> anyhow::Result<()> {
-        loop {
-            let current = store.resolve(&instance.id)?;
-            ensure!(
-                current.owner_epoch == instance.owner_epoch
-                    && current.compose.as_ref().map(|member| (
-                        &member.project,
-                        &member.service,
-                        &member.config_hash
-                    )) == instance.compose.as_ref().map(|member| (
-                        &member.project,
-                        &member.service,
-                        &member.config_hash
-                    ))
-                    && (current.generation == instance.generation
-                        || current.restart_count > instance.restart_count),
-                "dependency {} changed Session owner/configuration while waiting",
-                current.name
-            );
-            // Session identity and supervisor ownership remain stable across
-            // automatic Execution retries. Wait for that same owner to converge;
-            // do not confuse backoff with a terminal dependency failure.
-            let retrying = matches!(current.state.as_str(), "starting" | "restarting")
-                || current.state == "exited"
-                    && current.config.restart != RestartPolicy::No
-                    && store.active(&current)?;
-            if retrying {
-                ensure!(
-                    Instant::now() < deadline,
-                    "readiness timeout waiting for {}",
-                    current.name
-                );
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
+        while !self.condition_ready(store, instance, condition, deadline)? {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    pub(super) fn condition_ready(
+        &self,
+        store: &Store,
+        instance: &Instance,
+        condition: Condition,
+        deadline: Instant,
+    ) -> anyhow::Result<bool> {
+        let current = store.resolve(&instance.id)?;
+        ensure!(
+            current.owner_epoch == instance.owner_epoch
+                && current.compose.as_ref().map(|member| (
+                    &member.project,
+                    &member.service,
+                    &member.config_hash
+                )) == instance.compose.as_ref().map(|member| (
+                    &member.project,
+                    &member.service,
+                    &member.config_hash
+                ))
+                && (current.generation == instance.generation
+                    || current.restart_count > instance.restart_count),
+            "dependency {} changed Session owner/configuration while waiting",
+            current.name
+        );
+        // Session identity and supervisor ownership remain stable across
+        // automatic Execution retries. Wait for that same owner to converge;
+        // do not confuse backoff with a terminal dependency failure.
+        let retrying = matches!(current.state.as_str(), "starting" | "restarting")
+            || current.state == "exited"
+                && current.config.restart != RestartPolicy::No
+                && store.active(&current)?;
+        if !retrying {
             if condition == Condition::CompletedSuccessfully {
                 if current.state == "exited" {
                     ensure!(
@@ -285,7 +268,7 @@ impl Project {
                         current.name,
                         current.exit_code
                     );
-                    return Ok(());
+                    return Ok(true);
                 }
             } else {
                 ensure!(
@@ -296,38 +279,32 @@ impl Project {
                     current.exit_code
                 );
                 if condition == Condition::Started {
-                    return Ok(());
+                    return Ok(true);
                 }
                 let status = store
                     .health(&instance.id)?
                     .context("service_healthy requires a healthcheck")?;
-                if status.generation != current.generation {
-                    // Re-observe Session owner/config fences after an automatic
-                    // transition between the state and health observations.
-                    ensure!(
-                        Instant::now() < deadline,
-                        "readiness timeout waiting for {}",
-                        current.name
-                    );
-                    continue;
-                }
-                match status.state {
-                    State::Healthy => return Ok(()),
-                    State::Unhealthy => bail!(
-                        "dependency {} is unhealthy: {}",
-                        current.name,
-                        status.output
-                    ),
-                    State::Starting => {}
+                // Re-observe Session owner/config fences if the supervisor
+                // changed generations between state and health observations.
+                if status.generation == current.generation {
+                    match status.state {
+                        State::Healthy => return Ok(true),
+                        State::Unhealthy => bail!(
+                            "dependency {} is unhealthy: {}",
+                            current.name,
+                            status.output
+                        ),
+                        State::Starting => {}
+                    }
                 }
             }
-            ensure!(
-                Instant::now() < deadline,
-                "readiness timeout waiting for {}",
-                current.name
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
+        ensure!(
+            Instant::now() < deadline,
+            "readiness timeout waiting for {}",
+            current.name
+        );
+        Ok(false)
     }
 }
 

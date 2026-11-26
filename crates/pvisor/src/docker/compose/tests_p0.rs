@@ -1095,6 +1095,81 @@ services:
 }
 
 #[test]
+fn compose_waits_for_the_remaining_dependency_condition() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = store(directory.path());
+    let project = load(
+        directory.path(),
+        r#"
+services:
+  first:
+    image: fixture:latest
+  second:
+    image: fixture:latest
+  app:
+    image: fixture:latest
+    depends_on:
+      first: {condition: service_completed_successfully}
+      second: {condition: service_completed_successfully}
+"#,
+    )
+    .unwrap();
+    let instances = reconcile(&project, &store);
+    let prerequisites = project.start_prerequisites(&instances, true).unwrap();
+    let names: BTreeMap<_, _> = instances
+        .iter()
+        .enumerate()
+        .map(|(index, instance)| (instance.compose.as_ref().unwrap().service.clone(), index))
+        .collect();
+    let mut started: Vec<_> = instances.into_iter().map(Some).collect();
+    let mut first = started[names["first"]].take().unwrap();
+    let mut second = started[names["second"]].take().unwrap();
+    for job in [&mut first, &mut second] {
+        job.generation = uuid();
+        job.owner_epoch = job.generation.clone();
+    }
+    let owner = lease_file(&store.directory(&second.id).join("owner.lock")).unwrap();
+    owner.lock_exclusive().unwrap();
+    second.state = "starting".into();
+    store.save(&second).unwrap();
+    first.state = "exited".into();
+    first.exit_code = Some(0);
+    store.save(&first).unwrap();
+    started[names["first"]] = Some(first.clone());
+    let mut unconfirmed = prerequisites[names["app"]].as_slice();
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    assert!(
+        !project
+            .dependencies_ready(&store, &mut unconfirmed, &started, deadline)
+            .unwrap()
+    );
+    started[names["second"]] = Some(second.clone());
+    assert!(
+        !project
+            .dependencies_ready(&store, &mut unconfirmed, &started, deadline)
+            .unwrap()
+    );
+    assert_eq!(
+        unconfirmed,
+        &[(names["second"], readiness::Condition::CompletedSuccessfully)]
+    );
+
+    first.exit_code = Some(17);
+    store.save(&first).unwrap();
+    drop(owner);
+    second.state = "exited".into();
+    second.exit_code = Some(0);
+    store.save(&second).unwrap();
+    assert!(
+        project
+            .dependencies_ready(&store, &mut unconfirmed, &started, deadline)
+            .unwrap()
+    );
+    assert!(unconfirmed.is_empty());
+}
+
+#[test]
 fn compose_started_dependencies_do_not_require_liveness_but_wait_conditions_do() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());
@@ -1130,26 +1205,30 @@ services:
     // only order startup; Healthy/Completed still consume current observations.
     job.generation = uuid();
     job.owner_epoch = job.generation.clone();
+    let prerequisites = project.start_prerequisites(&instances, true).unwrap();
+    let names: BTreeMap<_, _> = instances
+        .iter()
+        .enumerate()
+        .map(|(index, instance)| (instance.compose.as_ref().unwrap().service.as_str(), index))
+        .collect();
     for code in [0, 17] {
         job.state = "exited".into();
         job.exit_code = Some(code);
         store.save(&job).unwrap();
-        for service in ["short", "started"] {
-            project
-                .wait_dependencies(&store, service, Instant::now())
-                .unwrap();
-        }
-        assert!(
-            project
-                .wait_dependencies(&store, "healthy", Instant::now())
-                .is_err()
-        );
-        assert_eq!(
-            project
-                .wait_dependencies(&store, "completed", Instant::now())
-                .is_ok(),
-            code == 0
-        );
+        let mut started = vec![None; instances.len()];
+        started[names["job"]] = Some(job.clone());
+        let ready = |service: &str| {
+            project.dependencies_ready(
+                &store,
+                &mut prerequisites[names[service]].as_slice(),
+                &started,
+                Instant::now(),
+            )
+        };
+        assert!(ready("short").unwrap());
+        assert!(ready("started").unwrap());
+        assert!(ready("healthy").is_err());
+        assert_eq!(ready("completed").is_ok_and(|value| value), code == 0);
     }
     let mut app = instances
         .into_iter()

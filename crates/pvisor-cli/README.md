@@ -847,8 +847,10 @@ after it starts; a fast-exiting task does not block downstream startup.
 Long mappings additionally support `condition: service_started`,
 `service_healthy`, and `service_completed_successfully`. Health dependencies
 require an effective check; successful completion jobs are not rerun by unchanged
-`up` (explicit `start` can rerun them). Failed health/completion conditions and
-startup errors block downstream startup; already-started services are not rolled back.
+`up` (explicit `start` can rerun them). Independent branches can start while another service waits for a dependency.
+The VM backend starts up to four services at a time and keeps the output in dependency
+order. Failed conditions and startup errors block downstream startup.
+Already-started services remain available.
 
 Place `-f FILE` and `-p/--project-name NAME` **before the subcommand**. One file
 is supported. Omission searches the current directory and parents, preferring

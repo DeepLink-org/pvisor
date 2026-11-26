@@ -6,6 +6,7 @@ mod building;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;
+mod startup;
 #[cfg(test)]
 mod tests_p0;
 pub(super) mod volumes;
@@ -589,7 +590,8 @@ impl Project {
     /// replaced according to options. Builds and replacement admission complete
     /// before any old container is stopped. Mounted volumes survive replacement;
     /// old container writable uppers do not. There is no rollback after removal.
-    /// Dependency order means process startup, not application readiness.
+    /// Independent branches can start concurrently. Dependency conditions
+    /// gate their consumers, and results remain in dependency order.
     /// Failure retains earlier effects and the private project network.
     pub fn up(
         &self,
@@ -615,21 +617,7 @@ impl Project {
         let deadline = Instant::now()
             .checked_add(options.wait_timeout)
             .context("readiness timeout is too large")?;
-        let mut started = vec![];
-        for instance in instances {
-            let service = instance.compose.as_ref().unwrap().service.clone();
-            if options.dependencies {
-                self.wait_dependencies(store, &service, deadline)?;
-            }
-            let completed_job = self.is_completion_job(&service)
-                && instance.state == "exited"
-                && instance.exit_code == Some(0);
-            if instance.state == "running" || completed_job {
-                started.push(instance);
-            } else {
-                started.push(store.start(&instance.id)?);
-            }
-        }
+        let started = self.start_reconciled(store, instances, options.dependencies, deadline)?;
         if options.wait {
             for instance in &started {
                 self.wait_ready(store, instance, deadline)?;
