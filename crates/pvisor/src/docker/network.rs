@@ -158,6 +158,13 @@ impl Store {
     }
 
     pub(super) fn initialize_networks(&self) -> anyhow::Result<()> {
+        // Catalog updates atomically replace the file. Reopening a valid snapshot
+        // does not need to wait for unrelated catalog transactions.
+        if self.network_catalog().is_ok() {
+            return Ok(());
+        }
+
+        // Recheck under the write lock before creating or reporting an error.
         let _guard = self.lock()?;
         match fs::symlink_metadata(self.root.join("networks.json")) {
             Ok(_) => {
@@ -473,6 +480,76 @@ mod tests {
             subnet: cidr.map(str::to_owned),
             gateway: None,
         }
+    }
+
+    #[test]
+    fn initialized_network_catalog_can_reopen_with_catalog_lock_held() {
+        let (_directory, store) = store();
+        let expected = store.networks().unwrap();
+        let held = store.lock().unwrap();
+        let root = store.root.clone();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let opener = std::thread::spawn(move || {
+            send.send(Store::open(root)).unwrap();
+        });
+
+        let reopened = receive.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        opener.join().unwrap();
+        let actual = reopened
+            .expect("an initialized catalog should reopen during unrelated catalog activity")
+            .unwrap()
+            .networks()
+            .unwrap();
+        assert_eq!(
+            actual.iter().map(|network| &network.id).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|network| &network.id)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn concurrent_network_catalog_initialization_keeps_the_same_builtins() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let barrier = std::sync::Barrier::new(4);
+        let networks = std::thread::scope(|scope| {
+            let openers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Store::open(root.clone())
+                            .unwrap()
+                            .networks()
+                            .unwrap()
+                            .into_iter()
+                            .map(|network| (network.name, network.id))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            openers
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            networks[0].keys().map(String::as_str).collect::<Vec<_>>(),
+            ["bridge", "none"]
+        );
+        assert!(networks.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn reopening_rejects_a_corrupted_network_catalog_without_resetting_it() {
+        let (_directory, store) = store();
+        let catalog = store.root.join("networks.json");
+        let invalid = b"invalid network catalog";
+        fs::write(&catalog, invalid).unwrap();
+        assert!(Store::open(store.root.clone()).is_err());
+        assert_eq!(fs::read(&catalog).unwrap(), invalid);
     }
 
     #[test]

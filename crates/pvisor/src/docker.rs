@@ -2474,7 +2474,10 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
             port.host = listener.local_addr()?.port();
             listeners.push((listener, port.guest));
         }
-        if !instance.config.ports.is_empty() || !instance.config.branchable {
+        // Admission and restart already persist the starting generation.
+        // Keep the publication barrier for staged binds and save assigned host ports.
+        if !instance.config.ports.is_empty() || (!instance.config.branchable && !stages.is_empty())
+        {
             let _guard = store.lock()?;
             store.save(instance)?;
         }
