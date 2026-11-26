@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod building;
+mod image_preparation;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;

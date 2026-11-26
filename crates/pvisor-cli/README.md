@@ -969,6 +969,11 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 512 MiB and a 300-second timeout, independently of service VM budgets.
 Build arguments are persisted in local cache records and must not contain secrets.
 
+For projects with multiple missing registry images, Compose can prepare the
+next image while publishing the current Image Pack. Equivalent references
+share one preparation within the project. Image builds and projects with only
+one missing image keep their existing preparation order.
+
 Shell variables override the file directory's `.env` for interpolation.
 Supported expressions are `$NAME`, `${NAME}`, `${NAME:-default}`,
 `${NAME-default}`, `${NAME:?required}`, `${NAME?required}`, and `$$` for a

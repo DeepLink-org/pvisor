@@ -113,6 +113,7 @@ impl Project {
             );
             plans.push((name.clone(), previous));
         }
+        let mut prepared = self.prepare_registry_images(store, &plans, options, progress)?;
         let mut resolved = vec![];
         for (service, previous) in plans {
             let image = if matches!(options.recreate, RecreatePolicy::Never)
@@ -120,6 +121,8 @@ impl Project {
                 && let Some(previous) = &previous
             {
                 previous.image.clone()
+            } else if let Some(image) = prepared.remove(&service) {
+                image
             } else {
                 self.prepare_image(store, &service, options.build, progress)?
             };
