@@ -577,6 +577,13 @@ impl Output {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct PreparedStart {
+    expected: [u8; 32],
+    starting: Instance,
+    file: crate::util::PreparedRunWrite,
+}
+
 /// User-private catalog and storage facade. No VM runs in this object.
 #[derive(Clone)]
 pub struct Store {
@@ -1433,12 +1440,80 @@ impl Store {
         ))
     }
 
+    fn mark_starting(instance: &mut Instance) {
+        instance.generation = uuid();
+        instance.owner_epoch = instance.generation.clone();
+        instance.started_ms = crate::unix_now_ms();
+        instance.state = "starting".into();
+        instance.exit_code = None;
+        instance.restart_count = 0;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn start_snapshot_fingerprint(&self, instance: &Instance) -> anyhow::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let bytes = self.session_record(instance)?.record_bytes()?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prepare_start(&self, selector: &str) -> anyhow::Result<Option<PreparedStart>> {
+        let snapshot = {
+            let _guard = self.lock()?;
+            let instance = self.resolve(selector)?;
+            if matches!(
+                instance.state.as_str(),
+                "running" | "restarting" | "starting"
+            ) || self.active(&instance)?
+                || instance
+                    .compose
+                    .as_ref()
+                    .is_some_and(|member| member.replaces.is_some())
+            {
+                return Ok(None);
+            }
+            instance
+        };
+        let expected = self.start_snapshot_fingerprint(&snapshot)?;
+        let mut starting = snapshot;
+        Self::mark_starting(&mut starting);
+        let file = self.session_record(&starting)?.prepare_write()?;
+        Ok(Some(PreparedStart {
+            expected,
+            starting,
+            file,
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn commit_prepared_start(
+        &self,
+        instance: &mut Instance,
+        prepared: PreparedStart,
+    ) -> anyhow::Result<bool> {
+        let matches = self
+            .start_snapshot_fingerprint(instance)
+            .is_ok_and(|snapshot| snapshot == prepared.expected);
+        if !matches {
+            return Ok(false);
+        }
+        prepared.file.commit()?;
+        *instance = prepared.starting;
+        Ok(true)
+    }
+
     fn start_generation(
         &self,
         selector: &str,
         attach: bool,
     ) -> anyhow::Result<(Instance, Option<Output>)> {
         let deadline = StartupDeadline::from_env()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut prepared = if attach {
+            None
+        } else {
+            self.prepare_start(selector).ok().flatten()
+        };
         let mut instance;
         let mut output = None;
         {
@@ -1480,13 +1555,17 @@ impl Store {
                     output = Some(self.output(&instance)?);
                 }
                 deadline.check()?;
-                instance.generation = uuid();
-                instance.owner_epoch = instance.generation.clone();
-                instance.started_ms = crate::unix_now_ms();
-                instance.state = "starting".into();
-                instance.exit_code = None;
-                instance.restart_count = 0;
-                self.save(&instance)?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let committed = match prepared.take() {
+                    Some(prepared) => self.commit_prepared_start(&mut instance, prepared)?,
+                    None => false,
+                };
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let committed = false;
+                if !committed {
+                    Self::mark_starting(&mut instance);
+                    self.save(&instance)?;
+                }
                 let spawn = self.spawn_owner(&instance, owner_lease, None, None);
                 if let Err(error) = spawn {
                     let error = match staging::failed_admission(self, &instance) {
@@ -2518,6 +2597,18 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
         } else {
             None
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut prepared_ordinary = if ram.is_none() {
+            // The owner can sync the running record while its runner boots.
+            let mut running = instance.clone();
+            running.state = "running".into();
+            store
+                .session_record(&running)
+                .and_then(|record| record.prepare_write())
+                .ok()
+        } else {
+            None
+        };
         let mut health = None;
         loop {
             publications.check()?;
@@ -2555,6 +2646,13 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                     None
                 } else {
                     let guard = store.lock()?;
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    if let Some(prepared) = prepared_ordinary.take() {
+                        prepared.commit()?;
+                    } else {
+                        store.save(instance)?;
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                     store.save(instance)?;
                     Some(guard)
                 };
@@ -3189,6 +3287,26 @@ pub use pvisor_guest::api::{
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prepared_start_cannot_replace_changed_instance_state() {
+        let (_directory, store, _) = fixture();
+        let original = store.create(request()).unwrap();
+        let prepared = store.prepare_start(&original.id).unwrap().unwrap();
+
+        let _catalog = store.lock().unwrap();
+        let mut changed = store.resolve(&original.id).unwrap();
+        changed.name = "changed-in-catalog".into();
+        store.save(&changed).unwrap();
+        assert!(!store.commit_prepared_start(&mut changed, prepared).unwrap());
+
+        let observed = store.resolve(&original.id).unwrap();
+        assert_eq!(observed.name, "changed-in-catalog");
+        assert_eq!(observed.state, "created");
+        assert_eq!(observed.generation, original.generation);
+    }
+
     use super::*;
 
     #[test]

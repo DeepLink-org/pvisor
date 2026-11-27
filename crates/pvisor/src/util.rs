@@ -183,6 +183,61 @@ pub(crate) fn write_run_bytes(
     })
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct PreparedRunWrite {
+    write: pvisor_journal::api::PreparedAtomicWrite,
+    run_id: String,
+    object: &'static str,
+    #[cfg(test)]
+    path: std::path::PathBuf,
+    #[cfg(test)]
+    body: Vec<u8>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl PreparedRunWrite {
+    pub(crate) fn commit(self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        publication_fault::check(&self.path, &self.body, false)?;
+        let mut published = false;
+        let result = self.write.commit_observed(|phase, elapsed, success| {
+            published |= phase == "rename" && success;
+            persistence_log(&self.run_id, self.object, phase, elapsed, success);
+        });
+        result.map_err(|source| source.context(PublicationError { published }))?;
+        #[cfg(test)]
+        publication_fault::check(&self.path, &self.body, true)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn prepare_run_bytes(
+    path: &Path,
+    body: Vec<u8>,
+    run_id: &str,
+    object: &'static str,
+) -> anyhow::Result<PreparedRunWrite> {
+    let write = Persistence::prepare_atomic_write_observed(
+        path,
+        &body,
+        0o600,
+        |phase, elapsed, success| {
+            persistence_log(run_id, object, phase, elapsed, success);
+        },
+    )
+    .map_err(|source| source.context(PublicationError { published: false }))?;
+    Ok(PreparedRunWrite {
+        write,
+        run_id: run_id.to_owned(),
+        object,
+        #[cfg(test)]
+        path: path.to_owned(),
+        #[cfg(test)]
+        body,
+    })
+}
+
 fn startup_logging_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("PVISOR_STARTUP_TIMING").as_deref() == Ok("1"))
@@ -266,6 +321,33 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prepared_run_write_preserves_publication_failure_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        for published in [false, true] {
+            let old = br#"{"state":"running"}"#;
+            let new = br#"{"state":"completed"}"#;
+            std::fs::write(&path, old).unwrap();
+            let fault = publication_fault::Guard::install(path.clone(), published);
+            let prepared = prepare_run_bytes(&path, new.to_vec(), "fixture", "session").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), old);
+            let error = prepared.commit().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<PublicationError>().unwrap().published,
+                published
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                if published { &new[..] } else { &old[..] }
+            );
+            assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+            drop(fault);
+        }
+    }
+
     use super::*;
     use rstest::rstest;
     use std::os::unix::fs::PermissionsExt;

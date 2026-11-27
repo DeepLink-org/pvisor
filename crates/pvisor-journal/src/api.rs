@@ -182,6 +182,8 @@ pub trait TraceProducer {
 /// Stateless marker for Unix durable-file operations; import DurableFiles.
 pub struct Persistence;
 
+pub use crate::persistence::PreparedAtomicWrite;
+
 /// Synchronous Unix filesystem barriers. Errors propagate without claiming
 /// rollback, unsupported barriers never silently downgrade to volatile writes.
 pub trait DurableFiles {

@@ -288,6 +288,16 @@ impl<Profile: Serialize> Session<Profile> {
         Ok(body)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn prepare_write(&self) -> anyhow::Result<crate::util::PreparedRunWrite> {
+        crate::util::prepare_run_bytes(
+            &self.root.join(super::super::session_execution::STATE),
+            self.record_bytes()?,
+            &self.run_id,
+            "session",
+        )
+    }
+
     pub(crate) fn write(&self) -> anyhow::Result<()> {
         let body = self.record_bytes()?;
         crate::util::write_run_bytes(

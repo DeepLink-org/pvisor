@@ -32,37 +32,114 @@ impl DurableFiles for Persistence {
     }
 }
 
-fn atomic_write_using(
+type Timing = (&'static str, std::time::Duration, bool);
+
+/// A synced temporary file waiting to replace its destination atomically.
+/// Dropping the preparation clears the unpublished temporary file.
+pub struct PreparedAtomicWrite {
+    parent: std::path::PathBuf,
+    path: std::path::PathBuf,
+    temporary: std::path::PathBuf,
+    owns_temporary: bool,
+}
+
+impl Drop for PreparedAtomicWrite {
+    fn drop(&mut self) {
+        if self.owns_temporary {
+            let _ = std::fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+impl PreparedAtomicWrite {
+    /// Replace the destination, sync the parent, and report attempted phases.
+    pub fn commit_observed(
+        self,
+        mut observe: impl FnMut(&'static str, std::time::Duration, bool),
+    ) -> anyhow::Result<()> {
+        let mut timings = Vec::with_capacity(2);
+        let result = self.commit_using(&mut timings, &mut |_| Ok(()));
+        for (phase, elapsed, success) in timings {
+            observe(phase, elapsed, success);
+        }
+        result
+    }
+
+    fn commit_using(
+        mut self,
+        timings: &mut Vec<Timing>,
+        before: &mut impl FnMut(&'static str) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
+        write_step(timings, before, "rename", || {
+            std::fs::rename(&self.temporary, &self.path).with_context(|| {
+                format!(
+                    "replace {} with {}",
+                    self.path.display(),
+                    self.temporary.display()
+                )
+            })
+        })?;
+        self.owns_temporary = false;
+        write_step(timings, before, "directory_sync", || {
+            Persistence::sync_directory(&self.parent)
+        })
+    }
+}
+
+impl Persistence {
+    /// Stage and sync a replacement in an existing parent, keeping the destination
+    /// visible until the returned file is committed.
+    pub fn prepare_atomic_write_observed(
+        path: &Path,
+        contents: &[u8],
+        mode: u32,
+        mut observe: impl FnMut(&'static str, std::time::Duration, bool),
+    ) -> anyhow::Result<PreparedAtomicWrite> {
+        let mut timings = Vec::with_capacity(4);
+        let result =
+            prepare_atomic_write_using(path, contents, mode, false, &mut timings, &mut |_| Ok(()));
+        for (phase, elapsed, success) in timings {
+            observe(phase, elapsed, success);
+        }
+        result
+    }
+}
+
+fn write_step<T>(
+    timings: &mut Vec<Timing>,
+    before: &mut impl FnMut(&'static str) -> std::io::Result<()>,
+    phase: &'static str,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let start = std::time::Instant::now();
+    let result = before(phase)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| operation());
+    timings.push((phase, start.elapsed(), result.is_ok()));
+    result
+}
+
+fn prepare_atomic_write_using(
     path: &Path,
     contents: &[u8],
     mode: u32,
-    mut observe: impl FnMut(&'static str, std::time::Duration, bool),
-    mut before: impl FnMut(&'static str) -> std::io::Result<()>,
-) -> anyhow::Result<()> {
+    create_parent: bool,
+    timings: &mut Vec<Timing>,
+    before: &mut impl FnMut(&'static str) -> std::io::Result<()>,
+) -> anyhow::Result<PreparedAtomicWrite> {
     use std::fs;
     use std::time::Instant;
-    let mut timings = Vec::with_capacity(6);
-    macro_rules! step {
-        ($phase:literal, $operation:expr) => {{
-            let start = Instant::now();
-            let result = before($phase)
-                .map_err(anyhow::Error::from)
-                .and_then(|()| $operation);
-            timings.push(($phase, start.elapsed(), result.is_ok()));
-            result?
-        }};
-    }
-    let result = (|| -> anyhow::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
-        // A bare filename has an empty Path parent, which denotes cwd but
-        // cannot itself be opened for a directory durability barrier.
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
+    // An empty parent denotes cwd but is not a path for the durability barrier.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if create_parent {
         let start = Instant::now();
         let mut directory_sync = std::time::Duration::ZERO;
         let prepared = create_dir_all_durable_using(parent, |directory| {
@@ -78,44 +155,44 @@ fn atomic_write_using(
         ));
         timings.push(("directory_prepare_sync", directory_sync, prepared.is_ok()));
         prepared?;
-        // Do not amplify a valid destination basename past NAME_MAX.
-        let temporary = parent.join(format!(".pvisor.{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> anyhow::Result<()> {
-            let file = step!(
-                "file_write",
-                (|| -> anyhow::Result<_> {
-                    let mut file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&temporary)
-                        .with_context(|| {
-                            format!("create temporary file {}", temporary.display())
-                        })?;
-                    file.set_permissions(fs::Permissions::from_mode(mode))?;
-                    file.write_all(contents)?;
-                    Ok(file)
-                })()
-            );
-            step!(
-                "file_sync",
-                file.sync_all()
-                    .with_context(|| format!("sync temporary file {}", temporary.display()))
-            );
-            step!(
-                "rename",
-                fs::rename(&temporary, path).with_context(|| format!(
-                    "replace {} with {}",
-                    path.display(),
-                    temporary.display()
-                ))
-            );
-            step!("directory_sync", Persistence::sync_directory(parent));
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+    }
+
+    let mut staged = PreparedAtomicWrite {
+        parent: parent.to_owned(),
+        path: path.to_owned(),
+        // Keep the temporary basename independent of the destination's length.
+        temporary: parent.join(format!(".pvisor.{}.tmp", uuid::Uuid::new_v4())),
+        owns_temporary: false,
+    };
+    let file = write_step(timings, before, "file_write", || {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staged.temporary)
+            .with_context(|| format!("create temporary file {}", staged.temporary.display()))?;
+        staged.owns_temporary = true;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(contents)?;
+        Ok(file)
+    })?;
+    write_step(timings, before, "file_sync", || {
+        file.sync_all()
+            .with_context(|| format!("sync temporary file {}", staged.temporary.display()))
+    })?;
+    Ok(staged)
+}
+
+fn atomic_write_using(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    mut observe: impl FnMut(&'static str, std::time::Duration, bool),
+    mut before: impl FnMut(&'static str) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let mut timings = Vec::with_capacity(6);
+    let result = (|| {
+        prepare_atomic_write_using(path, contents, mode, true, &mut timings, &mut before)?
+            .commit_using(&mut timings, &mut before)
     })();
     for (phase, elapsed, success) in timings {
         observe(phase, elapsed, success);
@@ -158,6 +235,48 @@ fn create_dir_all_durable_using(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn staged_write_preserves_visible_state_until_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("record");
+        std::fs::write(&path, b"old").unwrap();
+        let mut steps = Vec::new();
+        let staged =
+            Persistence::prepare_atomic_write_observed(&path, b"new", 0o600, |name, _, done| {
+                steps.push((name, done))
+            })
+            .unwrap();
+        assert_eq!(steps, [("file_write", true), ("file_sync", true)]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        staged
+            .commit_observed(|name, _, done| steps.push((name, done)))
+            .unwrap();
+        assert_eq!(steps[2..], [("rename", true), ("directory_sync", true)]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+        let discarded =
+            Persistence::prepare_atomic_write_observed(&path, b"discarded", 0o600, |_, _, _| {})
+                .unwrap();
+        drop(discarded);
+        assert_eq!(root.path().read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn abandoned_parent_is_not_recreated_during_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("removed");
+        let result = Persistence::prepare_atomic_write_observed(
+            &parent.join("record"),
+            b"new",
+            0o600,
+            |_, _, _| {},
+        );
+        assert!(result.is_err());
+        assert!(!parent.exists());
+    }
+
     use super::*;
     #[test]
     fn atomic_publication_faults_preserve_old_or_complete_new_bytes() {
