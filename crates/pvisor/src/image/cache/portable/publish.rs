@@ -198,7 +198,7 @@ impl PortableCache {
         })?;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let mut contents: BTreeMap<String, SourceContent> = BTreeMap::new();
-        let mut objects = BTreeMap::new();
+        let mut source_chunks = aggregate::SourceChunks::open(staging.path())?;
         let mut inodes = HashMap::new();
         let mut links = HashMap::new();
         let mut totals = ImageTotals::default();
@@ -267,9 +267,7 @@ impl PortableCache {
                         .context("source changed during publication")?;
                     hash_file.update(&bytes);
                     let digest = hash(&bytes);
-                    if objects.insert(digest.clone(), len as u32).is_none() {
-                        std::fs::write(staging.path().join(&digest[7..]), &bytes)?;
-                    }
+                    source_chunks.insert(digest.clone(), &bytes)?;
                     chunks.push((digest, len as u32));
                     remaining -= len as u64;
                 }
@@ -341,7 +339,16 @@ impl PortableCache {
             }
             entry.content = content_digest;
         }
-        let plan = aggregate::plan(&entries, &contents, staging.path(), packing)?;
+        let recipes = matches!(&self.storage, Storage::Pool(_));
+        let plan = aggregate::plan(
+            &entries,
+            &contents,
+            staging.path(),
+            &source_chunks,
+            packing,
+            recipes,
+        )?;
+        drop(source_chunks);
         let mut metadata = binary::encode(&entries, &contents, &plan)?;
         let largest = plan.objects.values().copied().max().unwrap_or(1) as usize;
         let worker_limit = worker_limit.min(MAX_OBJECT / largest);
@@ -430,6 +437,7 @@ impl PortableCache {
                 == Some(OsStr::new("1"));
         let directories = std::sync::Mutex::new(std::collections::BTreeSet::new());
         let uploads = plan.uploads.into_iter().collect::<Vec<_>>();
+        let frame_data = plan.frame_data.as_ref();
         let publication_started = batch_directories.then(std::time::Instant::now);
         std::thread::scope(|scope| {
             let workers = (0..uploads.len().min(worker_limit))
@@ -437,8 +445,8 @@ impl PortableCache {
                     let uploads = &uploads;
                     let directories = &directories;
                     scope.spawn(move || -> anyhow::Result<()> {
-                        for (key, path) in uploads.iter().skip(worker).step_by(worker_limit) {
-                            let bytes = std::fs::read(path)?;
+                        for (key, upload) in uploads.iter().skip(worker).step_by(worker_limit) {
+                            let bytes = upload.read(frame_data)?;
                             if batch_directories {
                                 let Storage::Pool(pool) = &self.storage else { unreachable!() };
                                 let expected_len = bytes.len();
@@ -461,6 +469,7 @@ impl PortableCache {
             }
             Ok::<_, anyhow::Error>(())
         })?;
+        drop(plan.frame_data);
         if batch_directories {
             let upload_seconds = publication_started.unwrap().elapsed().as_secs_f64();
             let sync_started = std::time::Instant::now();
