@@ -217,12 +217,12 @@ impl Store {
     /// starts a successor; failure after stop leaves the container stopped.
     pub fn restart(&self, selector: &str, timeout: Option<Duration>) -> anyhow::Result<Instance> {
         let instance = self.resolve(selector)?;
-        self.stop(
+        self.stop_recorded(
             &instance.id,
             timeout.unwrap_or(Duration::from_millis(instance.config.stop_timeout_ms)),
             None,
         )?;
-        self.start(&instance.id)
+        self.start_by_id(&instance.id)
     }
 
     /// Wait for the generation selected at call admission, not a later restart.

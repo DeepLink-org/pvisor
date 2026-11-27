@@ -644,7 +644,7 @@ impl Project {
                 let instance = if instance.state == "running" {
                     instance
                 } else {
-                    store.start(&instance.id)?
+                    store.start_by_id(&instance.id)?
                 };
                 ensure!(
                     instance.state != "exited" || instance.exit_code == Some(0),

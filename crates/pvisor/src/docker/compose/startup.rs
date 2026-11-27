@@ -66,7 +66,7 @@ impl Project {
                         remaining -= 1;
                     } else {
                         let job = thread::Builder::new()
-                            .spawn_scoped(scope, move || store.start(&instance.id))
+                            .spawn_scoped(scope, move || store.start_by_id(&instance.id))
                             .context("start Compose service worker")?;
                         in_flight.push((index, job));
                     }

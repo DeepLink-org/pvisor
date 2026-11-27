@@ -700,7 +700,7 @@ impl Store {
             .collect::<anyhow::Result<Vec<_>>>()?;
         {
             let _guard = self.lock_for_start(deadline)?;
-            let current = self.resolve(&source.id)?;
+            let current = self.resolve_id(&source.id)?;
             ensure!(
                 current.generation == source.generation && current.state == "running",
                 "source generation changed"

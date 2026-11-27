@@ -787,37 +787,42 @@ impl Store {
                 .path()
                 .join(crate::runtime::session_execution::STATE)
                 .is_file()
+                && let Some(instance) = self.project_instance(&id)?
             {
-                // Unlocked startup observers may scan while another owner
-                // auto-removes its own record. Only disappearance is benign;
-                // malformed records and other I/O failures remain errors.
-                let Some(mut instance) = self.load_instance::<CachedImage>(&id)? else {
-                    continue;
-                };
-                ensure!(
-                    instance.schema == 1 && valid_container_id(&instance.id),
-                    "unknown container record"
-                );
-                if (matches!(instance.state.as_str(), "running" | "restarting")
-                    || instance.state == "starting"
-                        && crate::unix_now_ms().saturating_sub(instance.started_ms) > 30_000)
-                    && !self.active(&instance)?
-                {
-                    instance.state = "exited".into();
-                    // An unlocked observer can read the old running projection
-                    // just before orderly completion releases the owner lease.
-                    // Prefer that generation's committed receipt to a crash guess.
-                    instance.exit_code = Some(
-                        self.completion(&instance)?
-                            .map_or(137, |completion| completion.code),
-                    );
-                }
                 instances.push(instance);
             }
         }
         instances.sort_by_key(|i| std::cmp::Reverse(i.created_ms));
         Ok(instances)
     }
+    fn project_instance(&self, id: &str) -> anyhow::Result<Option<Instance>> {
+        // Unlocked startup observers may scan while another owner
+        // auto-removes its own record. Only disappearance is benign;
+        // malformed records and other I/O failures remain errors.
+        let Some(mut instance) = self.load_instance::<CachedImage>(id)? else {
+            return Ok(None);
+        };
+        ensure!(
+            instance.schema == 1 && valid_container_id(&instance.id),
+            "unknown container record"
+        );
+        if (matches!(instance.state.as_str(), "running" | "restarting")
+            || instance.state == "starting"
+                && crate::unix_now_ms().saturating_sub(instance.started_ms) > 30_000)
+            && !self.active(&instance)?
+        {
+            instance.state = "exited".into();
+            // An unlocked observer can read the old running projection
+            // just before orderly completion releases the owner lease.
+            // Prefer that generation's committed receipt to a crash guess.
+            instance.exit_code = Some(
+                self.completion(&instance)?
+                    .map_or(137, |completion| completion.code),
+            );
+        }
+        Ok(Some(instance))
+    }
+
     fn active(&self, instance: &Instance) -> anyhow::Result<bool> {
         if !self.directory(&instance.id).exists() {
             return Ok(false);
@@ -1425,7 +1430,12 @@ impl Store {
     /// An active automatic restart returns its current restarting projection
     /// without launching a second owner; readiness still needs observation.
     pub fn start(&self, selector: &str) -> anyhow::Result<Instance> {
-        self.start_generation(selector, false)
+        self.start_generation(|| self.resolve(selector), false)
+            .map(|(instance, _)| instance)
+    }
+
+    fn start_by_id(&self, id: &str) -> anyhow::Result<Instance> {
+        self.start_generation(|| self.resolve_id(id), false)
             .map(|(instance, _)| instance)
     }
 
@@ -1433,7 +1443,7 @@ impl Store {
     /// Reject active or starting containers without attaching or starting again.
     /// Keep both log descriptors open across fast exit and automatic removal.
     pub fn start_attached(&self, selector: &str) -> anyhow::Result<(Instance, Output)> {
-        let (instance, output) = self.start_generation(selector, true)?;
+        let (instance, output) = self.start_generation(|| self.resolve(selector), true)?;
         Ok((
             instance,
             output.context("attached start did not open logs")?,
@@ -1457,10 +1467,13 @@ impl Store {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn prepare_start(&self, selector: &str) -> anyhow::Result<Option<PreparedStart>> {
+    fn prepare_start(
+        &self,
+        resolve: &impl Fn() -> anyhow::Result<Instance>,
+    ) -> anyhow::Result<Option<PreparedStart>> {
         let snapshot = {
             let _guard = self.lock()?;
-            let instance = self.resolve(selector)?;
+            let instance = resolve()?;
             if matches!(
                 instance.state.as_str(),
                 "running" | "restarting" | "starting"
@@ -1504,7 +1517,7 @@ impl Store {
 
     fn start_generation(
         &self,
-        selector: &str,
+        resolve: impl Fn() -> anyhow::Result<Instance>,
         attach: bool,
     ) -> anyhow::Result<(Instance, Option<Output>)> {
         let deadline = StartupDeadline::from_env()?;
@@ -1512,13 +1525,13 @@ impl Store {
         let mut prepared = if attach {
             None
         } else {
-            self.prepare_start(selector).ok().flatten()
+            self.prepare_start(&resolve).ok().flatten()
         };
         let mut instance;
         let mut output = None;
         {
             let _guard = self.lock_for_start(deadline)?;
-            instance = self.resolve(selector)?;
+            instance = resolve()?;
             ensure!(
                 instance
                     .compose
@@ -1869,7 +1882,15 @@ impl Store {
     }
 
     fn find_id(&self, id: &str) -> anyhow::Result<Option<Instance>> {
-        Ok(self.all()?.into_iter().find(|instance| instance.id == id))
+        ensure!(valid_container_id(id), "invalid container ID");
+        self.project_instance(id)
+    }
+
+    // Internal operations already bound to a record must keep that identity
+    // even if another container later takes its name or matches its ID.
+    fn resolve_id(&self, id: &str) -> anyhow::Result<Instance> {
+        self.find_id(id)?
+            .with_context(|| format!("No such container: {id}"))
     }
 
     fn stop_recorded(
@@ -2369,7 +2390,7 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
         )?;
         return Ok(true);
     }
-    let instance = store.resolve(args[3].to_str().context("invalid ID")?)?;
+    let instance = store.resolve_id(args[3].to_str().context("invalid ID")?)?;
     ensure!(
         instance.generation == args[4].to_str().context("invalid generation")?,
         "stale container generation"
@@ -2518,7 +2539,7 @@ fn owner(store: &Store, mut instance: Instance) -> anyhow::Result<()> {
     validate_owner_lease(&lock, &directory.join("owner.lock"))?;
     {
         let _guard = store.lock()?;
-        let current = store.resolve(&instance.id)?;
+        let current = store.resolve_id(&instance.id)?;
         ensure!(
             current.generation == instance.generation && current.state == "starting",
             "stale owner admission"
@@ -3293,7 +3314,10 @@ mod tests {
     fn prepared_start_cannot_replace_changed_instance_state() {
         let (_directory, store, _) = fixture();
         let original = store.create(request()).unwrap();
-        let prepared = store.prepare_start(&original.id).unwrap().unwrap();
+        let prepared = store
+            .prepare_start(&|| store.resolve(&original.id))
+            .unwrap()
+            .unwrap();
 
         let _catalog = store.lock().unwrap();
         let mut changed = store.resolve(&original.id).unwrap();
@@ -4915,6 +4939,41 @@ mod tests {
         assert_eq!(completed.exit_code, Some(17));
         assert!(!store.directory(&instance.id).join("owner.lock").exists());
     }
+    #[test]
+    fn docker_internal_identity_is_never_rebound_to_a_user_selector() {
+        let (_temporary, store, _) = fixture();
+        let original = store.create(request()).unwrap();
+        store.remove(&original.id, false).unwrap();
+        let mut config = request();
+        config.name = Some(original.id.clone());
+        let replacement = store.create(config).unwrap();
+
+        assert_eq!(store.resolve(&original.id).unwrap().id, replacement.id);
+        assert!(store.find_id(&original.id).unwrap().is_none());
+        assert!(store.start_by_id(&original.id).is_err());
+        assert_eq!(store.resolve_id(&replacement.id).unwrap().state, "created");
+    }
+
+    #[test]
+    fn docker_internal_identity_validates_the_selected_record() {
+        let (_temporary, store, _) = fixture();
+        let healthy = store.create(request()).unwrap();
+        let mut config = request();
+        config.name = Some("corrupt".into());
+        let corrupt = store.create(config).unwrap();
+        fs::write(
+            store
+                .directory(&corrupt.id)
+                .join(crate::runtime::session_execution::STATE),
+            b"{invalid",
+        )
+        .unwrap();
+
+        assert_eq!(store.resolve_id(&healthy.id).unwrap().id, healthy.id);
+        assert!(store.resolve_id(&corrupt.id).is_err());
+        assert!(store.resolve(&healthy.id).is_err());
+    }
+
     #[test]
     fn docker_resolve_survives_concurrent_removal_of_other_records() {
         let (_temporary, store, _) = fixture();

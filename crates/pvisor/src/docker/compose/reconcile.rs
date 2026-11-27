@@ -226,7 +226,7 @@ impl Project {
         for (plan, instance) in prepared {
             if plan.replace {
                 let previous = plan.previous.as_ref().unwrap();
-                store.stop(
+                store.stop_recorded(
                     &previous.id,
                     options
                         .timeout
@@ -249,11 +249,8 @@ impl Project {
         service: &str,
     ) -> anyhow::Result<Instance> {
         let _guard = store.lock()?;
-        let previous = store
-            .all()?
-            .into_iter()
-            .find(|instance| instance.id == previous_id);
-        let mut candidate = store.resolve(candidate)?;
+        let previous = store.find_id(previous_id)?;
+        let mut candidate = store.resolve_id(candidate)?;
         if let Some(previous) = &previous {
             ensure!(
                 previous

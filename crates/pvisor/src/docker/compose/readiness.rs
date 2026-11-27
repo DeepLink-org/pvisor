@@ -235,7 +235,7 @@ impl Project {
         condition: Condition,
         deadline: Instant,
     ) -> anyhow::Result<bool> {
-        let current = store.resolve(&instance.id)?;
+        let current = store.resolve_id(&instance.id)?;
         ensure!(
             current.owner_epoch == instance.owner_epoch
                 && current.compose.as_ref().map(|member| (

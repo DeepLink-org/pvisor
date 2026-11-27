@@ -262,7 +262,7 @@ impl Monitor {
                     };
                     update(&mut status, &config, check_started, code, output);
                     let _guard = store.lock()?;
-                    let current = store.resolve(&instance.id)?;
+                    let current = store.resolve_id(&instance.id)?;
                     ensure!(
                         current.generation == instance.generation && current.state == "running",
                         "health owner lost its container generation"
