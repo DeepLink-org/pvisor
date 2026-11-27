@@ -1,4 +1,5 @@
 //! Admission-first replacement of project services; never infer ownership by name.
+use super::super::PreparedCreate;
 use super::*;
 
 struct Plan {
@@ -8,6 +9,11 @@ struct Plan {
     image: Image,
     replace: bool,
     healthcheck: Option<health::Healthcheck>,
+}
+
+enum PreparedMember {
+    Existing(Instance),
+    New(PreparedCreate),
 }
 
 impl Project {
@@ -187,40 +193,30 @@ impl Project {
         let mut prepared = vec![];
         // Admit every candidate before stopping any previous service. Failure
         // retains pending members for retry/down; no old workload is removed.
-        for plan in resolved {
-            if !plan.replace
-                && let Some(previous) = plan.previous.clone()
-            {
-                prepared.push((plan, previous));
-                continue;
-            }
-            let mut config = self.create_request(&plan.service, store, &plan.image)?;
-            config.healthcheck = plan.healthcheck.clone();
-            if let Some(previous) = &plan.previous {
-                config.name = Some(format!("compose-pending-{}", uuid()));
-                for mount in &previous.config.mounts {
-                    if mount
-                        .volume
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with("anonymous:"))
-                        && !config.mounts.iter().any(|new| new.target == mount.target)
-                    {
-                        config.mounts.push(mount.clone());
+        let mut plans = resolved.into_iter();
+        while let Some(first) = plans.next() {
+            // Prepare at most two requests outside the lock. Admit them in
+            // order so a later error keeps any earlier published Session.
+            let pair = [Some(first), plans.next()].map(|plan| {
+                plan.map(|plan| {
+                    let request = self.prepare_member(store, &plan);
+                    (plan, request)
+                })
+            });
+            let mut admission = None;
+            for (plan, request) in pair.into_iter().flatten() {
+                let instance = match request? {
+                    PreparedMember::Existing(instance) => instance,
+                    PreparedMember::New(request) => {
+                        let guard = match &mut admission {
+                            Some(guard) => guard,
+                            None => admission.insert(store.begin_creation()?),
+                        };
+                        guard.admit(request)?
                     }
-                }
+                };
+                prepared.push((plan, instance));
             }
-            let instance = store.create_pinned_member(
-                config,
-                progress,
-                Some(Membership {
-                    project: self.name.clone(),
-                    service: plan.service.clone(),
-                    config_hash: plan.hash.clone(),
-                    replaces: plan.previous.as_ref().map(|old| old.id.clone()),
-                }),
-                Some(plan.image.clone()),
-            )?;
-            prepared.push((plan, instance));
         }
         let mut ready = vec![];
         for (plan, instance) in prepared {
@@ -239,6 +235,38 @@ impl Project {
             }
         }
         Ok(ready)
+    }
+
+    fn prepare_member(&self, store: &Store, plan: &Plan) -> anyhow::Result<PreparedMember> {
+        if !plan.replace
+            && let Some(previous) = &plan.previous
+        {
+            return Ok(PreparedMember::Existing(previous.clone()));
+        }
+        let mut config = self.create_request(&plan.service, store, &plan.image)?;
+        config.healthcheck = plan.healthcheck.clone();
+        if let Some(previous) = &plan.previous {
+            config.name = Some(format!("compose-pending-{}", uuid()));
+            for mount in &previous.config.mounts {
+                if mount
+                    .volume
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("anonymous:"))
+                    && !config.mounts.iter().any(|new| new.target == mount.target)
+                {
+                    config.mounts.push(mount.clone());
+                }
+            }
+        }
+        let membership = Membership {
+            project: self.name.clone(),
+            service: plan.service.clone(),
+            config_hash: plan.hash.clone(),
+            replaces: plan.previous.as_ref().map(|old| old.id.clone()),
+        };
+        let prepared =
+            store.prepare_create(config, Some(membership), |_| Ok(plan.image.clone()))?;
+        Ok(PreparedMember::New(prepared))
     }
 
     fn promote(

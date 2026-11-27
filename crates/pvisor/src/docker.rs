@@ -584,6 +584,26 @@ struct PreparedStart {
     file: crate::util::PreparedRunWrite,
 }
 
+struct PreparedCreate {
+    config: Create,
+    membership: Option<compose::Membership>,
+    image: Image,
+    argv: Vec<String>,
+    cwd: PathBuf,
+}
+
+struct CreateAdmission<'a> {
+    store: &'a Store,
+    _guard: File,
+    members: Option<Vec<Instance>>,
+}
+
+impl CreateAdmission<'_> {
+    fn admit(&mut self, request: PreparedCreate) -> anyhow::Result<Instance> {
+        self.store.admit_create(request, &mut self.members)
+    }
+}
+
 /// User-private catalog and storage facade. No VM runs in this object.
 #[derive(Clone)]
 pub struct Store {
@@ -1129,10 +1149,28 @@ impl Store {
 
     fn create_resolving(
         &self,
-        mut config: Create,
+        config: Create,
         membership: Option<compose::Membership>,
         resolve: impl FnOnce(&str) -> anyhow::Result<Image>,
     ) -> anyhow::Result<Instance> {
+        let prepared = self.prepare_create(config, membership, resolve)?;
+        self.begin_creation()?.admit(prepared)
+    }
+
+    fn begin_creation(&self) -> anyhow::Result<CreateAdmission<'_>> {
+        Ok(CreateAdmission {
+            store: self,
+            _guard: self.lock()?,
+            members: None,
+        })
+    }
+
+    fn prepare_create(
+        &self,
+        mut config: Create,
+        membership: Option<compose::Membership>,
+        resolve: impl FnOnce(&str) -> anyhow::Result<Image>,
+    ) -> anyhow::Result<PreparedCreate> {
         lifecycle::validate(&config)?;
         managed::validate_config(&config)?;
         staging::validate_mounts(&mut config)?;
@@ -1299,7 +1337,27 @@ impl Store {
                 "peer networking conflicts with --network none"
             );
         }
-        let _guard = self.lock()?;
+        Ok(PreparedCreate {
+            config,
+            membership,
+            image,
+            argv,
+            cwd,
+        })
+    }
+
+    fn admit_create(
+        &self,
+        request: PreparedCreate,
+        snapshot: &mut Option<Vec<Instance>>,
+    ) -> anyhow::Result<Instance> {
+        let PreparedCreate {
+            mut config,
+            membership,
+            image,
+            argv,
+            cwd,
+        } = request;
         // Volume removal uses this same lock. A mount resolved before admission
         // must not publish a stale reference after a concurrent down -v.
         for mount in &config.mounts {
@@ -1321,17 +1379,23 @@ impl Store {
             .name
             .clone()
             .unwrap_or_else(|| format!("pvisor_{}", &id[..12]));
+        let members = match snapshot {
+            Some(members) => members,
+            None => snapshot.insert(self.all()?),
+        };
         ensure!(
-            !self.all()?.iter().any(|i| i.name == name),
+            !members.iter().any(|i| i.name == name),
             "container name already in use: {name}"
         );
-        self.assign_network(
+        self.assign_network_reading(
             &mut config,
             &name,
             membership
                 .as_ref()
-                .filter(|m| m.replaces.is_none())
-                .map(|m| m.service.as_str()),
+                .filter(|member| member.replaces.is_none())
+                .map(|member| member.service.as_str()),
+            &[],
+            || Ok(&*members),
         )?;
         let directory = self.directory(&id);
         private_directory(&directory)?;
@@ -1402,6 +1466,7 @@ impl Store {
             restart_count: 0,
         };
         self.save(&instance)?;
+        members.push(instance.clone());
         Ok(instance)
     }
     /// Open/create an owned managed volume beneath the private store.
@@ -4972,6 +5037,25 @@ mod tests {
         assert_eq!(store.resolve_id(&healthy.id).unwrap().id, healthy.id);
         assert!(store.resolve_id(&corrupt.id).is_err());
         assert!(store.resolve(&healthy.id).is_err());
+    }
+
+    #[test]
+    fn catalog_admission_reserves_a_name_after_publishing_each_session() {
+        let (_temporary, store, image) = fixture();
+        let first = store
+            .prepare_create(request(), None, |_| Ok(image.clone()))
+            .unwrap();
+        let duplicate = store
+            .prepare_create(request(), None, |_| Ok(image))
+            .unwrap();
+        let mut admission = store.begin_creation().unwrap();
+        let created = admission.admit(first).unwrap();
+        let error = admission.admit(duplicate).unwrap_err();
+        assert!(error.to_string().contains("container name already in use"));
+        drop(admission);
+        let remaining = store.instances(true).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, created.id);
     }
 
     #[test]

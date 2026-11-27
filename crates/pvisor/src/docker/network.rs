@@ -346,21 +346,23 @@ impl Store {
 
     // Called while the container catalog lock is held. Existing containers keep
     // their address until removal; failed creation publishes no reservation.
-    pub(super) fn assign_network(
-        &self,
-        config: &mut Create,
-        name: &str,
-        service: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.assign_network_excluding(config, name, service, &[])
-    }
-
     pub(super) fn assign_network_excluding(
         &self,
         config: &mut Create,
         name: &str,
         service: Option<&str>,
         excluded: &[&str],
+    ) -> anyhow::Result<()> {
+        self.assign_network_reading(config, name, service, excluded, || self.all())
+    }
+
+    pub(super) fn assign_network_reading<C: AsRef<[Instance]>>(
+        &self,
+        config: &mut Create,
+        name: &str,
+        service: Option<&str>,
+        excluded: &[&str],
+        read_catalog: impl FnOnce() -> anyhow::Result<C>,
     ) -> anyhow::Result<()> {
         let Some(selector) = config.network_name.as_deref() else {
             return Ok(());
@@ -382,9 +384,10 @@ impl Store {
             !network.builtin || config.ipv4_address.is_none(),
             "--ip requires a user-defined network"
         );
-        let existing: Vec<_> = self
-            .all()?
-            .into_iter()
+        let catalog = read_catalog()?;
+        let existing: Vec<_> = catalog
+            .as_ref()
+            .iter()
             .filter(|instance| !excluded.contains(&instance.id.as_str()))
             .collect();
         let mut aliases = vec![name.to_owned()];
@@ -611,7 +614,9 @@ mod tests {
         }))
         .unwrap();
         let _guard = store.lock().unwrap();
-        store.assign_network(&mut cfg, "one", None).unwrap();
+        store
+            .assign_network_excluding(&mut cfg, "one", None, &[])
+            .unwrap();
         let peer = cfg.peers.unwrap();
         assert_eq!(peer.address, "172.17.0.2".parse::<Ipv4Addr>().unwrap());
         assert!(peer.aliases.is_empty());
@@ -620,7 +625,11 @@ mod tests {
             ipv4_address: Some("172.17.0.11".parse().unwrap()),
             ..cfg
         };
-        assert!(store.assign_network(&mut cfg, "two", None).is_err());
+        assert!(
+            store
+                .assign_network_excluding(&mut cfg, "two", None, &[])
+                .is_err()
+        );
         drop(_guard);
         store
             .create_network(create("dev", Some("192.168.50.0/24")))
@@ -628,7 +637,9 @@ mod tests {
         cfg.network_name = Some("dev".into());
         cfg.ipv4_address = Some("192.168.50.11".parse().unwrap());
         let _guard = store.lock().unwrap();
-        store.assign_network(&mut cfg, "web", None).unwrap();
+        store
+            .assign_network_excluding(&mut cfg, "web", None, &[])
+            .unwrap();
         let peer = cfg.peers.as_ref().unwrap();
         assert_eq!(peer.aliases, vec!["web"]);
         assert_eq!(peer.gateway, "192.168.50.1".parse::<Ipv4Addr>().unwrap());
