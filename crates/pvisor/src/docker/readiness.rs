@@ -115,4 +115,50 @@ mod tests {
         drop(probe);
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     }
+
+    #[tokio::test]
+    async fn timed_out_partial_reply_is_closed_and_retried() {
+        async fn read_ping(stream: &mut tokio::net::UnixStream) {
+            let size = stream.read_u32().await.unwrap() as usize;
+            assert!(size <= MAX_FRAME);
+            let mut raw = vec![0; size];
+            stream.read_exact(&mut raw).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<Request>(&raw).unwrap(),
+                Request::Ping {}
+            ));
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let probe = tokio::spawn(wait(path));
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_ping(&mut first).await;
+        first.write_all(&[0, 0]).await.unwrap();
+
+        time::pause();
+        time::advance(PROBE_TIMEOUT + Duration::from_millis(1)).await;
+        let mut one = [0u8];
+        assert_eq!(
+            time::timeout(Duration::from_secs(1), first.read(&mut one))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        let (mut next, _) = time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_ping(&mut next).await;
+        let mut reply = Vec::new();
+        reply.write_frame(&Reply::Ready).unwrap();
+        next.write_all(&reply).await.unwrap();
+        time::timeout(Duration::from_secs(1), probe)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
