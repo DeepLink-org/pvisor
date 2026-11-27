@@ -198,7 +198,10 @@ impl PortableCache {
         })?;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         let mut contents: BTreeMap<String, SourceContent> = BTreeMap::new();
-        let mut source_chunks = aggregate::SourceChunks::open(staging.path())?;
+        let mut source_chunks = aggregate::SourceChunks::open(
+            staging.path(),
+            matches!(&self.storage, Storage::Pool(_)),
+        )?;
         let mut inodes = HashMap::new();
         let mut links = HashMap::new();
         let mut totals = ImageTotals::default();
@@ -267,7 +270,11 @@ impl PortableCache {
                         .context("source changed during publication")?;
                     hash_file.update(&bytes);
                     let digest = hash(&bytes);
-                    source_chunks.insert(digest.clone(), &bytes)?;
+                    source_chunks.insert(
+                        digest.clone(),
+                        bytes,
+                        *size > super::content::SMALL_FILE_BYTES,
+                    )?;
                     chunks.push((digest, len as u32));
                     remaining -= len as u64;
                 }
@@ -344,11 +351,10 @@ impl PortableCache {
             &entries,
             &contents,
             staging.path(),
-            &source_chunks,
+            source_chunks,
             packing,
             recipes,
         )?;
-        drop(source_chunks);
         let mut metadata = binary::encode(&entries, &contents, &plan)?;
         let largest = plan.objects.values().copied().max().unwrap_or(1) as usize;
         let worker_limit = worker_limit.min(MAX_OBJECT / largest);

@@ -118,22 +118,60 @@ fn scratch_segments_keep_previous_ranges_readable() {
     assert_eq!(spool.read(first).unwrap(), b"first");
 }
 
+struct EncodedFrames {
+    spool: Spool,
+    spans: BTreeMap<Digest, Span>,
+}
+
+impl EncodedFrames {
+    fn stage(&mut self, offsets: Vec<u32>, bytes: Vec<u8>) -> anyhow::Result<(FrameRef, Span)> {
+        let count = offsets.len() - 1;
+        let (reference, encoded) = frames::compress(&Data::Slots { offsets, bytes }, count as u64)?;
+        let data = match self.spans.entry(reference.digest) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(self.spool.append(&encoded)?),
+        };
+        Ok((reference, data))
+    }
+}
+
 pub(super) struct SourceChunks {
     spool: Spool,
     spans: BTreeMap<String, Span>,
+    frames: EncodedFrames,
+    encoded_large: Option<BTreeMap<String, (FrameRef, Span)>>,
 }
 
 impl SourceChunks {
-    pub(super) fn open(directory: &Path) -> anyhow::Result<Self> {
+    pub(super) fn open(directory: &Path, preencode: bool) -> anyhow::Result<Self> {
         Ok(Self {
             spool: Spool::open(directory)?,
             spans: BTreeMap::new(),
+            frames: EncodedFrames {
+                spool: Spool::open(directory)?,
+                spans: BTreeMap::new(),
+            },
+            encoded_large: preencode.then(BTreeMap::new),
         })
     }
 
-    pub(super) fn insert(&mut self, digest: String, bytes: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn insert(
+        &mut self,
+        digest: String,
+        bytes: Vec<u8>,
+        large: bool,
+    ) -> anyhow::Result<()> {
+        // Large chunks already have their final single-slot frame shape. Small
+        // chunks still need grouping, including when they share a large tail's digest.
+        if large && let Some(map) = &mut self.encoded_large {
+            if let Entry::Vacant(entry) = map.entry(digest) {
+                let size = u32::try_from(bytes.len())?;
+                entry.insert(self.frames.stage(vec![0, size], bytes)?);
+            }
+            return Ok(());
+        }
         if let Entry::Vacant(entry) = self.spans.entry(digest) {
-            entry.insert(self.spool.append(bytes)?);
+            entry.insert(self.spool.append(&bytes)?);
         }
         Ok(())
     }
@@ -295,17 +333,15 @@ impl Tail {
     }
 }
 
-struct Planner<'a> {
+struct Planner {
     staging: PathBuf,
-    source: &'a SourceChunks,
-    frames: Spool,
-    frame_spans: BTreeMap<Digest, Span>,
+    source: SourceChunks,
     target: usize,
     output: Plan,
     recipes: bool,
 }
 
-impl Planner<'_> {
+impl Planner {
     fn stage(
         &mut self,
         offsets: Vec<u32>,
@@ -313,12 +349,7 @@ impl Planner<'_> {
         placement: Placement,
     ) -> anyhow::Result<Pending> {
         let raw = bytes.len();
-        let count = offsets.len() - 1;
-        let (reference, encoded) = frames::compress(&Data::Slots { offsets, bytes }, count as u64)?;
-        let data = match self.frame_spans.entry(reference.digest) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(self.frames.append(&encoded)?),
-        };
+        let (reference, data) = self.source.frames.stage(offsets, bytes)?;
         Ok(Pending {
             reference,
             data,
@@ -342,7 +373,7 @@ impl Planner<'_> {
             .then(|| tail.frames.iter().map(|frame| frame.data).collect());
         let mut refs = Vec::with_capacity(tail.frames.len());
         for frame in tail.frames {
-            let encoded = self.frames.read(frame.data)?;
+            let encoded = self.source.frames.spool.read(frame.data)?;
             refs.push((writer.append(frame.reference, &encoded)?, frame.placement));
         }
         let bytes = writer.finish()?;
@@ -447,7 +478,7 @@ pub(super) fn plan(
     entries: &[SourceEntry],
     contents: &BTreeMap<String, SourceContent>,
     staging: &Path,
-    source: &SourceChunks,
+    source: SourceChunks,
     packing: format::Packing,
     recipes: bool,
 ) -> anyhow::Result<Plan> {
@@ -455,8 +486,6 @@ pub(super) fn plan(
     let mut writer = Planner {
         staging: staging.into(),
         source,
-        frames: Spool::open(staging)?,
-        frame_spans: BTreeMap::new(),
         target: packing.target(),
         output: Plan::default(),
         recipes,
@@ -502,12 +531,24 @@ pub(super) fn plan(
         let mut chunks = Vec::with_capacity(content.chunks.len());
         let mut tail = Tail::default();
         for (digest, length) in &content.chunks {
-            let bytes = writer.source.read(digest)?;
-            let frame = writer.stage(
-                vec![0, *length],
-                bytes,
-                Placement::Large(frames::parse_digest(digest)?, *length),
-            )?;
+            let placement = Placement::Large(frames::parse_digest(digest)?, *length);
+            let frame = if let Some((reference, data)) = writer
+                .source
+                .encoded_large
+                .as_ref()
+                .and_then(|map| map.get(digest))
+                .cloned()
+            {
+                Pending {
+                    reference,
+                    data,
+                    raw: *length as usize,
+                    placement,
+                }
+            } else {
+                let bytes = writer.source.read(digest)?;
+                writer.stage(vec![0, *length], bytes, placement)?
+            };
             tail.append(frame, &mut writer, Some(&mut chunks))?;
         }
         writer.seal(tail, Some(&mut chunks))?;
@@ -515,7 +556,7 @@ pub(super) fn plan(
     }
     let mut result = writer.output;
     if recipes {
-        result.frame_data = Some(writer.frames);
+        result.frame_data = Some(writer.source.frames.spool);
     }
     Ok(result)
 }
