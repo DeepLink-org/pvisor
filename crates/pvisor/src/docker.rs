@@ -40,6 +40,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod metadata;
+mod readiness;
 mod session;
 pub use session::ContainerProfile;
 /// Opt-in host-only native controls for cooperative memory scheduling.
@@ -2516,6 +2517,10 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
             None
         };
         let mut health = None;
+        let mut probe = (instance.state == "starting")
+            .then(|| readiness::Probe::new(endpoint))
+            .transpose()?;
+        let mut guest_ready = false;
         loop {
             publications.check()?;
             if let Some(status) = child.try_wait()? {
@@ -2532,10 +2537,18 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
             if let Some(health) = &mut health {
                 health::Monitor::check(health)?;
             }
-            if instance.state == "starting"
-                && endpoint.exists()
-                && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
+            let force = directory.join("force-stop.json");
+            if force.is_file()
+                && serde_json::from_reader::<_, String>(File::open(&force)?)
+                    .ok()
+                    .as_deref()
+                    == Some(&instance.generation)
             {
+                child.kill()?;
+                let _ = child.wait()?;
+                return Ok(137);
+            }
+            if guest_ready && probe.take().is_some() {
                 crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
                 instance.state = "running".into();
                 running_since = Some(Instant::now());
@@ -2569,18 +2582,11 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                     )?);
                 }
             }
-            let force = directory.join("force-stop.json");
-            if force.is_file()
-                && serde_json::from_reader::<_, String>(File::open(&force)?)
-                    .ok()
-                    .as_deref()
-                    == Some(&instance.generation)
-            {
-                child.kill()?;
-                let _ = child.wait()?;
-                return Ok(137);
+            if let Some(probe) = &mut probe {
+                guest_ready = probe.wait_for_ready();
+            } else {
+                std::thread::sleep(readiness::OWNER_CHECK_INTERVAL);
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     })();
     settle_owner_generation(store, instance, &mut stages, result, spawned)?;
