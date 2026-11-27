@@ -117,8 +117,17 @@ impl SocketDevice {
     /// Registers the callback invoked after a packet is received.
     ///
     /// The function may be called only once; subsequent calls take no effect.
-    pub fn init_rx_callback(&self, callback: fn()) {
-        self.rx_callback.call_once(|| callback);
+    pub fn init_rx_callback(self: &Arc<Self>, callback: fn()) {
+        let mut installed = false;
+        self.rx_callback.call_once(|| {
+            installed = true;
+            callback
+        });
+        if installed {
+            // RX interrupts can arrive while the transport callback is absent.
+            // Recheck after publishing it so already-used buffers make progress.
+            super::schedule_rx(&Arc::downgrade(self));
+        }
     }
 
     pub(super) fn process_rx(&self) {
