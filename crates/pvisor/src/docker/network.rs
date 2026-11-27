@@ -353,10 +353,12 @@ impl Store {
         service: Option<&str>,
         excluded: &[&str],
     ) -> anyhow::Result<()> {
-        self.assign_network_reading(config, name, service, excluded, || self.all())
+        self.assign_network_reading(config, name, service, excluded, || {
+            self.all_allocation_members()
+        })
     }
 
-    pub(super) fn assign_network_reading<C: AsRef<[Instance]>>(
+    pub(super) fn assign_network_reading<C: AsRef<[super::AllocationMember]>>(
         &self,
         config: &mut Create,
         name: &str,
@@ -400,7 +402,7 @@ impl Store {
             network.builtin
                 || !existing
                     .iter()
-                    .filter_map(|instance| instance.config.peers.as_ref())
+                    .filter_map(|instance| instance.peers.as_ref())
                     .any(|peer| peer.network == key(&network)
                         && peer.aliases.iter().any(|alias| aliases
                             .iter()
@@ -409,7 +411,7 @@ impl Store {
         );
         let taken: std::collections::BTreeSet<_> = existing
             .iter()
-            .filter_map(|i| i.config.peers.as_ref())
+            .filter_map(|i| i.peers.as_ref())
             .filter(|p| p.network == key(&network))
             .map(|p| p.address)
             .collect();

@@ -43,6 +43,13 @@ impl Store {
             "legacy container record requires its owning binary; recreate it as a Session"
         );
         let session = Session::<ContainerProfile<Backing>>::read_profile(&root)?;
+        Self::check_binding(id, session)
+    }
+
+    fn check_binding<Backing: serde::de::DeserializeOwned>(
+        id: &str,
+        session: Option<Session<ContainerProfile<Backing>>>,
+    ) -> anyhow::Result<Option<Session<ContainerProfile<Backing>>>> {
         if let Some(session) = &session {
             ensure!(
                 session.kind() == SessionKind::Container && session.run_id() == id,
@@ -56,7 +63,27 @@ impl Store {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<Instance<Backing>>> {
-        self.read_session(id)?
+        Self::instance_from_session(self.read_session(id)?)
+    }
+
+    pub(super) fn read_catalog_record_bytes(&self, id: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        if !self.catalog_record_exists(id)? {
+            return Ok(None);
+        }
+        Session::<ContainerProfile<CachedImage>>::read_record_bytes(&self.directory(id))
+    }
+
+    pub(super) fn decode_catalog_record(&self, id: &str, bytes: &[u8]) -> anyhow::Result<Instance> {
+        let session: Session<ContainerProfile<CachedImage>> = serde_json::from_slice(bytes)?;
+        session.validate_root(&self.directory(id))?;
+        Self::instance_from_session(Self::check_binding(id, Some(session))?)?
+            .context("missing decoded catalog record")
+    }
+
+    fn instance_from_session<Backing>(
+        session: Option<Session<ContainerProfile<Backing>>>,
+    ) -> anyhow::Result<Option<Instance<Backing>>> {
+        session
             .map(|session| {
                 let state = match session.state() {
                     SessionState::Created => "created",

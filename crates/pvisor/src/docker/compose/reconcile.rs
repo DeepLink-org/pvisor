@@ -191,6 +191,8 @@ impl Project {
             .collect();
         self.ensure_volumes(store, &creating)?;
         let mut prepared = vec![];
+        let mut view = super::super::catalog_view::CatalogView::default();
+        let mut read_members = || view.members(store);
         // Admit every candidate before stopping any previous service. Failure
         // retains pending members for retry/down; no old workload is removed.
         let mut plans = resolved.into_iter();
@@ -212,7 +214,7 @@ impl Project {
                             Some(guard) => guard,
                             None => admission.insert(store.begin_creation()?),
                         };
-                        guard.admit(request)?
+                        guard.admit_reading(request, &mut read_members)?
                     }
                 };
                 prepared.push((plan, instance));

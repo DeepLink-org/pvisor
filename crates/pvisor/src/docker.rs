@@ -27,6 +27,7 @@ pub use crate::image::oci::RegistryCredentials;
 
 /// VM-isolated Dockerfile builds and OCI image publication.
 pub mod build;
+mod catalog_view;
 /// Validated, image-based Compose projects and project-scoped lifecycle.
 pub mod compose;
 mod copy;
@@ -592,15 +593,42 @@ struct PreparedCreate {
     cwd: PathBuf,
 }
 
+#[derive(Clone)]
+struct AllocationMember {
+    id: String,
+    name: String,
+    peers: Option<crate::PeerNetworkSettings>,
+}
+
+impl From<&Instance> for AllocationMember {
+    fn from(instance: &Instance) -> Self {
+        Self {
+            id: instance.id.clone(),
+            name: instance.name.clone(),
+            peers: instance.config.peers.clone(),
+        }
+    }
+}
+
 struct CreateAdmission<'a> {
     store: &'a Store,
     _guard: File,
-    members: Option<Vec<Instance>>,
+    members: Option<Vec<AllocationMember>>,
 }
 
 impl CreateAdmission<'_> {
     fn admit(&mut self, request: PreparedCreate) -> anyhow::Result<Instance> {
-        self.store.admit_create(request, &mut self.members)
+        let store = self.store;
+        self.admit_reading(request, || store.all_allocation_members())
+    }
+
+    fn admit_reading(
+        &mut self,
+        request: PreparedCreate,
+        read_members: impl FnOnce() -> anyhow::Result<Vec<AllocationMember>>,
+    ) -> anyhow::Result<Instance> {
+        self.store
+            .admit_create(request, &mut self.members, read_members)
     }
 }
 
@@ -791,35 +819,64 @@ impl Store {
         self.save_session(instance)
     }
     fn all(&self) -> anyhow::Result<Vec<Instance>> {
-        let mut instances = Vec::new();
+        let mut instances =
+            self.scan_catalog(|id| self.project_loaded(self.read_catalog_record(id)?))?;
+        instances.sort_by_key(|instance| std::cmp::Reverse(instance.created_ms));
+        Ok(instances)
+    }
+
+    fn scan_catalog<T>(
+        &self,
+        mut read: impl FnMut(&str) -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<Vec<T>> {
+        let mut records = Vec::new();
         for entry in fs::read_dir(self.root.join("instances"))? {
-            let entry = entry?;
-            let id = entry
+            let id = entry?
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid Session name"))?;
-            if entry.path().join("instance.json").try_exists()? {
-                bail!(
-                    "legacy container record requires its owning binary; recreate it as a Session"
-                );
-            }
-            if entry
-                .path()
-                .join(crate::runtime::session_execution::STATE)
-                .is_file()
-                && let Some(instance) = self.project_instance(&id)?
-            {
-                instances.push(instance);
+            if let Some(record) = read(&id)? {
+                records.push(record);
             }
         }
-        instances.sort_by_key(|i| std::cmp::Reverse(i.created_ms));
-        Ok(instances)
+        Ok(records)
     }
+
+    fn all_allocation_members(&self) -> anyhow::Result<Vec<AllocationMember>> {
+        self.scan_catalog(|id| {
+            Ok(self
+                .project_loaded(self.read_catalog_record(id)?)?
+                .as_ref()
+                .map(AllocationMember::from))
+        })
+    }
+
+    fn read_catalog_record(&self, id: &str) -> anyhow::Result<Option<Instance>> {
+        if self.catalog_record_exists(id)? {
+            return self.load_instance::<CachedImage>(id);
+        }
+        Ok(None)
+    }
+
+    fn catalog_record_exists(&self, id: &str) -> anyhow::Result<bool> {
+        let directory = self.directory(id);
+        if directory.join("instance.json").try_exists()? {
+            bail!("legacy container record requires its owning binary; recreate it as a Session");
+        }
+        Ok(directory
+            .join(crate::runtime::session_execution::STATE)
+            .is_file())
+    }
+
     fn project_instance(&self, id: &str) -> anyhow::Result<Option<Instance>> {
         // Unlocked startup observers may scan while another owner
         // auto-removes its own record. Only disappearance is benign;
         // malformed records and other I/O failures remain errors.
-        let Some(mut instance) = self.load_instance::<CachedImage>(id)? else {
+        self.project_loaded(self.load_instance::<CachedImage>(id)?)
+    }
+
+    fn project_loaded(&self, loaded: Option<Instance>) -> anyhow::Result<Option<Instance>> {
+        let Some(mut instance) = loaded else {
             return Ok(None);
         };
         ensure!(
@@ -1349,7 +1406,8 @@ impl Store {
     fn admit_create(
         &self,
         request: PreparedCreate,
-        snapshot: &mut Option<Vec<Instance>>,
+        snapshot: &mut Option<Vec<AllocationMember>>,
+        read_members: impl FnOnce() -> anyhow::Result<Vec<AllocationMember>>,
     ) -> anyhow::Result<Instance> {
         let PreparedCreate {
             mut config,
@@ -1381,7 +1439,7 @@ impl Store {
             .unwrap_or_else(|| format!("pvisor_{}", &id[..12]));
         let members = match snapshot {
             Some(members) => members,
-            None => snapshot.insert(self.all()?),
+            None => snapshot.insert(read_members()?),
         };
         ensure!(
             !members.iter().any(|i| i.name == name),
@@ -1466,7 +1524,7 @@ impl Store {
             restart_count: 0,
         };
         self.save(&instance)?;
-        members.push(instance.clone());
+        members.push(AllocationMember::from(&instance));
         Ok(instance)
     }
     /// Open/create an owned managed volume beneath the private store.

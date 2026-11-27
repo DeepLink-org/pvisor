@@ -318,6 +318,15 @@ impl<Profile: serde::de::DeserializeOwned> Session<Profile> {
         root: &Path,
         decode: impl FnOnce(&[u8]) -> anyhow::Result<Self>,
     ) -> anyhow::Result<Option<Self>> {
+        let Some(bytes) = Self::read_record_bytes(root)? else {
+            return Ok(None);
+        };
+        let session = decode(&bytes)?;
+        session.validate_root(root)?;
+        Ok(Some(session))
+    }
+
+    pub(crate) fn read_record_bytes(root: &Path) -> anyhow::Result<Option<Vec<u8>>> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = match std::fs::OpenOptions::new()
             .read(true)
@@ -350,9 +359,7 @@ impl<Profile: serde::de::DeserializeOwned> Session<Profile> {
             bytes.len() as u64 <= MAX_SESSION_BYTES,
             "Session record exceeds 64 MiB"
         );
-        let session = decode(&bytes)?;
-        session.validate_root(root)?;
-        Ok(Some(session))
+        Ok(Some(bytes))
     }
 }
 
