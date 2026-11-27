@@ -87,6 +87,17 @@ impl Project {
                 .context("start Compose image publisher")?;
             let preparer = thread::Builder::new()
                 .spawn_scoped(scope, move || {
+                    let open_layer_scope = || -> anyhow::Result<_> {
+                        let owner = store.images.staging()?;
+                        let blobs = owner.path().join("layer-blobs");
+                        std::fs::create_dir(&blobs)?;
+                        Ok((owner, crate::image::oci::LayerBlobCache::new(blobs)))
+                    };
+                    let mut scope = match open_layer_scope() {
+                        Ok(scope) => Some(scope),
+                        Err(error) if crate::image::oci::storage_pressure(&error) => None,
+                        Err(error) => return Err(error),
+                    };
                     for RegistryRequest {
                         reference,
                         platform,
@@ -100,6 +111,7 @@ impl Project {
                                 let _ = updates.send(event);
                             },
                             None,
+                            scope.as_mut().map(|(_, cache)| cache),
                         )?;
                         // A failed publisher drops the receiver. Dropping this
                         // prepared value releases its staging and image locks.

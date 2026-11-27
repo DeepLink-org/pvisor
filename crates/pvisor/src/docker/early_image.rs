@@ -253,6 +253,7 @@ fn prepare(
             directory: dir,
             ephemeral,
         }),
+        None,
     )?;
     write_error?;
     if prepared.cached.is_some() {

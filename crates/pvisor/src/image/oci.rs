@@ -176,6 +176,84 @@ pub struct PreparedImage {
     pub cmd: Vec<String>,
 }
 
+pub(crate) struct LayerBlobCache {
+    blobs: PathBuf,
+    bytes: u64,
+    capacity: u64,
+    compressed: lru::LruCache<String, u64>,
+    enabled: bool,
+}
+
+pub(crate) fn storage_pressure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+    })
+}
+
+impl LayerBlobCache {
+    pub(crate) fn new(blobs: PathBuf) -> Self {
+        Self {
+            blobs,
+            bytes: 0,
+            capacity: 0,
+            compressed: lru::LruCache::unbounded(),
+            enabled: true,
+        }
+    }
+
+    fn observe_image(&mut self, layers: &[Descriptor]) {
+        let mut seen = std::collections::BTreeSet::new();
+        let bytes = layers
+            .iter()
+            .filter(|layer| seen.insert(&layer.digest))
+            .try_fold(0u64, |total, layer| total.checked_add(layer.size?));
+        if let Some(bytes) = bytes {
+            self.capacity = self.capacity.max(bytes);
+        }
+    }
+
+    fn fetch(
+        &mut self,
+        store: &ImageStore,
+        registry: &mut RegistryClient<'_>,
+        layer: &Descriptor,
+        progress: &mut dyn FnMut(PullProgress),
+    ) -> anyhow::Result<PathBuf> {
+        if self.compressed.get(&layer.digest).is_some() {
+            return store.fetch_blob_in(registry, layer, progress, &self.blobs);
+        }
+        let Some(bytes) = layer.size.filter(|bytes| *bytes <= self.capacity) else {
+            return store.fetch_blob(registry, layer, progress);
+        };
+        while self.bytes > self.capacity - bytes {
+            let (id, size) = self
+                .compressed
+                .pop_lru()
+                .context("layer scope accounting drift")?;
+            self.bytes -= size;
+            fs::remove_file(self.blobs.join(digest_hex(&id)?))?;
+        }
+        let blob = store.fetch_blob_in(registry, layer, progress, &self.blobs)?;
+        self.compressed.put(layer.digest.clone(), bytes);
+        self.bytes += bytes;
+        Ok(blob)
+    }
+
+    fn release(&mut self) -> anyhow::Result<()> {
+        self.enabled = false;
+        while let Some((id, size)) = self.compressed.pop_lru() {
+            self.bytes -= size;
+            fs::remove_file(self.blobs.join(digest_hex(&id)?))?;
+        }
+        Ok(())
+    }
+}
+
 /// A resolved manifest/config; layer contents need not be downloaded yet.
 pub(crate) struct ResolvedImage {
     pub(crate) prepared: PreparedImage,
@@ -606,7 +684,7 @@ impl ImageStore {
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<PreparedImage> {
         let resolved = self.resolve_with_progress(image, architecture, progress)?;
-        self.extract_resolved(&resolved, progress, false, None)?;
+        self.extract_resolved(&resolved, progress, false, None, None)?;
         Ok(resolved.prepared)
     }
 
@@ -680,7 +758,45 @@ impl ImageStore {
         progress: &mut dyn FnMut(PullProgress),
         retire_downloads: bool,
         prefix_store: Option<&super::store::LocalStore>,
+        layer_reuse: Option<&mut LayerBlobCache>,
     ) -> anyhow::Result<Option<PrefixView>> {
+        let Some(cache) = layer_reuse.filter(|cache| cache.enabled) else {
+            return self.extract_resolved_inner(
+                resolved,
+                progress,
+                retire_downloads,
+                prefix_store,
+                None,
+            );
+        };
+        anyhow::ensure!(
+            !retire_downloads && prefix_store.is_none(),
+            "shared compressed layers require durable Compose preparation"
+        );
+        cache.observe_image(&resolved.layers);
+        let outcome = self.extract_resolved_inner(resolved, progress, false, None, Some(cache));
+        if outcome.as_ref().is_err_and(storage_pressure)
+            && cache.bytes != 0
+            && !resolved.prepared.rootfs.try_exists()?
+        {
+            // Retry from the original layer sequence after freeing the shared blobs.
+            cache
+                .release()
+                .context("release shared layers before storage retry")?;
+            return self.extract_resolved_inner(resolved, progress, false, None, None);
+        }
+        outcome
+    }
+
+    fn extract_resolved_inner(
+        &self,
+        resolved: &ResolvedImage,
+        progress: &mut dyn FnMut(PullProgress),
+        retire_downloads: bool,
+        prefix_store: Option<&super::store::LocalStore>,
+        mut layer_reuse: Option<&mut LayerBlobCache>,
+    ) -> anyhow::Result<Option<PrefixView>> {
+        let scoped = layer_reuse.is_some();
         #[cfg(not(target_os = "linux"))]
         let _ = prefix_store;
         let manifest_digest = &resolved.prepared.digest;
@@ -731,7 +847,10 @@ impl ImageStore {
          -> anyhow::Result<()> {
             for index in indices {
                 let layer = &resolved.layers[index];
-                let blob = self.fetch_blob(&mut registry, layer, progress)?;
+                let blob = match layer_reuse.as_deref_mut() {
+                    Some(cache) => cache.fetch(self, &mut registry, layer, progress)?,
+                    None => self.fetch_blob(&mut registry, layer, progress)?,
+                };
                 progress(PullProgress::Extracting {
                     digest: layer.digest.clone(),
                 });
@@ -822,7 +941,10 @@ impl ImageStore {
                 })
                 .and_then(|()| fs::rename(&partial, &rootfs).map_err(Into::into))
             {
-                let _ = super::store::remove_import(&partial);
+                let cleanup = super::store::remove_import(&partial);
+                if scoped {
+                    cleanup.context("clean failed scoped image preparation")?;
+                }
                 return Err(error);
             }
         }
@@ -847,6 +969,21 @@ impl ImageStore {
         descriptor: &Descriptor,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<PathBuf> {
+        self.fetch_blob_in(
+            registry,
+            descriptor,
+            progress,
+            &self.root.join("blobs/sha256"),
+        )
+    }
+
+    fn fetch_blob_in(
+        &self,
+        registry: &mut RegistryClient<'_>,
+        descriptor: &Descriptor,
+        progress: &mut dyn FnMut(PullProgress),
+        blobs: &Path,
+    ) -> anyhow::Result<PathBuf> {
         let digest_hex = digest_hex(&descriptor.digest)?;
         if let Some(blobs) = &self.seeded_blobs {
             let path = blobs.join(digest_hex);
@@ -863,12 +1000,19 @@ impl ImageStore {
             verify_file_digest(&descriptor.digest, &path)?;
             return Ok(path);
         }
-        let destination = self.root.join("blobs/sha256").join(digest_hex);
+        let destination = blobs.join(digest_hex);
         if destination.is_file() {
             progress(PullProgress::Verifying {
                 digest: descriptor.digest.clone(),
             });
             verify_file_digest(&descriptor.digest, &destination)?;
+            if let Some(size) = descriptor.size {
+                anyhow::ensure!(
+                    fs::metadata(&destination)?.len() == size,
+                    "OCI blob size mismatch for {}",
+                    descriptor.digest
+                );
+            }
             return Ok(destination);
         }
         retry_blob_transfer(|| {
@@ -884,10 +1028,11 @@ impl ImageStore {
             let total = descriptor.size.or(response.content_length());
             // Each execution owns its temporary file and hasher. Failed partial
             // bytes are discarded; only a complete verified blob is published.
-            self.save_blob(&mut response, descriptor, total, progress)
+            Self::save_blob_in(&mut response, descriptor, total, progress, blobs)
         })
     }
 
+    #[cfg(test)]
     fn save_blob(
         &self,
         reader: &mut impl Read,
@@ -895,11 +1040,24 @@ impl ImageStore {
         total: Option<u64>,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<PathBuf> {
-        let destination = self
-            .root
-            .join("blobs/sha256")
-            .join(digest_hex(&descriptor.digest)?);
-        let mut temporary = tempfile::NamedTempFile::new_in(self.root.join("blobs/sha256"))?;
+        Self::save_blob_in(
+            reader,
+            descriptor,
+            total,
+            progress,
+            &self.root.join("blobs/sha256"),
+        )
+    }
+
+    fn save_blob_in(
+        reader: &mut impl Read,
+        descriptor: &Descriptor,
+        total: Option<u64>,
+        progress: &mut dyn FnMut(PullProgress),
+        blobs: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        let destination = blobs.join(digest_hex(&descriptor.digest)?);
+        let mut temporary = tempfile::NamedTempFile::new_in(blobs)?;
         let mut hasher = Sha256::new();
         let mut size = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
@@ -1727,6 +1885,38 @@ fn clear_relative_directory(root: &Path, relative: &Path) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn layer_cache_budget_counts_distinct_blobs_once() {
+        let mut cache = LayerBlobCache::new(PathBuf::new());
+        let layer = |digest: &str, size| Descriptor {
+            media_type: String::new(),
+            digest: digest.into(),
+            size,
+            platform: None,
+        };
+        let a = layer("sha256:a", Some(3));
+        let b = layer("sha256:b", Some(5));
+        cache.observe_image(&[a.clone(), a.clone(), b]);
+        assert_eq!(cache.capacity, 8);
+        cache.observe_image(&[a, layer("sha256:c", None)]);
+        assert_eq!(cache.capacity, 8);
+    }
+
+    #[test]
+    fn scoped_storage_retry_recognizes_wrapped_capacity_errors() {
+        for kind in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::QuotaExceeded,
+        ] {
+            let error =
+                anyhow::Error::new(std::io::Error::from(kind)).context("copy layer contents");
+            assert!(storage_pressure(&error));
+        }
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("copy layer contents");
+        assert!(!storage_pressure(&error));
+    }
 
     fn registry_response(status: u16, retry_after: Option<&str>) -> Response {
         let mut response = axum::http::Response::builder().status(status);

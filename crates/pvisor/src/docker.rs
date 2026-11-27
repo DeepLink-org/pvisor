@@ -858,7 +858,7 @@ impl Store {
         platform: &str,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Image> {
-        let prepared = self.prepare_pull(reference, platform, progress, None)?;
+        let prepared = self.prepare_pull(reference, platform, progress, None, None)?;
         self.publish_pull(prepared)
     }
 
@@ -868,6 +868,7 @@ impl Store {
         platform: &str,
         progress: &mut dyn FnMut(PullProgress),
         cold_import: Option<ColdImport<'_>>,
+        layer_reuse: Option<&mut crate::image::oci::LayerBlobCache>,
     ) -> anyhow::Result<PreparedPull> {
         let platform = canonical_platform(platform)?;
         let arch = platform.strip_prefix("linux/").unwrap();
@@ -914,6 +915,7 @@ impl Store {
                 progress,
                 retire_downloads,
                 cold_import.map(|_| &self.images),
+                layer_reuse,
             )?
         };
         #[cfg(target_os = "linux")]
