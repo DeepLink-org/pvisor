@@ -21,9 +21,12 @@ WRITE_STEP = PUBLISHER["jobs"]["comment"]["steps"][0]
 MARKER = "<!-- pvisor-vm-guest-report"
 
 
-def report(slow=False):
+def report(slow=False, *, four_vcpus=False):
     rows = []
-    for metric in ["tmpfs-write", *(f"workload-{i}" for i in range(16))]:
+    metrics = ["tmpfs-write", *(f"workload-{i}" for i in range(16))]
+    if four_vcpus:
+        metrics += [f"{metric}-4vcpu" for metric in metrics]
+    for metric in metrics:
         for backend in reporter.BACKENDS:
             ref = backend == "firecracker"
             fails = slow and (backend, metric) == ("linux", "tmpfs-write")
@@ -36,7 +39,10 @@ def report(slow=False):
                     "passed": None if ref else not fails,
                 }
             )
-    return {"rows": rows, "passed": not slow, "threshold_pct": 15}
+    data = {"rows": rows, "passed": not slow, "threshold_pct": 15}
+    if four_vcpus:
+        data["guest_vcpu_counts"] = [1, 2, 4]
+    return data
 
 
 def zipped(name, content):
@@ -156,6 +162,27 @@ class VmGuestCommentTests(unittest.TestCase):
             self.assertEqual(text.count("\n| `"), 17)
             self.assertEqual(text.count("❌"), int(slow))
             self.assertTrue(text.splitlines()[6].endswith("1.000 → 1.200 (+20.00%) |"))
+
+    def test_four_vcpu_rows_have_independent_verdicts(self):
+        data = report(four_vcpus=True)
+        row = next(
+            row for row in data["rows"] if row["condition"] == "rust-native-tmpfs-write-4vcpu"
+        )
+        row.update(candidate_ns_per_op=1.16e6, change_pct=16, passed=False)
+        data["passed"] = False
+        text = reporter.render(data)
+        self.assertIn("**FAIL** · 1/68", text)
+        self.assertEqual(text.count("\n| `"), 34)
+        self.assertIn(
+            "`tmpfs-write-4vcpu` | 1.000 → 1.000 (+0.00%) | **1.000 → 1.160 (+16.00%) ❌**", text
+        )
+        self.assertEqual(text.count("❌"), 1)
+
+    def test_expanded_matrix_cannot_publish_without_four_vcpu_measurements(self):
+        data = report(four_vcpus=True)
+        data["rows"] = [row for row in data["rows"] if not row["condition"].endswith("-4vcpu")]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            reporter.render(data)
 
     def test_paired_confirmation_passes_without_hiding_the_sequential_change(self):
         data = report(slow=True)

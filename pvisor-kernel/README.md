@@ -292,17 +292,17 @@ Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
 
 ### Multi-vCPU idle tickless
 
-On Linux x86_64/KVM, `PVISOR_DIAG_NATIVE_TICKLESS=1` or
-`PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` selects per-vCPU idle tick suppression and
-one-shot preemption for multi-vCPU Rust native guests. The boot CPU owns the
-shared wall timer deadlines; remote changes request a rearm without waiting.
+Multi-vCPU Rust native guests on Linux x86_64/KVM default to per-vCPU idle
+tick suppression and one-shot preemption. The boot CPU owns the shared wall
+timer deadlines; remote changes request a rearm without waiting.
 Busy vCPUs retain the 1 kHz CPU accounting tick so process timers continue to
-include work done by threads running on different vCPUs. Unset both variables
-to retain the multi-vCPU periodic default. Host idle handoff remains single-vCPU.
+include work done by threads running on different vCPUs. To restore periodic
+mode, set `PVISOR_DIAG_NATIVE_TICKLESS=0` and leave
+`PVISOR_DIAG_NATIVE_WALL_DEADLINE` unset. Host idle handoff remains single-vCPU.
 
-To validate, run `wall_deadline.c` with two or more vCPUs, once with both
-variables unset and `/probe smp-periodic`, then with `PVISOR_DIAG_NATIVE_TICKLESS=1`
-and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
+To validate, run `wall_deadline.c` with four vCPUs, once with
+`PVISOR_DIAG_NATIVE_TICKLESS=0` and `/probe smp-periodic`, then with both
+diagnostic variables unset and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
 validating an earlier wall deadline on an AP and a process CPU timer that
 expires while a peer thread runs on a different vCPU. The second run must
 also observe the reduction in idle IRQs.

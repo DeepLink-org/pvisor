@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Suite {
     Process,
     VmGuest,
@@ -70,7 +70,7 @@ fn run(args: Args) -> Result<()> {
             "VM guest",
             vm_matrix::GROUP,
             vm_matrix::cells()
-                .map(|(backend, _, name)| (name, backend == vm_matrix::REFERENCE))
+                .map(|(backend, name, _, _)| (name, backend == vm_matrix::REFERENCE))
                 .collect(),
         ),
         Suite::VmStartup => (
@@ -115,12 +115,16 @@ Criterion 0.7.0 median estimates; sequential cohorts, not a causal A/B result.\n
             "candidate_ns_per_op":candidate, "change_pct":change, "passed":pass}));
     }
     fs::write(args.output.join("report.md"), report)?;
+    let mut comparison = json!({
+        "source":"Criterion 0.7.0 estimates.json median.point_estimate",
+        "threshold_pct":args.threshold, "passed":passed, "rows":rows
+    });
+    if args.suite == Suite::VmGuest {
+        comparison["guest_vcpu_counts"] = json!(vm_matrix::GUEST_VCPU_COUNTS);
+    }
     fs::write(
         args.output.join("comparison.json"),
-        serde_json::to_vec_pretty(&json!({
-            "source":"Criterion 0.7.0 estimates.json median.point_estimate",
-            "threshold_pct":args.threshold, "passed":passed, "rows":rows
-        }))?,
+        serde_json::to_vec_pretty(&comparison)?,
     )?;
     ensure!(
         passed,
@@ -186,7 +190,7 @@ mod tests {
     fn vm_gate_requires_all_cells_and_never_averages_away_a_tmpfs_regression() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join(vm_matrix::GROUP);
-        for (backend, _, name) in vm_matrix::cells() {
+        for (backend, name, _, _) in vm_matrix::cells() {
             for arm in ["main", "new"] {
                 let cell = root.join(&name).join(arm);
                 fs::create_dir_all(&cell).unwrap();
@@ -213,6 +217,11 @@ mod tests {
             })
         };
         gate("pass").unwrap();
+        let report: Value =
+            serde_json::from_slice(&fs::read(d.path().join("pass/comparison.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["guest_vcpu_counts"], json!([1, 2, 4]));
+        assert_eq!(report["rows"].as_array().unwrap().len(), 102);
         let path = root.join("rust-native-tmpfs-metadata/new/estimates.json");
         fs::write(&path, r#"{"median":{"point_estimate":116}}"#).unwrap();
         assert!(gate("slow").is_err());
@@ -226,6 +235,27 @@ mod tests {
         fs::write(&dirscan, r#"{"median":{"point_estimate":116}}"#).unwrap();
         assert!(gate("slow-dirscan").is_err());
         fs::write(dirscan, r#"{"median":{"point_estimate":100}}"#).unwrap();
+        let cross_wake = root.join("rust-native-ipc-wake-cross-vcpu-4vcpu");
+        let candidate = cross_wake.join("new/estimates.json");
+        fs::write(&candidate, r#"{"median":{"point_estimate":116}}"#).unwrap();
+        assert!(gate("slow-4vcpu").is_err());
+        assert!(
+            fs::read_to_string(d.path().join("slow-4vcpu/report.md"))
+                .unwrap()
+                .contains(
+                    "rust-native-ipc-wake-cross-vcpu-4vcpu | 100.00 | 116.00 | +16.00% | REGRESSION"
+                )
+        );
+        fs::write(candidate, r#"{"median":{"point_estimate":100}}"#).unwrap();
+        let baseline = cross_wake.join("main/estimates.json");
+        fs::remove_file(&baseline).unwrap();
+        assert!(
+            gate("missing-4vcpu")
+                .unwrap_err()
+                .to_string()
+                .contains("rust-native-ipc-wake-cross-vcpu-4vcpu/main")
+        );
+        fs::write(baseline, r#"{"median":{"point_estimate":100}}"#).unwrap();
         fs::remove_file(root.join("firecracker-cpu-integer/main/estimates.json")).unwrap();
         assert!(
             gate("missing")
@@ -246,9 +276,9 @@ mod tests {
             "tmpfs-read",
             "tmpfs-metadata",
         ];
-        for (_, metric, name) in vm_matrix::cells() {
+        for (_, name, metric, _) in vm_matrix::cells() {
             for arm in ["main", "new"] {
-                if arm == "main" && !legacy.contains(&metric) {
+                if arm == "main" && !legacy.contains(&metric.as_str()) {
                     continue;
                 }
                 let cell = d.path().join(vm_matrix::GROUP).join(&name).join(arm);

@@ -145,3 +145,19 @@ was +28.70% [+25.38%, +30.66%] in a separate paired batch. These are targeted
 diagnostics, not the full regression gate. The single-vCPU `getpid` lower
 bound still exceeds 15%. Logs, digests, and all 160 measured runs are in
 `benchmark/vm/.data/smp-idle-tickless-opt.m8zaTK/`.
+
+## Default SMP mode and the four-vCPU gate
+
+The expanded local B-VM-GUEST-ENG gate compared `e6fa999f` with the candidate
+that defaults to idle tick suppression on SMP. Each revision used its own
+defaults, with the same probe, pinned Firecracker reference, and host affinity
+`4-7`. Both revisions completed all 102 cells. In the 4-vCPU set, all 34
+product checks passed and all 17 reference cells completed. Rust native
+cross-vCPU pipe wake changed by +5.75% at 2 vCPUs and +6.69% at 4 vCPUs in
+the sequential cohorts. The 4-vCPU probe verified both guest CPU count and
+distinct placement for the cross-vCPU wake case.
+
+The overall gate still failed: the 16-pair replay confirmed the 1-vCPU
+`getpid` (+26.52%, lower bound +23.76%) and pipe roundtrip (+16.29%, lower
+bound +15.14%) regressions against the unchanged 15% threshold. Logs,
+manifests, hashes, and estimates are in `benchmark/vm/.data/gate-4vcpu.J6OiEH/`.

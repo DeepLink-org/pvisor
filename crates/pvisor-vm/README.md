@@ -28,11 +28,9 @@ ARM KVM 不为实验内核回退到 GICv2。ARM64 内核已交叉编译，真实
 bundle 元数据、物理地址、长度和 SHA-256 在编译嵌入前验证；摘要检测损坏，
 不证明来源可信，构建者仍须信任本地构建输入。内核在进程内按需解包并共享。
 
-Linux x86_64/KVM 的单 vCPU Rust guest 默认启用 tickless，不要求 idle handoff。
-KVM 不提供 steal time 时，保留忙时 1 kHz 记账 tick。设
-`PVISOR_DIAG_NATIVE_TICKLESS=0` 可关闭 tickless。Linux x86_64/KVM 的多 vCPU Rust guest
-可用 `PVISOR_DIAG_NATIVE_TICKLESS=1` 开启空闲停 tick 和按需抢占，忙核保留 CPU 记账 tick。
-其他架构和 Linux 固件不变。验收方法见
+Linux x86_64/KVM 的 Rust guest 默认启用空闲停 tick 和按需抢占，不要求 idle handoff。
+仅单 vCPU 且 KVM 提供 steal time 时移除忙时 1 kHz CPU 记账 tick。设
+`PVISOR_DIAG_NATIVE_TICKLESS=0` 可关闭默认 tickless。其他架构和 Linux 固件不变。验收方法见
 [Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。

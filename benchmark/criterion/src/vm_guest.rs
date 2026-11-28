@@ -69,15 +69,9 @@ impl Subjects {
         logs: &Path,
         backend: &str,
         metric: &str,
+        cpus: u32,
     ) -> Result<Duration> {
         let startup = metric == vm_matrix::DIRECT_START;
-        let cpus = if startup {
-            4
-        } else if metric == "ipc-wake-cross-vcpu" {
-            2
-        } else {
-            1
-        };
         fs::create_dir_all(logs)?;
         let backing = tempfile::tempdir_in(batch)?;
         let root = backing.path().join("root");
@@ -165,7 +159,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
     ];
     let destination = batch.join("paired-diagnostic");
     fs::create_dir(&destination)?;
-    for (backend, metric, name) in vm_matrix::cells().filter(|(b, _, _)| *b != REFERENCE) {
+    for (backend, name, metric, cpus) in vm_matrix::cells().filter(|(b, ..)| *b != REFERENCE) {
         let row = rows
             .iter()
             .find(|row| row["condition"] == name)
@@ -183,7 +177,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
                 let (arm, subjects) = &arms[index];
                 let trial = destination.join(&name).join(block.to_string()).join(arm);
                 ns[index] = subjects
-                    .operation(&destination, &trial, backend, metric)?
+                    .operation(&destination, &trial, backend, &metric, cpus)?
                     .as_nanos() as f64;
             }
             changes.push(100.0 * (ns[1] / ns[0] - 1.0));
@@ -230,7 +224,8 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
         batch.join("manifest.json"),
         &json!({
             "benchmark":if startup {"B-VM-STARTUP-ENG"} else {"B-VM-GUEST-ENG"},
-            "vcpus":if startup {4} else {1},"memory_mib":256,
+            "vcpus":if startup {json!(4)} else {json!(vm_matrix::GUEST_VCPU_COUNTS)},
+            "memory_mib":256,
             "backing_fs":backing_fs.trim(),"host":checked(Command::new("uname").arg("-a"))?.trim(),
             "affinity":status.lines().find(|s| s.starts_with("Cpus_allowed_list:")),
             "harness_sha256":sha(&std::env::current_exe()?)?,
@@ -248,6 +243,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
         },
     )?;
     fs::write(batch.join("vm_guest.rs"), include_str!("vm_guest.rs"))?;
+    fs::write(batch.join("vm_matrix.rs"), include_str!("vm_matrix.rs"))?;
     let template = batch.join("template.ext4");
     let seed = tempfile::tempdir_in(&batch)?;
     let root = seed.path().join("root");
@@ -276,15 +272,16 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
             .map(|b| {
                 (
                     b,
-                    vm_matrix::DIRECT_START,
                     format!("{b}-{}", vm_matrix::DIRECT_START),
+                    vm_matrix::DIRECT_START.to_owned(),
+                    4,
                 )
             })
             .collect()
     } else {
         vm_matrix::cells().collect()
     };
-    for (backend, metric, name) in cells {
+    for (backend, name, metric, cpus) in cells {
         let logs = batch.join(&name);
         let mut index = 0u64;
         group.bench_function(name, |b| {
@@ -293,7 +290,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
                     index += 1;
                     let trial = logs.join(index.to_string());
                     subjects
-                        .operation(&batch, &trial, backend, metric)
+                        .operation(&batch, &trial, backend, &metric, cpus)
                         .with_context(|| format!("see {}", trial.display()))
                 })
                 .expect("valid guest measurements")

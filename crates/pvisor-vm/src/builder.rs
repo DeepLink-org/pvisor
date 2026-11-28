@@ -1064,18 +1064,14 @@ fn native_timer_args(
         return "";
     }
     let wall_only = wall_deadline.is_some_and(|value| value == "1");
-    if vcpus != 1 {
-        return if wall_only || tickless.is_some_and(|value| value == "1") {
-            " pvisor_wall_deadline=1"
-        } else {
-            ""
-        };
-    }
     // Preserve the wall-only diagnostic unless tickless is explicitly requested.
-    match (tickless.map(|value| value == "1"), wall_only) {
-        (Some(true), _) | (None, false) => " pvisor_wall_deadline=1 pvisor_cpu_runtime=1",
-        (_, true) => " pvisor_wall_deadline=1",
-        (Some(false), false) => "",
+    let tickless = tickless.map_or(!wall_only, |value| value == "1");
+    if tickless && vcpus == 1 {
+        " pvisor_wall_deadline=1 pvisor_cpu_runtime=1"
+    } else if tickless || wall_only {
+        " pvisor_wall_deadline=1"
+    } else {
+        ""
     }
 }
 
@@ -1162,9 +1158,11 @@ mod contract_tests {
     #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
     #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
     #[case::explicit_tickless(1, Some("1"), Some("1"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
-    #[case::smp_default(2, None, None, "")]
-    #[case::smp_tickless_keeps_busy_accounting(2, Some("1"), None, " pvisor_wall_deadline=1")]
-    #[case::smp_wall_only(2, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
+    #[case::smp_default(2, None, None, " pvisor_wall_deadline=1")]
+    #[case::four_vcpu_default(4, None, None, " pvisor_wall_deadline=1")]
+    #[case::smp_periodic_override(4, Some("0"), None, "")]
+    #[case::smp_tickless_keeps_busy_accounting(4, Some("1"), None, " pvisor_wall_deadline=1")]
+    #[case::smp_wall_only(4, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
     fn rust_native_timer_mode(
         #[case] vcpus: u8,
         #[case] tickless: Option<&str>,
