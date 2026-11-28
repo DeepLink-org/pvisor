@@ -25,6 +25,7 @@ struct CapData {
 
 unsafe extern "C" {
     fn ioctl(fd: i32, request: i32, ...) -> i32;
+    fn mknod(path: *const std::ffi::c_char, mode: u32, device: u64) -> i32;
     fn openpty(
         master: *mut i32,
         slave: *mut i32,
@@ -44,7 +45,13 @@ unsafe extern "C" {
 }
 
 fn check_headless_tty() {
-    for path in ["/dev/tty0", "/dev/tty1", "/dev/tty63"] {
+    for path in [
+        "/dev/tty0",
+        "/dev/tty1",
+        "/dev/tty63",
+        "/dev/fb0",
+        "/dev/input/event0",
+    ] {
         assert_eq!(
             fs::symlink_metadata(path).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
@@ -72,6 +79,16 @@ fn check_headless_tty() {
     let mut buf = [0; 3];
     master.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"pty");
+}
+
+fn check_diskless_device_lookup() {
+    // 1:3 is /dev/null in the character-device registry, not a block device.
+    let path = c"/dev/probe-block";
+    assert_eq!(unsafe { mknod(path.as_ptr(), 0o060600, 0x103) }, 0);
+    let path = path.to_str().unwrap();
+    assert!(fs::metadata(path).unwrap().file_type().is_block_device());
+    assert_eq!(fs::File::open(path).unwrap_err().raw_os_error(), Some(19)); // ENODEV
+    fs::remove_file(path).unwrap();
 }
 
 fn check_setid_writes() {
@@ -416,6 +433,7 @@ fn main() {
             }
             "--smp" => check_smp(args.next().unwrap().parse().unwrap()),
             "--check-headless-tty" => check_headless_tty(),
+            "--check-diskless-devices" => check_diskless_device_lookup(),
             "--check-tmpfs-read" => check_tmpfs_read(),
             "--check-write-cache" => {
                 check_write_cache();

@@ -2,8 +2,6 @@
 
 //! Kernel initialization.
 
-use core::sync::atomic::{AtomicU8, Ordering};
-
 use aster_cmdline::INIT_PROC_ARGS;
 use component::InitStage;
 use ostd::{cpu::CpuId, util::id_set::Id};
@@ -11,8 +9,8 @@ use spin::once::Once;
 
 use crate::{
     fs::{
-        initramfs, rootfs,
-        vfs::path::{FsPath, MountNamespace, Path, PathResolver},
+        rootfs,
+        vfs::path::{FsPath, MountNamespace, PathResolver},
     },
     prelude::*,
     process::{Process, spawn_init_process},
@@ -50,7 +48,6 @@ fn init() {
     crate::arch::init();
     crate::thread::init();
     crate::util::random::init();
-    crate::driver::init();
     crate::time::init();
     #[cfg(target_arch = "x86_64")]
     crate::time::idle::init();
@@ -149,9 +146,13 @@ fn first_kthread() {
     println!("Spawn the first kernel thread");
 
     let init_mnt_ns = MountNamespace::get_init_singleton();
-    let fs_resolver = init_mnt_ns.new_path_resolver();
-    init_in_first_kthread(&fs_resolver);
-    let boot_init = prepare_boot_init(fs_resolver);
+    let mut fs_resolver = init_mnt_ns.new_path_resolver();
+    init_in_first_kthread();
+    assert!(
+        ostd::boot::boot_info().initramfs.is_none(),
+        "external initramfs is unsupported"
+    );
+    rootfs::switch_to_rootfs(&mut fs_resolver).expect("failed to mount the virtio-fs root");
 
     print_banner();
 
@@ -159,73 +160,20 @@ fn first_kthread() {
         let karg = INIT_PROC_ARGS.get().unwrap();
         let argv = karg.argv().to_vec();
         let envp = karg.envp().to_vec();
-        boot_init
-            .spawn(argv, envp)
-            .expect("failed to run the init process")
+        spawn_rootfs_init(fs_resolver, argv, envp).expect("failed to run the init process")
     });
 }
 
-struct BootInit {
-    path_resolver: PathResolver,
-    init_path: Option<(Path, &'static str)>,
-}
-
-#[repr(u8)]
-enum BootSource {
-    Initramfs = 0,
-    Rootfs = 1,
-}
-
-pub(crate) fn booted_from_rootfs() -> bool {
-    BOOT_SOURCE.load(Ordering::Relaxed) == BootSource::Rootfs as u8
-}
-
-impl BootInit {
-    fn spawn(self, argv: Vec<CString>, envp: Vec<CString>) -> Result<Arc<Process>> {
-        let Self {
-            path_resolver,
-            init_path,
-        } = self;
-
-        // Only rootfs boot may have no init path; initramfs boot always provides one.
-        let Some((init_path, init_name)) = init_path else {
-            return spawn_default_rootfs_init(path_resolver, argv, envp);
-        };
-
-        println!("[kernel] running {} as the init process", init_name);
-        spawn_init_process(
-            path_resolver,
-            init_path,
-            with_init_argv0(init_name, argv),
-            envp,
-        )
-    }
-}
-
-fn prepare_boot_init(mut path_resolver: PathResolver) -> BootInit {
-    if let Ok(init_path) = initramfs::find_init(&path_resolver) {
-        BOOT_SOURCE.store(BootSource::Initramfs as u8, Ordering::Relaxed);
-        return BootInit {
-            path_resolver,
-            init_path: Some(init_path),
-        };
-    }
-
-    rootfs::switch_to_rootfs(&mut path_resolver)
-        .expect("neither an initramfs init nor a usable root filesystem was available");
-    let init_path = rootfs::find_init(&path_resolver).expect("failed to resolve rootfs init path");
-    BOOT_SOURCE.store(BootSource::Rootfs as u8, Ordering::Relaxed);
-    BootInit {
-        path_resolver,
-        init_path,
-    }
-}
-
-fn spawn_default_rootfs_init(
+fn spawn_rootfs_init(
     path_resolver: PathResolver,
     argv: Vec<CString>,
     envp: Vec<CString>,
 ) -> Result<Arc<Process>> {
+    if let Some((path, name)) = rootfs::find_init(&path_resolver)? {
+        println!("[kernel] running {} as the init process", name);
+        return spawn_init_process(path_resolver, path, with_init_argv0(name, argv), envp);
+    }
+
     // Linux probes the fallback init executables in this order:
     // Reference: <https://elixir.bootlin.com/linux/v6.19/source/init/main.c#L1634>.
     const DEFAULT_INIT_EXEC_PATHS: &[&str] = &["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
@@ -268,10 +216,10 @@ fn with_init_argv0(init_name: &str, mut argv: Vec<CString>) -> Vec<CString> {
 
 static INIT_PROCESS: Once<Arc<Process>> = Once::new();
 
-fn init_in_first_kthread(path_resolver: &PathResolver) {
+fn init_in_first_kthread() {
     component::init_all(InitStage::Kthread, component::parse_metadata!()).unwrap();
     crate::thread::init_in_first_kthread();
-    crate::fs::init_in_first_kthread(path_resolver);
+    crate::fs::init_in_first_kthread();
     crate::device::init_in_first_kthread();
     crate::net::init_in_first_kthread();
     #[cfg(not(target_arch = "loongarch64"))]
@@ -282,5 +230,3 @@ fn print_banner() {
     println!("");
     println!("pVisor Rust native kernel");
 }
-
-static BOOT_SOURCE: AtomicU8 = AtomicU8::new(BootSource::Initramfs as u8);

@@ -18,11 +18,13 @@ supervisor remain the execution architecture. Linux remains the default.
 ext2/exFAT disk filesystems, DRM/simpledrm, i8042, NVMe, MLS disk,
 virtio block/input drivers, RISC-V/LoongArch
 architectures, upstream CI/distribution and upstream branding assets are not
-imported. Generic PCI, framebuffer and input abstractions remain where shared
-code still depends on them. Legacy PCI probing is disabled on this MMIO profile.
+imported. The kernel does not scan partitions or register block devices.
+Legacy PCI probing is disabled on this MMIO profile.
 Confidential-guest default features are disabled.
 Root filesystem boot accepts only the `/dev/root` virtio-fs tag and `virtiofs`
 filesystem type; other root devices or unsupported filesystem candidates fail.
+External initramfs images are rejected. PID 1 is selected by `init=` on the
+mounted root, or by the usual rootfs init search when `init=` is absent.
 All registered filesystem types are `nodev` in `/proc/filesystems`: a virtio-fs
 mount source is a tag, not a path to a block device. Pseudo-filesystems and the
 in-memory bootstrap filesystem remain available.
@@ -103,9 +105,10 @@ The VMM copies the image into ordinary guest RAM and reserves the FDT tail.
 Linux ARM KVM hosts without GICv3 fail explicitly for this kernel.
 Captured task streams use raw virtio-serial character devices, separate from
 the primary TTY. PID 1 discovers their names under `/sys/class/virtio-ports`.
-With the product's `console=hvc0`, `/dev/console`, `/dev/tty` and PTYs remain
-available, but the guest does not register graphical `/dev/tty0`–`/dev/tty63`.
-An explicitly selected but unavailable console fails initialization.
+The default console is `hvc0`; `console=ttyS0` selects a serial console when
+available. `/dev/console`, `/dev/tty` and PTYs remain available. Graphical VTs,
+framebuffer devices and evdev are not built. An unsupported or unavailable
+console fails initialization.
 The guest supervisor can configure the virtio Ethernet device's IPv4 address,
 netmask and on-link default gateway through socket ioctls. These operations
 require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
@@ -541,7 +544,9 @@ python3 pvisor-kernel/tests/task_stdio.py --binary /path/to/vm_api_case \
 
 This checks immediate EOF and a multi-page binary input, byte-exact stdout,
 separate stderr, shared-rootfs contents and exit status in fresh two-vCPU VMs.
-It also checks that graphical VTs are absent and a PTY pair can transfer data.
+It also checks that graphical devices are absent, a PTY pair can transfer data,
+and a block-special inode can be created but cannot open a character device
+with the same major and minor numbers.
 
 ### Signal delivery on syscall return
 

@@ -6,7 +6,6 @@ use core::{
 };
 
 use align_ext::AlignExt;
-use aster_block::SECTOR_SIZE;
 use aster_util::slot_vec::SlotVec;
 use device_id::DeviceId;
 use hashbrown::HashMap;
@@ -358,7 +357,7 @@ impl InodeMeta {
 
     pub(crate) fn nr_sectors_allocated(&self) -> usize {
         self.blocks
-            .checked_mul(BLOCK_SIZE / SECTOR_SIZE)
+            .checked_mul(BLOCK_SIZE / 512)
             .expect("ramfs allocated sector count overflow")
     }
 

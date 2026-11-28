@@ -31,6 +31,7 @@ def main():
                     "7",
                     "--echo-stdin",
                     "--check-headless-tty",
+                    "--check-diskless-devices",
                 ],
                 input=payload,
                 capture_output=True,

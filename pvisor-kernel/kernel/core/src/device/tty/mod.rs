@@ -3,7 +3,7 @@
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::sync::LocalIrqDisabled;
 
-use self::{line_discipline::LineDiscipline, termio::CFontOp};
+use self::line_discipline::LineDiscipline;
 use crate::{
     device::{Device, DeviceType},
     dispatch_ioctl,
@@ -29,9 +29,7 @@ pub(super) mod ioctl_defs;
 mod line_discipline;
 mod serial;
 pub(super) mod termio;
-mod vt;
 
-pub(crate) use device::CONSOLE_DEVICE_ID;
 pub(super) use driver::TtyDriver;
 pub(super) use flags::TtyFlags;
 

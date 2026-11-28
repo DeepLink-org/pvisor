@@ -6,8 +6,6 @@
 
 #![no_std]
 #![deny(unsafe_code)]
-#![feature(alloc_io)]
-#![feature(array_try_from_fn)]
 #![feature(associated_type_defaults)]
 #![feature(btree_cursors)]
 #![feature(debug_closure_helpers)]
@@ -44,7 +42,6 @@ mod arch;
 pub mod context;
 mod cpu;
 pub mod device;
-mod driver;
 pub mod error;
 pub mod events;
 pub mod fs;

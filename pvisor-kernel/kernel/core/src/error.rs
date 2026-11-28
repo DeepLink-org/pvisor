@@ -219,39 +219,6 @@ impl From<(Error, usize)> for Error {
     }
 }
 
-impl From<aster_block::bio::BioEnqueueError> for Error {
-    fn from(error: aster_block::bio::BioEnqueueError) -> Self {
-        match error {
-            aster_block::bio::BioEnqueueError::IsFull => {
-                Error::with_message(Errno::EBUSY, "The request queue is full")
-            }
-            aster_block::bio::BioEnqueueError::Refused => {
-                Error::with_message(Errno::EBUSY, "Refuse to enqueue the bio")
-            }
-            aster_block::bio::BioEnqueueError::TooBig => {
-                Error::with_message(Errno::EINVAL, "Bio is too big")
-            }
-        }
-    }
-}
-
-impl From<aster_block::bio::BioStatus> for Error {
-    fn from(err_status: aster_block::bio::BioStatus) -> Self {
-        match err_status {
-            aster_block::bio::BioStatus::NotSupported => {
-                Error::with_message(Errno::EOPNOTSUPP, "I/O operation is not supported")
-            }
-            aster_block::bio::BioStatus::NoSpace => {
-                Error::with_message(Errno::ENOSPC, "Insufficient space on device")
-            }
-            aster_block::bio::BioStatus::IoError => {
-                Error::with_message(Errno::EIO, "I/O operation fails")
-            }
-            status => panic!("Can not convert the status: {:?} to an error", status),
-        }
-    }
-}
-
 impl From<io_util::IoError> for Error {
     fn from(error: io_util::IoError) -> Self {
         match error {
@@ -293,34 +260,6 @@ impl From<core::ffi::FromBytesUntilNulError> for Error {
 impl From<core::ffi::FromBytesWithNulError> for Error {
     fn from(_: core::ffi::FromBytesWithNulError) -> Self {
         Error::with_message(Errno::E2BIG, "Cannot find null in cstring")
-    }
-}
-
-impl From<cpio_decoder::error::Error> for Error {
-    fn from(cpio_error: cpio_decoder::error::Error) -> Self {
-        match cpio_error {
-            cpio_decoder::error::Error::MagicError => {
-                Error::with_message(Errno::EINVAL, "CPIO invalid magic number")
-            }
-            cpio_decoder::error::Error::Utf8Error => {
-                Error::with_message(Errno::EINVAL, "CPIO invalid utf-8 string")
-            }
-            cpio_decoder::error::Error::ParseIntError => {
-                Error::with_message(Errno::EINVAL, "CPIO parse int error")
-            }
-            cpio_decoder::error::Error::FileTypeError => {
-                Error::with_message(Errno::EINVAL, "CPIO invalid file type")
-            }
-            cpio_decoder::error::Error::FileNameError => {
-                Error::with_message(Errno::EINVAL, "CPIO invalid file name")
-            }
-            cpio_decoder::error::Error::BufferShortError => {
-                Error::with_message(Errno::EINVAL, "CPIO buffer is too short")
-            }
-            cpio_decoder::error::Error::IoError => {
-                Error::with_message(Errno::EIO, "CPIO buffer I/O error")
-            }
-        }
     }
 }
 

@@ -6,9 +6,7 @@ console = { name = "aster-console" }
 core = { name = "aster-core" }
 device = { name = "aster-device" }
 drm = { name = "aster-drm" }
-framebuffer = { name = "aster-framebuffer" }
 i8042 = { name = "aster-i8042" }
-input = { name = "aster-input" }
 logger = { name = "aster-logger" }
 mlsdisk = { name = "aster-mlsdisk" }
 network = { name = "aster-network" }

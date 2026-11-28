@@ -109,7 +109,7 @@ impl NaivePseudoFs {
             Arc::new_cyclic(move |weak_fs: &Weak<Self>| Self {
                 name,
                 _anon_device_id: anon_device_id,
-                sb: SuperBlock::new(magic, aster_block::BLOCK_SIZE, NAME_MAX, container_dev_id),
+                sb: SuperBlock::new(magic, PAGE_SIZE, NAME_MAX, container_dev_id),
                 root: Arc::new(PseudoInode::new(
                     ROOT_INO,
                     PseudoInodeType::Root,
@@ -215,7 +215,7 @@ impl PseudoInode {
         let metadata = Metadata {
             ino,
             size: 0,
-            optimal_block_size: aster_block::BLOCK_SIZE,
+            optimal_block_size: PAGE_SIZE,
             nr_sectors_allocated: 0,
             last_access_at: now,
             last_modify_at: now,

@@ -2,7 +2,6 @@
 
 pub mod file;
 mod fs_impls;
-pub(crate) mod initramfs;
 pub(crate) mod pipe;
 pub(crate) mod rootfs;
 pub(crate) mod thread_info;
@@ -20,7 +19,6 @@ use crate::{
             registry::FsAndRoot,
         },
     },
-    init,
     prelude::*,
 };
 
@@ -33,26 +31,23 @@ pub(crate) fn init_on_each_cpu() {
     fs_impls::init_on_each_cpu();
 }
 
-pub(crate) fn init_in_first_kthread(path_resolver: &PathResolver) {
+pub(crate) fn init_in_first_kthread() {
     fs_impls::init_in_first_kthread();
-    initramfs::init_in_first_kthread(path_resolver).unwrap();
 }
 
 pub(crate) fn init_in_first_process(ctx: &Context) {
     let fs = ctx.thread_local.borrow_fs();
     let path_resolver = fs.resolver().read();
 
-    if init::booted_from_rootfs() {
-        let dev_path = lookup_or_create_dev(&path_resolver).unwrap();
-        dev_path
-            .mount(
-                FsAndRoot::new(devtmpfs::singleton().clone()),
-                PerMountFlags::default(),
-                Some("devtmpfs".to_string()),
-                ctx,
-            )
-            .unwrap();
-    }
+    lookup_or_create_dev(&path_resolver)
+        .unwrap()
+        .mount(
+            FsAndRoot::new(devtmpfs::singleton().clone()),
+            PerMountFlags::default(),
+            Some("devtmpfs".to_string()),
+            ctx,
+        )
+        .unwrap();
 
     // Initialize the file table for the first process.
     let tty_path = FsPath::try_from("/dev/console").unwrap();
