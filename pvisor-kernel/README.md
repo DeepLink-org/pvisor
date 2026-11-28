@@ -257,7 +257,8 @@ Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
 competition. Work submission wakes the worker or its monitor; the monitor
-checks for stalled work only while there is a backlog. The wall-only diagnostic
+checks for stalled work only while there is a backlog on single-vCPU guests.
+The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
 To compare the periodic and wall-only modes, use the same native-enabled
@@ -265,7 +266,7 @@ To compare the periodic and wall-only modes, use the same native-enabled
 
 ```sh
 root=$(mktemp -d "$PWD/target/wall-deadline.XXXXXX")
-cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/wall_deadline.c -o "$root/probe"
+cc -static -pthread -O2 -Wall -Wextra -Werror pvisor-kernel/tests/wall_deadline.c -o "$root/probe"
 for mode in periodic deadline; do
     mkdir "$root/$mode"
     cp "$root/probe" "$root/$mode/probe"
@@ -289,11 +290,28 @@ the worker pool, also build `tests/deadline_scheduler.c` with
 no arguments and the same VM settings as the `deadline` arm.
 Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
 
+### Multi-vCPU idle tickless
+
+On Linux x86_64/KVM, `PVISOR_DIAG_NATIVE_TICKLESS=1` or
+`PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` selects per-vCPU idle tick suppression and
+one-shot preemption for multi-vCPU Rust native guests. The boot CPU owns the
+shared wall timer deadlines; remote changes request a rearm without waiting.
+Busy vCPUs retain the 1 kHz CPU accounting tick so process timers continue to
+include work done by threads running on different vCPUs. Unset both variables
+to retain the multi-vCPU periodic default. Host idle handoff remains single-vCPU.
+
+To validate, run `wall_deadline.c` with two or more vCPUs, once with both
+variables unset and `/probe smp-periodic`, then with `PVISOR_DIAG_NATIVE_TICKLESS=1`
+and `/probe smp-deadline`. Both runs must report `SMP_DEADLINE_OK` after
+validating an earlier wall deadline on an AP and a process CPU timer that
+expires while a peer thread runs on a different vCPU. The second run must
+also observe the reduction in idle IRQs.
+
 ### Single-vCPU tickless
 
 The pVisor VMM defaults to tickless for single-vCPU Rust native guests on
-Linux x86_64/KVM, independently of idle handoff. Linux firmware, multi-vCPU
-guests, and other host architectures or backends retain their existing modes.
+Linux x86_64/KVM, independently of idle handoff. Linux firmware and other host
+architectures or backends retain their existing modes.
 Without KVM steal time the guest logs a warning and retains the busy-time
 accounting tick, while still using wall and preemption deadlines.
 

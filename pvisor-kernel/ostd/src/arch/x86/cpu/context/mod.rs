@@ -378,8 +378,9 @@ impl UserContextApiInternal for UserContext {
                 continue;
             }
             hooks.pre_user_run(&guard);
-            self.user_context.run(guard);
-            hooks.post_user_run();
+            self.user_context.run(&guard);
+            hooks.post_user_run(&guard);
+            core::mem::forget(guard);
 
             let exception =
                 CpuException::new(self.user_context.trap_num, self.user_context.error_code);

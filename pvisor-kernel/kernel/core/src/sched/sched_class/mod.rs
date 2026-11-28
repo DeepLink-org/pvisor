@@ -195,7 +195,7 @@ impl SchedAttr {
             SchedPolicy::Fair(nice) => self.fair.update(nice),
             _ => {}
         });
-        Self::policy_changed();
+        self.policy_changed();
     }
 
     pub(crate) fn update_policy<T>(&self, f: impl FnOnce(&mut SchedPolicy) -> T) -> T {
@@ -210,14 +210,16 @@ impl SchedAttr {
             }
             ret
         });
-        Self::policy_changed();
+        self.policy_changed();
         result
     }
 
-    fn policy_changed() {
+    fn policy_changed(&self) {
         #[cfg(target_arch = "x86_64")]
-        if ostd::timer::event_timer_enabled() {
-            ostd::task::scheduler::check_preemption();
+        if ostd::timer::event_timer_enabled()
+            && let Some(cpu) = self.last_cpu()
+        {
+            refresh_preemption_on(cpu);
         }
     }
 
@@ -227,6 +229,18 @@ impl SchedAttr {
 
     fn set_last_cpu(&self, cpu_id: CpuId) {
         self.last_cpu.set_anyway(cpu_id);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn refresh_preemption_on(cpu: CpuId) {
+    use ostd::task::scheduler::check_preemption;
+
+    let irq = disable_local();
+    if irq.current_cpu() == cpu {
+        check_preemption();
+    } else {
+        ostd::smp::inter_processor_call(&cpu.into(), check_preemption);
     }
 }
 
@@ -271,7 +285,14 @@ impl Scheduler for ClassScheduler {
 
         #[cfg(target_arch = "x86_64")]
         if ostd::timer::event_timer_enabled() && !should_preempt {
-            rq.arm_preemption(&disable_local());
+            let irq = disable_local();
+            if irq.current_cpu() == cpu {
+                rq.arm_preemption(&irq);
+            } else {
+                // Do not program the sender's APIC for a remote contender.
+                drop(rq);
+                refresh_preemption_on(cpu);
+            }
         }
 
         should_preempt.then_some(cpu)

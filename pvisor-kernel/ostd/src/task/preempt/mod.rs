@@ -36,21 +36,23 @@ pub fn halt_cpu() {
     super::scheduler::might_preempt();
 }
 
-/// Waits in the single-vCPU idle task with a one-shot timer, restoring the
-/// scheduler tick before preemption.
+/// Waits in the idle task with a one-shot timer, restoring the compatibility
+/// tick before preemption when that tick is enabled.
 ///
 /// The callbacks run with local IRQs disabled and must not block or enable
 /// interrupts. `prepare` returns `(local_delay, offer_delay)` relative to now.
 /// The local delay may be omitted only when the event timer is enabled.
 /// Both delays are at most five seconds. `offer` is called with the offer
-/// delay, if any, after programming and before the halt.
+/// delay, if any, after programming and before the halt. Only a single-vCPU
+/// system may offer a host lease.
 /// `finish` runs after restoring the tick and receives the elapsed idle ticks.
 /// With the event timer enabled, interrupts that leave no task runnable
 /// cause another wait without restoring the tick.
 ///
 /// # Panics
 ///
-/// Panics outside sleepable task context, on SMP, or for an excessive delay.
+/// Panics outside sleepable task context, on SMP without event timers or with
+/// a host offer, or for an excessive delay.
 #[cfg(target_arch = "x86_64")]
 pub fn halt_cpu_until(
     mut prepare: impl FnMut() -> (Option<core::time::Duration>, Option<core::time::Duration>),
@@ -60,9 +62,9 @@ pub fn halt_cpu_until(
     use core::time::Duration;
 
     crate::task::atomic_mode::might_sleep();
-    assert_eq!(crate::cpu::num_cpus(), 1);
-
     let event_timer = crate::timer::event_timer_enabled();
+    let single_cpu = crate::cpu::num_cpus() == 1;
+    assert!(event_timer || single_cpu);
     let preempt = disable_preempt();
     let mut irq = crate::irq::disable_local();
     if !cpu_local::need_preempt() {
@@ -76,6 +78,7 @@ pub fn halt_cpu_until(
                     .chain(offer_delay)
                     .all(|delay| delay <= Duration::from_secs(5))
             );
+            assert!(single_cpu || offer_delay.is_none());
             crate::arch::timer::start_idle_timer(local_delay, &irq);
             if let Some(delay) = offer_delay {
                 offer(delay);

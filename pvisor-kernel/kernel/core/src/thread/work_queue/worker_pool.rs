@@ -271,10 +271,7 @@ impl Monitor {
         let (sleep_waiter, _) = Waiter::new_pair();
         let sleep_duration = Duration::from_millis(100);
         loop {
-            #[cfg(target_arch = "x86_64")]
-            let on_demand = ostd::timer::event_timer_enabled();
-            #[cfg(not(target_arch = "x86_64"))]
-            let on_demand = false;
+            let on_demand = super::on_demand_monitor();
             let backlog = |pool: &WorkerPool| pool.has_pending_work_items(CpuId::bsp());
             if on_demand {
                 self.work_available.wait_until(|| {

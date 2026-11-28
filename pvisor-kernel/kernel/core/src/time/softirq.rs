@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::{boxed::Box, vec, vec::Vec};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use aster_softirq::{SoftIrqLine, softirq_id::TIMER_SOFTIRQ_ID};
+#[cfg(target_arch = "x86_64")]
+use ostd::{
+    cpu::{CpuId, PinCurrentCpu},
+    irq::disable_local,
+    smp::inter_processor_call,
+};
 use ostd::{sync::RcuOption, timer};
 
 #[expect(clippy::type_complexity)]
@@ -12,15 +20,14 @@ pub(super) fn init() {
     SoftIrqLine::get(TIMER_SOFTIRQ_ID).enable(timer_softirq_handler);
 
     #[cfg(target_arch = "x86_64")]
-    if ostd::cpu::num_cpus() == 1
-        && ostd::boot::boot_info()
-            .kernel_cmdline
-            .split_ascii_whitespace()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "pvisor_wall_deadline=1")
+    if ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "pvisor_wall_deadline=1")
     {
         timer::enable_event_timer(|| {
-            WALL_EVENT_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
+            WALL_EVENT_PENDING.store(true, Ordering::Relaxed);
             raise_timer_softirq();
         });
         return;
@@ -35,13 +42,29 @@ fn raise_timer_softirq() {
 }
 
 #[cfg(target_arch = "x86_64")]
-static WALL_EVENT_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static WALL_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
+static WALL_REARM_QUEUED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn rearm_wall_timer() {
-    let _irq = ostd::irq::disable_local();
-    if !WALL_EVENT_PENDING.load(core::sync::atomic::Ordering::Relaxed) {
+    let irq = disable_local();
+    // The shared wall queues have one APIC owner. Remote updates never wait
+    // for the owner: the caller may still hold its individual timer's lock.
+    if irq.current_cpu() == CpuId::bsp() {
+        rearm_on_bsp();
+    } else if !WALL_REARM_QUEUED.swap(true, Ordering::AcqRel) {
+        inter_processor_call(&CpuId::bsp().into(), || {
+            WALL_REARM_QUEUED.swap(false, Ordering::AcqRel);
+            rearm_on_bsp();
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn rearm_on_bsp() {
+    if !WALL_EVENT_PENDING.load(Ordering::Relaxed) {
         timer::set_event_timer(super::clocks::next_wall_timer());
     }
 }
@@ -83,8 +106,8 @@ fn timer_softirq_handler() {
     }
     #[cfg(target_arch = "x86_64")]
     if timer::event_timer_enabled() {
-        let _irq = ostd::irq::disable_local();
-        WALL_EVENT_PENDING.store(false, core::sync::atomic::Ordering::Relaxed);
-        rearm_wall_timer();
+        let _irq = disable_local();
+        WALL_EVENT_PENDING.store(false, Ordering::Relaxed);
+        rearm_on_bsp();
     }
 }

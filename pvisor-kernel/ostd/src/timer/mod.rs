@@ -29,16 +29,23 @@ pub const TIMER_FREQ: u64 = 1000;
 
 /// Enables the APIC event timer alongside the busy-time tick on x86-64.
 ///
-/// Call once after APIC initialization on a single-vCPU system. `on_event`
+/// Call once on the BSP after APIC initialization. `on_event`
 /// runs with local interrupts disabled when the requested deadline expires.
 /// It must not block or enable interrupts.
 ///
 /// # Panics
 ///
-/// Panics on SMP or if called twice.
+/// Panics if called on an AP or called twice.
 #[cfg(target_arch = "x86_64")]
 pub fn enable_event_timer(on_event: fn()) {
     crate::arch::timer::enable_event_timer(on_event);
+}
+
+/// Applies the selected APIC timer mode to this CPU. Call during per-CPU
+/// initialization, after APIC setup and before enabling scheduler or tick users.
+#[cfg(target_arch = "x86_64")]
+pub fn init_event_timer_on_cpu() {
+    crate::arch::timer::init_event_timer_on_cpu();
 }
 
 /// Reports whether the x86-64 APIC event timer is enabled.
@@ -61,7 +68,8 @@ pub fn set_event_timer(delay: Option<core::time::Duration>) {
 
 /// Replaces the compatibility tick with a CPU-runtime event deadline.
 ///
-/// Call once after enabling the event timer, before registering tick users.
+/// Call once on a single-vCPU guest after enabling the event timer, before
+/// registering tick users. Panics on SMP.
 /// Returns `false` and leaves the tick unchanged without KVM steal time.
 /// The callback runs with local interrupts disabled and must not block.
 #[cfg(target_arch = "x86_64")]
@@ -77,9 +85,11 @@ pub fn cpu_runtime_enabled() -> bool {
 
 /// Samples TSC time minus KVM's reported vCPU scheduling delay, in nanoseconds.
 ///
-/// Requires initialized CPU runtime support and disabled local interrupts.
+/// Returns `None` if CPU-runtime accounting is disabled. Requires disabled
+/// local interrupts so the sample belongs to the current CPU.
 #[cfg(target_arch = "x86_64")]
-pub fn read_cpu_runtime_ns(irq: &crate::irq::DisabledLocalIrqGuard) -> u64 {
+#[inline]
+pub fn read_cpu_runtime_ns(irq: &crate::irq::DisabledLocalIrqGuard) -> Option<u64> {
     crate::arch::timer::read_cpu_runtime_ns(irq)
 }
 

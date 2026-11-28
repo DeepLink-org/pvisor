@@ -149,9 +149,7 @@ impl UserModeHooks for Context<'_> {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn post_user_run(&self) {
-        if ostd::timer::cpu_runtime_enabled() {
-            crate::time::cpu_runtime::user_boundary(self.task, false, &ostd::irq::disable_local());
-        }
+    fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
+        crate::time::cpu_runtime::user_boundary(self.task, false, guard);
     }
 }

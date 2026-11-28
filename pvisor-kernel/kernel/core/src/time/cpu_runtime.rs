@@ -34,7 +34,8 @@ cpu_local! {
 }
 
 pub(super) fn init() {
-    if timer::event_timer_enabled()
+    if ostd::cpu::num_cpus() == 1
+        && timer::event_timer_enabled()
         && boot_info()
             .kernel_cmdline
             .split_ascii_whitespace()
@@ -48,9 +49,11 @@ pub(super) fn init() {
 
 #[inline]
 fn account(irq: &DisabledLocalIrqGuard, next_user: Option<bool>) -> Option<Segment> {
+    let now = timer::read_cpu_runtime_ns(irq)?;
     let state = CURRENT.get_with(irq);
+    let state = state.deref_target();
     let mut segment = state.get()?;
-    let now = timer::read_cpu_runtime_ns(irq).max(segment.start);
+    let now = now.max(segment.start);
     let elapsed = now - segment.start;
     segment.start = now;
     if segment.user {
@@ -110,9 +113,6 @@ pub(crate) fn flush() {
 }
 
 pub(crate) fn user_boundary(task: &Task, user: bool, irq: &DisabledLocalIrqGuard) {
-    if !timer::cpu_runtime_enabled() {
-        return;
-    }
     // Preserve the deadline on kernel entry: its APIC IRQ may already be
     // pending. Check runtime again in the handler before dispatch.
     if account(irq, Some(user)).is_some_and(|segment| user && segment.has_timers) {
@@ -130,7 +130,7 @@ pub(crate) fn switch_in(task: &Task) {
     }
     let irq = disable_local();
     CURRENT.get_with(&irq).set(Some(Segment {
-        start: timer::read_cpu_runtime_ns(&irq),
+        start: timer::read_cpu_runtime_ns(&irq).unwrap(),
         pending_user: 0,
         pending_kernel: 0,
         user: false,

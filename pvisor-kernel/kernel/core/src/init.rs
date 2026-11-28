@@ -62,6 +62,8 @@ fn init() {
 }
 
 fn init_on_each_cpu() {
+    #[cfg(target_arch = "x86_64")]
+    ostd::timer::init_event_timer_on_cpu();
     crate::sched::init_on_each_cpu();
     crate::process::init_on_each_cpu();
     crate::fs::init_on_each_cpu();
@@ -136,6 +138,9 @@ fn ap_idle_loop() {
     );
 
     loop {
+        #[cfg(target_arch = "x86_64")]
+        crate::time::idle::wait();
+        #[cfg(not(target_arch = "x86_64"))]
         ostd::task::halt_cpu();
     }
 }

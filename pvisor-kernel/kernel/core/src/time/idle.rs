@@ -9,6 +9,7 @@ use ostd::{
     arch::device::io_port::ReadWriteAccess,
     boot::boot_info,
     cpu::{CpuId, num_cpus},
+    cpu_local_cell,
     io::IoPort,
     irq::IrqLine,
     task::{halt_cpu, halt_cpu_until},
@@ -33,7 +34,9 @@ struct IdleHandoff {
 
 static HANDOFF: Once<IdleHandoff> = Once::new();
 static PROBE_PENDING: AtomicBool = AtomicBool::new(true);
-static IN_ONESHOT_WAIT: AtomicBool = AtomicBool::new(false);
+cpu_local_cell! {
+    static IN_ONESHOT_WAIT: bool = false;
+}
 
 pub(crate) fn init() {
     if num_cpus() == 1
@@ -58,7 +61,7 @@ fn register_wake_irq() -> Option<IrqLine> {
 }
 
 pub(super) fn in_oneshot_wait() -> bool {
-    IN_ONESHOT_WAIT.load(Ordering::Relaxed)
+    IN_ONESHOT_WAIT.load()
 }
 
 pub(crate) fn wait() {
@@ -70,7 +73,7 @@ pub(crate) fn wait() {
     }
     halt_cpu_until(
         || {
-            IN_ONESHOT_WAIT.store(true, Ordering::Relaxed);
+            IN_ONESHOT_WAIT.store(true);
             let Some(handoff) = handoff else {
                 return (None, None);
             };
@@ -102,8 +105,9 @@ pub(crate) fn wait() {
             }
         },
         |ticks| {
-            IN_ONESHOT_WAIT.store(false, Ordering::Relaxed);
-            CpuTimeStatsManager::singleton().add_idle_time(CpuId::bsp(), ticks);
+            IN_ONESHOT_WAIT.store(false);
+            // The idle callback runs with local IRQs disabled.
+            CpuTimeStatsManager::singleton().add_idle_time(CpuId::current_racy(), ticks);
             if !event_timer {
                 clocks::update_coarse_clock();
             }

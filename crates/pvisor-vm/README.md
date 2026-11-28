@@ -30,8 +30,10 @@ bundle 元数据、物理地址、长度和 SHA-256 在编译嵌入前验证；�
 
 Linux x86_64/KVM 的单 vCPU Rust guest 默认启用 tickless，不要求 idle handoff。
 KVM 不提供 steal time 时，保留忙时 1 kHz 记账 tick。设
-`PVISOR_DIAG_NATIVE_TICKLESS=0` 可关闭 tickless；多 vCPU、其他架构和 Linux 固件不变。
-定时器模式和验收方法见 [Rust native kernel](../../pvisor-kernel/README.md#single-vcpu-tickless)。
+`PVISOR_DIAG_NATIVE_TICKLESS=0` 可关闭 tickless。Linux x86_64/KVM 的多 vCPU Rust guest
+可用 `PVISOR_DIAG_NATIVE_TICKLESS=1` 开启空闲停 tick 和按需抢占，忙核保留 CPU 记账 tick。
+其他架构和 Linux 固件不变。验收方法见
+[Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
 注册期间 CPU 继续停在启动屏障，由运行时在回调完成后首次恢复；
