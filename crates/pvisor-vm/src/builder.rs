@@ -393,21 +393,11 @@ impl<B: Backend> Builder<B> {
             if uses_default_cmdline {
                 prolog.push_str(" loglevel=warn");
             }
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && self.resources.vcpu_config().vcpu_count == 1
-            {
-                let tickless = std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref()
-                    == Some(std::ffi::OsStr::new("1"));
-                if tickless
-                    || std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref()
-                        == Some(std::ffi::OsStr::new("1"))
-                {
-                    prolog.push_str(" pvisor_wall_deadline=1");
-                }
-                if tickless {
-                    prolog.push_str(" pvisor_cpu_runtime=1");
-                }
-            }
+            prolog.push_str(native_timer_args(
+                self.resources.vcpu_config().vcpu_count,
+                std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref(),
+                std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref(),
+            ));
         }
         if self.guest_idle {
             command
@@ -1065,6 +1055,23 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
     }
 }
 
+fn native_timer_args(
+    vcpus: u8,
+    tickless: Option<&std::ffi::OsStr>,
+    wall_deadline: Option<&std::ffi::OsStr>,
+) -> &'static str {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || vcpus != 1 {
+        return "";
+    }
+    let wall_only = wall_deadline.is_some_and(|value| value == "1");
+    // Preserve the wall-only diagnostic unless tickless is explicitly requested.
+    match (tickless.map(|value| value == "1"), wall_only) {
+        (Some(true), _) | (None, false) => " pvisor_wall_deadline=1 pvisor_cpu_runtime=1",
+        (_, true) => " pvisor_wall_deadline=1",
+        (Some(false), false) => "",
+    }
+}
+
 /// Custom init has a narrow, validated command contract instead of exposing a
 /// raw kernel-command-line setter or inheriting arbitrary host environment.
 fn command_line<A: Architecture>(
@@ -1139,6 +1146,33 @@ mod contract_tests {
             environment: Default::default(),
             working_directory: "/".into(),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::single_vcpu_default(1, None, None, " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::wall_only_disabled(1, None, Some("0"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::periodic_override(1, Some("0"), None, "")]
+    #[case::wall_only(1, None, Some("1"), " pvisor_wall_deadline=1")]
+    #[case::wall_only_with_cpu_runtime_disabled(1, Some("0"), Some("1"), " pvisor_wall_deadline=1")]
+    #[case::explicit_tickless(1, Some("1"), Some("1"), " pvisor_wall_deadline=1 pvisor_cpu_runtime=1")]
+    #[case::smp_default(2, None, None, "")]
+    #[case::smp_override(2, Some("1"), Some("1"), "")]
+    fn rust_native_timer_mode(
+        #[case] vcpus: u8,
+        #[case] tickless: Option<&str>,
+        #[case] wall_deadline: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        use std::ffi::OsStr;
+        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            expected
+        } else {
+            ""
+        };
+        assert_eq!(
+            native_timer_args(vcpus, tickless.map(OsStr::new), wall_deadline.map(OsStr::new)),
+            expected
+        );
     }
 
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]

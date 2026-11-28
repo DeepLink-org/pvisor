@@ -118,13 +118,13 @@ Do not treat this as Linux syscall or workload compatibility.
 
 On Linux x86_64/KVM, opt in through `VmConfiguration::guest_idle_handoff`.
 The embedded guest uses ABI v2 only with one vCPU; Linux-specific compaction
-policy and SMP are unsupported for this guest. Busy tasks keep the scheduler
-tick. In idle, the APIC uses a one-shot for the earliest pending guest timer,
-with a five-second maximum wait. Elapsed time still advances from the TSC.
-Device interrupts can wake the guest earlier.
+policy and SMP are unsupported for this guest. In idle, the APIC uses a
+one-shot for the earliest pending guest timer. Host offers are capped at five
+seconds. Elapsed time still advances from the TSC. Device interrupts can wake
+the guest earlier. The handoff is independent of [tickless](#single-vcpu-tickless).
 Clocksource and vDSO updates share an explicit 100 ms monotonic timer rather
-than counting scheduler ticks. This deadline and periodic worker timers remain
-active while idle. Short budgets may grant pause-only handoffs without meeting
+than counting scheduler ticks. This deadline remains active while idle.
+Short budgets may grant pause-only handoffs without meeting
 the default one-second offload limit.
 
 On KVM with MSI injection, the guest registers a dedicated APIC wake vector
@@ -132,7 +132,7 @@ before enabling event-driven acquisition. The host sends one interrupt on arm
 so a guest already in `HLT` can offer promptly; the interrupt grants no lease.
 Steady-state unarmed idle needs neither probe-only wakeups nor PIO probes.
 Without the negotiated extension, ABI v2 retains a
-50 ms probe retry. Without opt-in, the existing timer path is unchanged.
+50 ms probe retry. Without opt-in, the guest does not offer a host lease.
 The VMM parks the vCPU on an accepted offer until wake or claim. A claimed
 pause requires explicit Host resume; the offer does not reclaim RAM.
 
@@ -253,18 +253,15 @@ data policy. Plain mutable passthrough and unqualified bind mounts are unchanged
 
 ### Wall-clock deadline diagnostic
 
-On Linux x86_64/KVM, set `PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` for a
-single-vCPU Rust native VM to enable the guest's APIC event timer, with or
-without idle handoff. Wall-clock timer queues request their earliest deadline
-instead of being scanned by the scheduler tick. The idle loop uses that same
-hardware deadline and restores the tick only when a task needs to run.
-Runqueue changes arm a separate one-shot preemption deadline when there is
-competition. The 1 kHz tick still runs while busy for CPU-time accounting
-and POSIX CPU-time timers. Work submission wakes the worker or its monitor;
-the monitor checks for stalled work only while there is a backlog.
-Linux firmware, SMP, ARM64, and the default mode do not opt in.
+Wall-clock timer queues request their earliest APIC deadline instead of
+being scanned by the scheduler tick. The idle loop uses that same hardware
+deadline. Runqueue changes arm a one-shot preemption deadline when there is
+competition. Work submission wakes the worker or its monitor; the monitor
+checks for stalled work only while there is a backlog. The wall-only diagnostic
+keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
-With a native-enabled `vm_api_case` built from the same bundle for both runs:
+To compare the periodic and wall-only modes, use the same native-enabled
+`vm_api_case` on Linux x86_64/KVM:
 
 ```sh
 root=$(mktemp -d "$PWD/target/wall-deadline.XXXXXX")
@@ -274,7 +271,8 @@ for mode in periodic deadline; do
     cp "$root/probe" "$root/$mode/probe"
     enabled=0
     if [ "$mode" = deadline ]; then enabled=1; fi
-    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_WALL_DEADLINE="$enabled" \
+    PVISOR_GUEST_KERNEL=rust-native PVISOR_DIAG_NATIVE_TICKLESS=0 \
+        PVISOR_DIAG_NATIVE_WALL_DEADLINE="$enabled" \
         timeout 20 target/release/examples/vm_api_case \
         --rootfs "$root/$mode" --cpus 1 --memory 256 -- /probe "$mode"
 done
@@ -288,15 +286,23 @@ measure wake lateness relative to a 200 µs timerfd deadline, not throughput.
 To check preemption without voluntary yields and alarm delivery through
 the worker pool, also build `tests/deadline_scheduler.c` with
 `cc -static -pthread -O2 -Wall -Wextra -Werror`. Run the resulting probe with
-no arguments and the same VM settings plus `PVISOR_DIAG_NATIVE_WALL_DEADLINE=1`.
+no arguments and the same VM settings as the `deadline` arm.
 Expect `DEADLINE_SCHEDULER_OK` and an authenticated exit of zero.
 
-### Experimental CPU-runtime deadlines
+### Single-vCPU tickless
 
-`PVISOR_DIAG_NATIVE_TICKLESS=1` selects wall deadlines and removes the
-remaining 1 kHz accounting tick on a single-vCPU Linux x86_64/KVM Rust
-native VM with KVM steal-time support. Without steal time the guest logs
-a warning and retains the accounting tick. The default does not change.
+The pVisor VMM defaults to tickless for single-vCPU Rust native guests on
+Linux x86_64/KVM, independently of idle handoff. Linux firmware, multi-vCPU
+guests, and other host architectures or backends retain their existing modes.
+Without KVM steal time the guest logs a warning and retains the busy-time
+accounting tick, while still using wall and preemption deadlines.
+
+Set `PVISOR_DIAG_NATIVE_TICKLESS=0` to restore the periodic path when idle
+handoff is disabled. With handoff enabled, the guest still uses one-shots while
+idle. `PVISOR_DIAG_NATIVE_WALL_DEADLINE=1` selects wall and preemption
+deadlines with a busy-time accounting tick. An explicit
+`PVISOR_DIAG_NATIVE_TICKLESS=1` takes precedence over the wall-only setting.
+
 The APIC wakes for wall timers, CPU-runtime timers, and scheduler deadlines.
 The 100 ms clock/vDSO maintenance timer and explicitly recurring timers
 still run.
@@ -308,14 +314,14 @@ steal time does not distinguish time spent in host exit handling or a
 deliberate pause of a busy vCPU; this mode does not provide exact accounting
 for those intervals.
 
-With this selector, run `wall_deadline.c` in `tickless` mode to check that
-a lone busy task no longer sees the periodic tick. Build `tests/cpu_runtime.c`
-with `cc -static -O2 -Wall -Wextra -Werror` and run it with `ordinary`, or
+With both diagnostic variables unset, run `wall_deadline.c` with `tickless`
+to check that a lone busy task no longer sees the periodic tick. Build
+`tests/cpu_runtime.c` with `cc -static -O2 -Wall -Wextra -Werror` and run it with `ordinary`, or
 with `contended` while a CPU-bound host process competes on the same logical
 CPU. It verifies that sleeping does not advance thread CPU time, and that
 process and thread CPU timers wait for execution time, not just wall time.
 See the [CPU-runtime engineering measurements](../benchmark/evidence/native-cpu-runtime.md)
-for the cost of enabling this mode.
+for the measured cost of this mode.
 
 ## Tests and hardware acceptance
 

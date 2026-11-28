@@ -33,12 +33,17 @@ fn native_idle_handoff() {
         std::fs::create_dir(root.path().join(dir)).unwrap();
     }
     std::fs::copy(probe, root.path().join("probe")).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", "native_idle_handoff", "--nocapture"])
         .env(CHILD, root.path())
-        .env("PVISOR_GUEST_KERNEL", "rust-native")
-        .spawn()
-        .unwrap();
+        .env("PVISOR_GUEST_KERNEL", "rust-native");
+    if std::env::var(DIAGNOSTIC).as_deref() == Ok(PERIODIC_CONTROL) {
+        command
+            .env("PVISOR_DIAG_NATIVE_TICKLESS", "0")
+            .env_remove("PVISOR_DIAG_NATIVE_WALL_DEADLINE");
+    }
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait().unwrap() {

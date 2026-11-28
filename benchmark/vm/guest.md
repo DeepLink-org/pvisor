@@ -38,6 +38,8 @@ SHA、制品哈希、逐次命令与日志、Criterion 样本及 `comparison/rep
 
 每次操作在新 VM 中执行，1 vCPU（跨 vCPU 唤醒项为 2 vCPU）、256 MiB、相同的静态工作负载，用 guest 的
 `CLOCK_MONOTONIC` 计时。启动、关机、准备目录/镜像、挂载和文件内容回读校验不计入。
+两版各用自身的默认定时器策略：单 vCPU Rust native 的默认 tickless 模式会纳入门禁；
+跨 vCPU 唤醒项仍使用多 vCPU 路径。复现门禁时不要设置定时器诊断变量。
 每个 cell 用 Flat 采样，10 个统计样本，100 ms 预热和 1 秒目标测量预算；
 不丢慢样本。它不是跨机器的排行榜，也不衡量 VM 启动、内存占用或尾延迟。
 
