@@ -1301,11 +1301,25 @@ impl OverlayFs {
     pub(super) fn forget(&mut self, ino: u64, nlookup: u64) {
         let profile = self.profile.clone();
         let _span = profile.span("forget");
+        self.drop_lookups(ino, nlookup);
+        self.reclaim_inode(ino);
+    }
+
+    fn drop_lookups(&mut self, ino: u64, nlookup: u64) {
         if let Some(node) = self.nodes.get_mut(&ino) {
             node.lookups = node.lookups.saturating_sub(nlookup);
         }
-        self.reclaim_inode(ino);
     }
+
+    pub(super) fn batch_forget(&mut self, nodes: &[fuser::fuse_forget_one]) {
+        let profile = self.profile.clone();
+        let _span = profile.span("batch_forget");
+        for node in nodes {
+            self.drop_lookups(node.nodeid, node.nlookup);
+        }
+        self.reclaim_inodes(nodes.iter().map(|node| node.nodeid));
+    }
+
     pub(super) fn lookup(&mut self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let profile = self.profile.clone();
         let _span = profile.span("lookup");
@@ -2690,6 +2704,47 @@ mod tests {
         assert_eq!(
             overlay.file_io_lease(1).err().unwrap().raw_os_error(),
             Some(libc::EBADF)
+        );
+    }
+
+    #[test]
+    fn batch_forget_applies_all_counts_and_scans_objects_once() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("lower");
+        fs::create_dir(&lower).unwrap();
+        let mut fs = OverlayFs::new(vec![lower.clone()], root.path().join("upper"), None).unwrap();
+        let [live, pending, drop_a, drop_b] = ["live", "pending", "drop_a", "drop_b"].map(|name| {
+            fs::write(lower.join(name), b"").unwrap();
+            let (ino, _) = fs.inode_for_path_with_metadata(name.into()).unwrap();
+            fs.retain_lookup(ino);
+            ino
+        });
+        fs.retain_lookup(live);
+        fs.retain_lookup(live);
+        fs.retain_lookup(drop_a);
+        fs.pending_inodes.insert(pending, 1);
+        let profile = pvisor_overlay_core::profile::Profile::enabled("batch-forget");
+        fs.profile = profile.clone();
+        let forget = |nodeid, nlookup| fuser::fuse_forget_one { nodeid, nlookup };
+        fs.batch_forget(&[
+            forget(live, 1),
+            forget(drop_a, 1),
+            forget(pending, 1),
+            forget(live, 1),
+            forget(drop_a, 1),
+            forget(drop_b, u64::MAX),
+            forget(FUSE_ROOT_ID, 1),
+            forget(u64::MAX, 1),
+        ]);
+        assert_eq!(fs.nodes[&live].lookups, 1);
+        assert_eq!(fs.nodes[&pending].lookups, 0);
+        assert!(fs.nodes.contains_key(&FUSE_ROOT_ID));
+        assert!(!fs.nodes.contains_key(&drop_a));
+        assert!(!fs.nodes.contains_key(&drop_b));
+        assert_eq!(fs.by_object.len(), 2);
+        assert_eq!(
+            profile.report().unwrap().measurements["reclaim_objects_scanned"].units,
+            4
         );
     }
 
