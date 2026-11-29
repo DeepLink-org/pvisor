@@ -52,6 +52,8 @@ pub struct Balloon {
     frozen: bool,
     config: VirtioBalloonConfig,
     pending_report: Option<(u16, std::sync::Arc<super::super::memory_gate::FreeReport>)>,
+    #[cfg(target_os = "linux")]
+    native_windows: Option<Vec<(vm_memory::GuestAddress, usize)>>,
 }
 
 impl Balloon {
@@ -66,7 +68,18 @@ impl Balloon {
             frozen: false,
             config: VirtioBalloonConfig::default(),
             pending_report: None,
+            #[cfg(target_os = "linux")]
+            native_windows: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_native_ram_policy(
+        mut self,
+        windows: Vec<(vm_memory::GuestAddress, usize)>,
+    ) -> Self {
+        self.native_windows = Some(windows);
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -122,35 +135,15 @@ impl Balloon {
                 // reserved until the pager completes its quiesced transition.
                 break;
             }
-            for desc in head.into_iter() {
-                // Free-page reporting is advisory: acknowledge the buffer even
-                // when the cold pager owns all destructive RAM transitions.
-                if !discard_allowed {
-                    continue;
-                }
-                let host_addr = mem.get_host_address(desc.addr).unwrap();
-                debug!(
-                    "balloon: should release guest_addr={:?} host_addr={:p} len={}",
-                    desc.addr, host_addr, desc.len
-                );
+            if discard_allowed {
                 #[cfg(target_os = "linux")]
-                let advice = libc::MADV_DONTNEED;
-                #[cfg(target_os = "macos")]
-                let advice = libc::MADV_FREE;
-                // SAFETY: the descriptor refers to guest-owned free RAM under this lease.
-                if unsafe {
-                    libc::madvise(
-                        host_addr as *mut libc::c_void,
-                        desc.len.try_into().unwrap(),
-                        advice,
-                    )
-                } != 0
-                {
-                    warn!(
-                        "balloon: host discard failed: {}",
-                        std::io::Error::last_os_error()
-                    );
+                if let Some(windows) = &self.native_windows {
+                    super::linux_report::discard(mem, windows, head);
+                } else {
+                    discard_legacy_report(mem, head);
                 }
+                #[cfg(target_os = "macos")]
+                discard_legacy_report(mem, head);
             }
 
             have_used = true;
@@ -160,6 +153,23 @@ impl Balloon {
         }
 
         have_used
+    }
+}
+
+fn discard_legacy_report(mem: &GuestMemoryMmap, head: super::super::queue::DescriptorChain<'_>) {
+    for desc in head.into_iter() {
+        let host_addr = mem.get_host_address(desc.addr).unwrap();
+        #[cfg(target_os = "linux")]
+        let advice = libc::MADV_DONTNEED;
+        #[cfg(target_os = "macos")]
+        let advice = libc::MADV_FREE;
+        // SAFETY: The descriptor refers to guest-owned free RAM under the device lease.
+        if unsafe { libc::madvise(host_addr.cast(), desc.len as usize, advice) } != 0 {
+            warn!(
+                "balloon: host discard failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 

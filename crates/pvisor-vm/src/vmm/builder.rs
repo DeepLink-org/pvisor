@@ -1109,7 +1109,12 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     }
 
     #[cfg(not(feature = "tee"))]
-    attach_balloon_device(&mut vmm, event_manager, intc.clone())?;
+    attach_balloon_device(
+        &mut vmm,
+        event_manager,
+        intc.clone(),
+        vm_resources.rust_native_kernel.then(|| _shm_manager.regions()),
+    )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
     let mut console_id = 0;
@@ -2617,10 +2622,17 @@ fn attach_balloon_device(
     vmm: &mut Vmm,
     event_manager: &mut EventManager,
     intc: IrqChip,
+    _native_windows: Option<Vec<(GuestAddress, usize)>>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
-    let balloon = Arc::new(Mutex::new(crate::devices::virtio::Balloon::new().unwrap()));
+    let balloon = crate::devices::virtio::Balloon::new().unwrap();
+    #[cfg(target_os = "linux")]
+    let balloon = match _native_windows {
+        Some(windows) => balloon.with_native_ram_policy(windows),
+        None => balloon,
+    };
+    let balloon = Arc::new(Mutex::new(balloon));
 
     event_manager
         .add_subscriber(balloon.clone())

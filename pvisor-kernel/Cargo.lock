@@ -321,6 +321,7 @@ dependencies = [
  "id-alloc",
  "int-to-c-enum",
  "io-util",
+ "osdk-frame-allocator",
  "ostd",
  "ostd-pod",
  "short-vis-path",

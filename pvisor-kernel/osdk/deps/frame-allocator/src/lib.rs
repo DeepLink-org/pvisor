@@ -38,6 +38,7 @@ use ostd::{
 
 mod cache;
 mod chunk;
+pub mod free_report;
 mod pools;
 mod set;
 mod smp_counter;

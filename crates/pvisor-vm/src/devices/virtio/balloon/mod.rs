@@ -1,5 +1,7 @@
 mod device;
 mod event_handler;
+#[cfg(target_os = "linux")]
+mod linux_report;
 
 pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
 pub use self::device::Balloon;

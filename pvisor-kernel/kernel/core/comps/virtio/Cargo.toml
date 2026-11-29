@@ -31,6 +31,7 @@ zerocopy.workspace = true
 
 [target.x86_64-unknown-none.dependencies]
 aster-cmdline.workspace = true
+osdk-frame-allocator.workspace = true
 tdx-guest = { workspace = true, optional = true }
 
 [target.riscv64imac-unknown-none-elf.dependencies]

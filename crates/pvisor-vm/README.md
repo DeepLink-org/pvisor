@@ -47,6 +47,15 @@ Linux x86_64/KVM 的全新 Rust native VM 默认尝试使用宿主透明大页�
 THP 策略。日志中的 `advised_bytes` 只是请求范围，不是宿主实际大页驻留量，
 也不是 KVM 二阶段大页覆盖率。此开关不改变 guest 空闲页报告行为。
 
+Linux/KVM 的 Rust native guest 空闲页回收按实际宿主 RAM 映射分段，只在同一
+映射内合并相邻或重叠区间；允许一条报告跨越连续的匿名 RAM memslot。报告
+必须使用可写描述符并覆盖完整宿主页；跨越空洞、设备窗口、只读、文件背书
+或 hugetlb RAM 的描述符不回收。回收建议完成后才更新 used ring；确认
+不代表宿主实际释放了页面。由 pager 接管的报告不走这条路径。
+Linux x86_64/KVM 上的 Rust native guest 默认启用发送端，设
+`PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` 可关闭。Linux 固件不收到该启动参数，
+沿用原接收路径。
+
 ## 设备支持范围
 
 产品构建选择默认 `init-blob` 和可选 `net`，使用 KVM/HVF/WHP、

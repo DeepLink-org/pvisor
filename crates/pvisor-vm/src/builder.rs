@@ -404,6 +404,12 @@ impl<B: Backend> Builder<B> {
             {
                 prolog.push_str(" pvisor_timer_stats=1");
             }
+            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && std::env::var_os("PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING").as_deref()
+                    != Some(std::ffi::OsStr::new("0"))
+            {
+                prolog.push_str(" pvisor_free_page_reporting=1");
+            }
         }
         if self.guest_idle {
             command
