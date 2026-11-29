@@ -110,11 +110,16 @@ impl<T> SlotVec<T> {
     /// Create an iterator which gives both of the index and the item.
     /// The index may not be continuous.
     pub fn idxes_and_items(&self) -> impl Iterator<Item = (usize, &'_ T)> {
+        self.idxes_and_items_from(0)
+    }
+
+    /// Iterates over occupied slots at or after `start`, returning their original indices.
+    pub fn idxes_and_items_from(&self, start: usize) -> impl Iterator<Item = (usize, &T)> {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(_, x)| x.is_some())
-            .map(|(idx, x)| (idx, x.as_ref().unwrap()))
+            .skip(start)
+            .filter_map(|(idx, slot)| slot.as_ref().map(|item| (idx, item)))
     }
 
     /// Create an iterator which just gives the item.

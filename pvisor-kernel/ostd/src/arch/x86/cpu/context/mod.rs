@@ -384,6 +384,11 @@ impl UserContextApiInternal for UserContext {
             hooks.post_user_run(&guard);
             core::mem::forget(guard);
 
+            if self.user_context.trap_num == SYSCALL_TRAPNUM {
+                crate::arch::irq::enable_local();
+                return ReturnReason::UserSyscall;
+            }
+
             let exception =
                 CpuException::new(self.user_context.trap_num, self.user_context.error_code);
             match exception {
@@ -406,10 +411,6 @@ impl UserContextApiInternal for UserContext {
                         exception,
                         self.as_trap_frame()
                     );
-                }
-                None if self.user_context.trap_num == SYSCALL_TRAPNUM => {
-                    crate::arch::irq::enable_local();
-                    return ReturnReason::UserSyscall;
                 }
                 None => {
                     call_irq_callback_functions(
