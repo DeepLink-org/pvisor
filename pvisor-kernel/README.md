@@ -260,9 +260,14 @@ data policy. Plain mutable passthrough and unqualified bind mounts are unchanged
 Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
-competition. Work submission wakes an idle worker eligible for the item or
-its pool monitor. The monitor checks for stalled work while any CPU in its
-pool has a backlog.
+competition. Only the first item queued behind an empty work queue notifies;
+it wakes an idle worker on the submitting CPU, which needs no IPI and does
+not preempt the submitter. A busy local worker drains the item when its
+current item returns, and the pool monitor is woken to watch for a stall.
+A CPU without a worker wakes an idle remote worker, or else the monitor.
+The monitor creates a missing worker
+immediately, then adds one only after 100 ms without a completed item while
+work remains queued.
 The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 

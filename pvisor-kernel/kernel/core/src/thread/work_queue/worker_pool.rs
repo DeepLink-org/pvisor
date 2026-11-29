@@ -101,6 +101,10 @@ impl LocalWorkerPool {
         self.idle_wait_queue.wake_one()
     }
 
+    fn has_workers(&self) -> bool {
+        !self.workers.disable_irq().lock().is_empty()
+    }
+
     fn has_pending_work_items(&self) -> bool {
         self.parent
             .upgrade()
@@ -151,7 +155,24 @@ impl WorkerPool {
         self.monitor.run();
     }
 
+    /// Makes a newly pending `item` reach a worker.
+    ///
+    /// A local wake needs no IPI and does not preempt the submitter. A busy
+    /// local worker drains the item when its current one returns; the monitor
+    /// only covers a worker that blocks for longer than its stall period.
     pub(super) fn notify_work(&self, item: &WorkItem) {
+        let current = CpuId::current_racy();
+        if item.is_valid_cpu(current)
+            && let Some(local) = self.local_pools.iter().find(|l| l.cpu_id == current)
+        {
+            if local.wake_worker() {
+                return;
+            }
+            if local.has_workers() {
+                self.monitor.work_available.wake_one();
+                return;
+            }
+        }
         for local in &self.local_pools {
             if item.is_valid_cpu(local.cpu_id) && local.wake_worker() {
                 return;
@@ -164,6 +185,14 @@ impl WorkerPool {
         self.local_pools
             .iter()
             .any(|local| self.has_pending_work_items(local.cpu_id))
+    }
+
+    fn add_missing_workers(&self) {
+        for local in &self.local_pools {
+            if !local.has_workers() && self.has_pending_work_items(local.cpu_id) {
+                local.add_worker();
+            }
+        }
     }
 
     pub(crate) fn assign_work_queue(&self, work_queue: Arc<WorkQueue>) {
@@ -284,19 +313,29 @@ impl Monitor {
                     .is_none_or(|pool| pool.has_backlog())
                     .then_some(())
             });
-            let worker_pool = self.worker_pool.upgrade();
-            let Some(worker_pool) = worker_pool else {
-                break;
+            let Some(worker_pool) = self.worker_pool.upgrade() else {
+                return;
             };
-            worker_pool.schedule();
-            for local_pool in worker_pool.local_pools.iter() {
-                local_pool.set_heartbeat(false);
-            }
-            let retry = worker_pool.has_backlog();
+            worker_pool.add_missing_workers();
             drop(worker_pool);
-            if retry {
+            // Add workers only after a full period without a completed item.
+            loop {
+                let Some(worker_pool) = self.worker_pool.upgrade() else {
+                    return;
+                };
+                for local_pool in worker_pool.local_pools.iter() {
+                    local_pool.set_heartbeat(false);
+                }
+                drop(worker_pool);
                 let _ =
                     sleep_waiter.wait_until_or_timeout(|| -> Option<()> { None }, &sleep_duration);
+                let Some(worker_pool) = self.worker_pool.upgrade() else {
+                    return;
+                };
+                if !worker_pool.has_backlog() {
+                    break;
+                }
+                worker_pool.schedule();
             }
         }
     }

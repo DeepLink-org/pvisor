@@ -132,12 +132,16 @@ impl WorkQueue {
         if !work_item.try_pending() {
             return false;
         }
-        self.inner
-            .disable_irq()
-            .lock()
-            .pending_work_items
-            .push_back(work_item.clone());
-        if let Some(pool) = self.worker_pool.upgrade() {
+        let notify = {
+            let mut inner = self.inner.disable_irq().lock();
+            // An earlier pending item already notified a party that drains
+            // every item runnable on all CPUs.
+            let notify =
+                inner.pending_work_items.is_empty() || !work_item.cpu_affinity().is_full();
+            inner.pending_work_items.push_back(work_item.clone());
+            notify
+        };
+        if notify && let Some(pool) = self.worker_pool.upgrade() {
             pool.notify_work(&work_item);
         }
 
