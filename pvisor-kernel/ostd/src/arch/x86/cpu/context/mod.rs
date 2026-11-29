@@ -361,6 +361,8 @@ impl UserContext {
 }
 
 impl UserContextApiInternal for UserContext {
+    // Entered once per syscall from the single user task loop.
+    #[inline(always)]
     fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
         const SYSCALL_TRAPNUM: usize = 0x100;
 
