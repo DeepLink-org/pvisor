@@ -118,6 +118,8 @@ or **1.5 MiB per vCPU rounded up**, whichever is larger. That is 16 MiB for
 These are launch limits, not a guarantee that an arbitrary workload fits.
 The MADT lists each configured vCPU; the kernel reports the scheduling CPU
 through both `getcpu(2)` and the Linux vDSO.
+New processes and threads inherit the creator's CPU affinity mask for initial
+placement. Changing an existing task's mask does not migrate it.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
@@ -386,6 +388,8 @@ to check that a lone busy task no longer sees the periodic tick. Build
 with `contended` while a CPU-bound host process competes on the same logical
 CPU. It verifies that sleeping does not advance thread CPU time, and that
 process and thread CPU timers wait for execution time, not just wall time.
+The profiling timer checks total CPU time and compares it with the enclosing
+`getrusage` deltas; the workload does not require a fixed system-time share.
 The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.
 It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU usage.
 See the [CPU-runtime engineering measurements](../benchmark/evidence/native-cpu-runtime.md)
@@ -745,6 +749,12 @@ every vCPU. It also checks named stdio, shared-rootfs contents and authenticated
 exit status. Use `--case VCPUS:MIB` (repeatable) to target particular pairs.
 Each run gets a fresh rootfs and has a 30-second deadline; increase `--timeout`
 on hosts with fewer physical CPUs.
+
+`tests/affinity.c` checks that `fork` and `pthread_create` inherit a singleton
+CPU mask, run on that CPU, and keep the inherited mask after the creator
+changes its own. Compile with `cc -static -O2 -Wall -Wextra -Werror -pthread`
+and run as `/probe` in a fresh root with two vCPUs. Expect
+`AFFINITY_INHERITANCE_OK` and exit zero.
 
 On an AMD Ryzen 7 9700X KVM host, the matrix passed at 10 vCPUs with 16 MiB
 and 64 vCPUs with 96 MiB. Alpine through `pvisor run` also reported the
