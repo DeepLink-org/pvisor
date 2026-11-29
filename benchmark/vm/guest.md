@@ -63,7 +63,7 @@ vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负�
 | `tmpfs-shuffled-overwrite` | 乱序覆写已有 tmpfs 文件中的所有 4 KiB 块，不含 `fsync` |
 | `tmpfs-metadata` | 1,024 轮创建、关闭、重命名、`stat` 和删除；检查最终路径不存在 |
 | `tmpfs-dirscan` | 对含 512 个文件的目录执行 16 次完整的打开、遍历、复制名称、关闭；逐轮在计时外校验名称集合 |
-| `ipc-wake-cross-vcpu` | 2 vCPU；两个进程请求绑定 guest CPU 0/1，经两条管道完成 4,096 次单字节请求/应答；4 vCPU 版在计时前另验证两端实际位于不同 vCPU |
+| `ipc-wake-cross-vcpu` | 2/4 vCPU；子进程在 `fork` 时继承另一个 vCPU 的掩码，计时前确认两端实际位于不同 vCPU，再经两条管道完成 4,096 次单字节请求/应答。不继承掩码的旧基线可重试放置，仍须实际跨核 |
 | `fs-metadata-tree` | 在 `/work` 上创建 32 个目录 × 32 个空文件，逐项 `stat`，再删除并检查不存在；覆盖 virtio-fs 根的多文件元数据路径 |
 
 定位读写负载都先填满文件并完整读回一次；磁盘文件在预热前另做一次 `fsync`。

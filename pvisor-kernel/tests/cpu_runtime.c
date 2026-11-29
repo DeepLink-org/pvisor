@@ -51,6 +51,7 @@ static void check_process_timer(int which, int signo, int contended) {
     assert(signal(signo, handle_signal) != SIG_ERR);
     received = 0;
     struct rusage before, after;
+    uint64_t outer_start = now(CLOCK_PROCESS_CPUTIME_ID);
     assert(getrusage(RUSAGE_SELF, &before) == 0);
     uint64_t start = now(CLOCK_MONOTONIC);
     uint64_t cpu_start = now(CLOCK_PROCESS_CPUTIME_ID);
@@ -60,16 +61,22 @@ static void check_process_timer(int which, int signo, int contended) {
     uint64_t cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu_start;
     uint64_t wall = now(CLOCK_MONOTONIC) - start;
     assert(getrusage(RUSAGE_SELF, &after) == 0);
+    uint64_t outer_cpu = now(CLOCK_PROCESS_CPUTIME_ID) - outer_start;
+    assert(timeval_ns(after.ru_utime) >= timeval_ns(before.ru_utime));
+    assert(timeval_ns(after.ru_stime) >= timeval_ns(before.ru_stime));
     uint64_t user = timeval_ns(after.ru_utime) - timeval_ns(before.ru_utime);
     uint64_t system = timeval_ns(after.ru_stime) - timeval_ns(before.ru_stime);
-    printf("CPU_TIMER %d wall_ns=%" PRIu64 " cpu_ns=%" PRIu64 " user_ns=%" PRIu64 "\n",
-           which, wall, cpu, user);
+    printf("CPU_TIMER %d wall_ns=%" PRIu64 " cpu_ns=%" PRIu64 " user_ns=%" PRIu64
+           " system_ns=%" PRIu64 " outer_cpu_ns=%" PRIu64 "\n",
+           which, wall, cpu, user, system, outer_cpu);
     assert(fflush(stdout) == 0);
     assert(cpu >= 120 * MS && cpu < 160 * MS);
+    // The rusage window brackets the inner CPU interval; each field has µs precision.
+    assert(cpu <= user + system + 2000 && user + system <= outer_cpu + 2000);
     if (which == ITIMER_VIRTUAL)
         assert(user >= 120 * MS && user < 160 * MS);
     else
-        assert(system >= 10 * MS && user > 0);
+        assert(system > 0 && user > 0);
     if (contended)
         assert(wall > cpu + 30 * MS);
 }

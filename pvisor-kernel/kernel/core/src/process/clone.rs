@@ -452,6 +452,7 @@ fn clone_child_task(
         )
         .process(posix_thread.weak_process().clone())
         .sig_mask(sig_mask)
+        .cpu_affinity(ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed))
         .file_table(child_file_table)
         .fs(child_fs)
         .fpu_context(child_fpu_context)
@@ -587,6 +588,7 @@ fn clone_child_process(
                 child_vmar,
             )
             .sig_mask(child_sig_mask)
+            .cpu_affinity(ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed))
             .file_table(child_file_table)
             .fs(child_fs)
             .fpu_context(child_fpu_context)

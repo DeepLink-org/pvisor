@@ -93,24 +93,34 @@ static void pin_cpu(int cpu) {
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0);
 }
 
-static int pipe_wake_cross_vcpu_once(int check_placement, uint64_t *elapsed) {
+static int pipe_wake_cross_vcpu_once(uint64_t *elapsed) {
     enum { ROUNDS = 4096 };
     int to_child[2], reply[2], status;
     CHECK(pipe(to_child) == 0 && pipe(reply) == 0);
+    int parent_cpu = sched_getcpu();
+    CHECK(parent_cpu >= 0);
+    int peer_cpu = parent_cpu == 0 ? 1 : 0;
+    // Set the child's initial mask before fork; changing it later may not migrate it.
+    pin_cpu(peer_cpu);
     pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
-        pin_cpu(1);
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CHECK(sched_getaffinity(0, sizeof(mask), &mask) == 0);
+        int inherited = CPU_COUNT(&mask) == 1 && CPU_ISSET(peer_cpu, &mask);
+        if (!inherited) /* Baseline kernels without fork affinity inheritance. */
+            pin_cpu(peer_cpu);
         close(to_child[1]);
         close(reply[0]);
-        if (check_placement) {
-            int cpu_id = sched_getcpu();
-            CHECK(cpu_id >= 0 && write(reply[1], &cpu_id, sizeof(cpu_id)) == sizeof(cpu_id));
-        }
+        int placement[] = {sched_getcpu(), inherited};
+        CHECK(placement[0] >= 0);
+        CHECK(!inherited || placement[0] == peer_cpu);
+        CHECK(write(reply[1], placement, sizeof(placement)) == sizeof(placement));
         for (int i = 0; i <= ROUNDS; ++i) {
             unsigned char token;
             ssize_t n = read(to_child[0], &token, 1);
-            if (n == 0 && check_placement && i == 0)
+            if (n == 0 && !inherited && i == 0)
                 _exit(0);
             CHECK(n == 1);
             token ^= 0xff;
@@ -118,17 +128,17 @@ static int pipe_wake_cross_vcpu_once(int check_placement, uint64_t *elapsed) {
         }
         _exit(0);
     }
-    pin_cpu(0);
+    pin_cpu(parent_cpu);
     close(to_child[0]);
     close(reply[1]);
-    if (check_placement) {
-        int parent_cpu = sched_getcpu(), child_cpu;
-        CHECK(parent_cpu >= 0 && read(reply[0], &child_cpu, sizeof(child_cpu)) == sizeof(child_cpu));
-        if (parent_cpu == child_cpu) {
-            CHECK(close(to_child[1]) == 0 && close(reply[0]) == 0);
-            CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-            return 0;
-        }
+    int placement[2];
+    CHECK(read(reply[0], placement, sizeof(placement)) == sizeof(placement));
+    CHECK(sched_getcpu() == parent_cpu);
+    if (parent_cpu == placement[0]) {
+        CHECK(!placement[1]);
+        CHECK(close(to_child[1]) == 0 && close(reply[0]) == 0);
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return 0;
     }
     uint64_t start = 0;
     for (int i = 0; i <= ROUNDS; ++i) {
@@ -145,13 +155,11 @@ static int pipe_wake_cross_vcpu_once(int check_placement, uint64_t *elapsed) {
     return 1;
 }
 
-static uint64_t pipe_wake_cross_vcpu(int check_placement) {
+static uint64_t pipe_wake_cross_vcpu(void) {
     CHECK(sysconf(_SC_NPROCESSORS_ONLN) >= 2);
-    // The native scheduler does not migrate a running task on setaffinity.
-    // Reject same-CPU placement before timing and try a fresh child.
     for (int attempt = 0; attempt < 8; ++attempt) {
         uint64_t ns;
-        if (pipe_wake_cross_vcpu_once(check_placement, &ns))
+        if (pipe_wake_cross_vcpu_once(&ns))
             return ns;
     }
     CHECK(0 && "pipe endpoints did not start on distinct CPUs");
@@ -406,7 +414,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(metric, "ipc-pipe-roundtrip")) {
         ns = pipe_roundtrip();
     } else if (!strcmp(metric, "ipc-wake-cross-vcpu")) {
-        ns = pipe_wake_cross_vcpu(smp);
+        ns = pipe_wake_cross_vcpu();
     } else if (!strcmp(metric, "memory-copy")) {
         ns = memory();
     } else if (!strcmp(metric, "memory-map-touch")) {
