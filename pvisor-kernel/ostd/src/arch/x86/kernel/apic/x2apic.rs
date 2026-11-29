@@ -7,26 +7,10 @@ use x86::msr::{
 };
 
 use super::ApicTimer;
-use crate::{
-    arch::cpu::cpuid,
-    impl_frame_meta_for,
-    mm::{self, Frame, FrameAllocOptions, HasPaddr},
-};
-
-// Reference: <https://elixir.bootlin.com/linux/v7.0/source/arch/x86/include/uapi/asm/kvm_para.h>.
-const KVM_FEATURE_PV_EOI: u32 = 6;
-const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
-const KVM_MSR_ENABLE_BIT: u64 = 1;
-const KVM_PV_EOI_PENDING: u32 = 1;
-
-struct PvEoiPageMeta;
-impl_frame_meta_for!(PvEoiPageMeta);
 
 #[derive(Debug)]
 pub(super) struct X2Apic {
-    /// The zeroed frame whose first word KVM sets when this CPU's next EOI
-    /// needs no APIC write. It stays registered for the vCPU's lifetime.
-    pv_eoi: Option<Frame<PvEoiPageMeta>>,
+    _private: (),
 }
 
 // The APIC instance can be shared among threads running on the same CPU, but not among those
@@ -40,7 +24,7 @@ impl X2Apic {
             return None;
         }
 
-        Some(Self { pv_eoi: None })
+        Some(Self { _private: () })
     }
 
     pub(super) fn has_x2apic() -> bool {
@@ -73,20 +57,6 @@ impl X2Apic {
             let svr: u64 = (1 << 8) | 15;
             wrmsr(IA32_X2APIC_SIVR, svr);
         }
-        self.pv_eoi = Self::register_pv_eoi();
-    }
-
-    fn register_pv_eoi() -> Option<Frame<PvEoiPageMeta>> {
-        if !cpuid::query_if_running_under_kvm() || !cpuid::query_kvm_feature(KVM_FEATURE_PV_EOI) {
-            return None;
-        }
-        let page = FrameAllocOptions::new()
-            .alloc_frame_with(PvEoiPageMeta)
-            .ok()?;
-        // SAFETY: KVM advertises the MSR, and `self` retains this aligned
-        // frame for the remaining lifetime of the vCPU.
-        unsafe { wrmsr(MSR_KVM_PV_EOI_EN, page.paddr() as u64 | KVM_MSR_ENABLE_BIT) };
-        Some(page)
     }
 }
 
@@ -100,19 +70,6 @@ impl super::Apic for X2Apic {
     }
 
     fn eoi(&self) {
-        if let Some(page) = &self.pv_eoi {
-            let word = mm::paddr_to_vaddr(page.paddr()) as *mut u32;
-            // SAFETY: The frame is live and registered for this CPU only. KVM
-            // updates it only while this vCPU is outside guest mode, and the
-            // caller acknowledges the interrupt with local IRQs disabled.
-            unsafe {
-                let value = word.read_volatile();
-                if value & KVM_PV_EOI_PENDING != 0 {
-                    word.write_volatile(value & !KVM_PV_EOI_PENDING);
-                    return;
-                }
-            }
-        }
         unsafe { wrmsr(IA32_X2APIC_EOI, 0) };
     }
 
