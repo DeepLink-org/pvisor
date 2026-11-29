@@ -2,15 +2,10 @@
 
 //! Root filesystem mounting during boot.
 //!
-//! Rust native kernel first tries to boot from the initramfs. It checks the path specified by `rdinit`, or
-//! `/init` when `rdinit` is not provided. If the selected path is accessible, Rust native kernel runs it as
-//! the first userspace process. Otherwise, Rust native kernel boots from the root filesystem.
-//!
 //! Root filesystem boot mounts the `/dev/root` virtio-fs tag, not a block device.
 //! The mounted filesystem replaces the bootstrap root in the initial mount
 //! namespace and becomes the root and working directory of the first userspace process. The
-//! bootstrap root is then detached. The `root` parameter is required when this boot path is
-//! selected, and [`SUPPORTED_ROOTFS_TYPES`] lists the supported filesystem types.
+//! bootstrap root is then detached. The `root` parameter is required.
 //!
 //! The following kernel parameters configure root filesystem boot:
 //!

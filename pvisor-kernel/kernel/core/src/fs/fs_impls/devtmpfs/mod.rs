@@ -11,12 +11,7 @@
 //! independent of the credentials of the device-registration caller, following
 //! Linux's devtmpfs design.
 //!
-//! Mounting policy follows the selected init path. If an initramfs init is
-//! selected, either by `rdinit=` or by the default `/init` lookup, the kernel
-//! does not mount devtmpfs automatically; the selected initramfs init program is
-//! responsible for mounting it if needed. Otherwise, Rust native kernel boots from the
-//! configured root filesystem and the kernel mounts this singleton on `/dev`
-//! during first-process initialization.
+//! The kernel mounts this singleton on `/dev` before opening PID 1's console.
 
 mod fs;
 mod tree;

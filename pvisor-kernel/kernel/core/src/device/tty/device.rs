@@ -2,7 +2,7 @@
 
 //! TTY devices.
 //!
-//! This module implements TTY devices such as `/dev/tty0`, `/dev/tty`, and `/dev/console`.
+//! This module implements `/dev/tty` and `/dev/console`.
 //!
 //! Reference: <https://www.kernel.org/doc/html/latest/admin-guide/devices.html>
 
@@ -13,7 +13,7 @@ use crate::{
     device::{
         Device, DeviceType,
         registry::char,
-        tty::{hvc::hvc0_device, serial::serial0_device, vt},
+        tty::{hvc::hvc0_device, serial::serial0_device},
     },
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
@@ -21,28 +21,6 @@ use crate::{
     },
     prelude::*,
 };
-
-/// Corresponds to `/dev/tty0` in the file system. This device represents the active virtual
-/// terminal.
-pub(crate) struct Tty0Device;
-
-impl Device for Tty0Device {
-    fn type_(&self) -> DeviceType {
-        DeviceType::Char
-    }
-
-    fn id(&self) -> DeviceId {
-        DeviceId::new(MajorId::new(4), MinorId::new(0))
-    }
-
-    fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        Some(DevtmpfsNodeMeta::new("tty0").unwrap())
-    }
-
-    fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
-        vt::active_vt().open()
-    }
-}
 
 /// Corresponds to `/dev/tty` in the file system. This device represents the controlling terminal
 /// of the session of the current process.
@@ -80,16 +58,13 @@ pub(crate) struct SystemConsole {
     inner: Arc<dyn Device>,
 }
 
-/// The device ID of `/dev/console`.
-pub(crate) const CONSOLE_DEVICE_ID: DeviceId = DeviceId::new(MajorId::new(5), MinorId::new(1));
-
 impl Device for SystemConsole {
     fn type_(&self) -> DeviceType {
         DeviceType::Char
     }
 
     fn id(&self) -> DeviceId {
-        CONSOLE_DEVICE_ID
+        DeviceId::new(MajorId::new(5), MinorId::new(1))
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
@@ -105,14 +80,8 @@ pub(super) fn init_in_first_process() -> Result<()> {
     let name = CONSOLES
         .get()
         .and_then(|consoles| consoles.first())
-        .map_or("tty0", String::as_str);
+        .map_or("hvc0", String::as_str);
     let inner: Arc<dyn Device> = match name {
-        "tty0" => {
-            vt::init_in_first_process()?;
-            let vt = Arc::new(Tty0Device);
-            char::register(vt.clone())?;
-            vt
-        }
         "hvc0" => hvc0_device().cloned().ok_or(Error::with_message(
             Errno::ENODEV,
             "virtio console is unavailable",

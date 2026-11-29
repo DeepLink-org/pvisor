@@ -12,14 +12,17 @@ Included: x86_64/aarch64 kernel, OSTD, local OSDK build tooling, allocators and 
 libraries needed for the existing virtio-MMIO/virtio-fs execution model.
 Excluded: RISC-V/LoongArch kernel architectures, DRM/simpledrm, i8042, NVMe, MLS disk,
 virtio block/input drivers, ext2/exFAT disk filesystems, upstream CI, distribution, application tests and
-the upstream logo. Generic input/framebuffer/PCI abstractions remain where
-the selected kernel still uses them.
+the upstream logo. Generic PCI abstractions remain.
 
 Local changes:
 
 - Use the pVisor Rust native kernel identity and package name `pvisor-kernel`.
   Upstream URLs, copyright and license notices retain their actual attribution.
 - Boot from the existing `/dev/root` virtio-fs tag without a block rootfs.
+- Remove initramfs unpacking, runtime block-device registration and partition
+  scanning. The page-cache kernel tests retain the block I/O mock backend.
+- Remove graphical virtual terminals, framebuffer and evdev; use `hvc0`
+  by default and retain serial consoles and PTYs.
 - Remove ext2/exFAT implementations and registration; reject block-device root
   selection instead of retaining a second root filesystem boot path.
 - Derive FUSE request credentials from kernel tasks; forward only the existing

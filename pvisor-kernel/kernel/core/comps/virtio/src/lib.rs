@@ -12,7 +12,6 @@ extern crate ostd_pod;
 use alloc::boxed::Box;
 use core::hint::spin_loop;
 
-use aster_block::MajorIdOwner;
 use bitflags::bitflags;
 use component::{ComponentInitError, init_component};
 use device::{
@@ -21,7 +20,6 @@ use device::{
     socket::device::SocketDevice,
 };
 use ostd::{error, warn};
-use spin::Once;
 use transport::{DeviceStatus, mmio::VIRTIO_MMIO_DRIVER, pci::VIRTIO_PCI_DRIVER};
 
 use crate::transport::{DeviceTransport, VirtioTransport};
@@ -38,12 +36,8 @@ mod dma_buf;
 mod queue;
 mod transport;
 
-static VIRTIO_BLOCK_MAJOR_ID: Once<MajorIdOwner> = Once::new();
-
 #[init_component]
 fn virtio_component_init() -> Result<(), ComponentInitError> {
-    VIRTIO_BLOCK_MAJOR_ID.call_once(|| aster_block::allocate_major().unwrap());
-
     // Find all devices and register them to the corresponding crate
     transport::init();
 
