@@ -193,14 +193,19 @@ def build(args: argparse.Namespace) -> Path:
             ):
                 return output
             raise RuntimeError(f"Cached native kernel bundle changed: {output}")
-        if work.exists():
-            shutil.rmtree(work)
         source = work / "source"
+        for directory in (source, work / "tools", output):
+            if directory.exists():
+                shutil.rmtree(directory)
+        # Cargo can reuse artifacts for this source and toolchain key after interruption.
         source.mkdir(parents=True)
         for file in files:
-            copied = source / file.relative_to(HERE)
+            relative = file.relative_to(HERE)
+            copied = source / relative
             copied.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(file, copied)
+            if sha256(copied) != identity["inputs"][relative.as_posix()]:
+                raise RuntimeError(f"Native kernel input changed during build: {file}")
         env["VDSO_LIBRARY_DIR"] = str(source / "vdso")
         env["CARGO_TARGET_DIR"] = str(work / "target")
         if architecture == "aarch64":
@@ -269,7 +274,8 @@ def build(args: argparse.Namespace) -> Path:
             )
             + "\n"
         )
-        receipt.write_text(
+        pending_receipt = receipt.with_suffix(".pending")
+        pending_receipt.write_text(
             json.dumps(
                 {
                     **identity,
@@ -285,6 +291,7 @@ def build(args: argparse.Namespace) -> Path:
             )
             + "\n"
         )
+        pending_receipt.replace(receipt)
         return output
 
 

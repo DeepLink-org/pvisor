@@ -48,7 +48,7 @@ class SourceTests(unittest.TestCase):
                 build.main()
                 self.assertEqual(run.call_args.args[0].architecture, expected)
 
-    def test_tool_progress_goes_to_stderr_and_stdout_is_only_the_bundle_path(self):
+    def test_interrupted_build_reuses_cargo_cache_and_prints_only_completed_bundle(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as resources:
             root = Path(temporary)
             source = root / "source"
@@ -96,7 +96,10 @@ class SourceTests(unittest.TestCase):
                 )
             )
 
+            artifact = None
+
             def run(command, **kwargs):
+                nonlocal artifact
                 self.assertIs(kwargs["stdout"], sys.stderr)
                 if "cargo" in command or command[0].endswith("cargo-osdk"):
                     env = kwargs["env"]
@@ -109,10 +112,21 @@ class SourceTests(unittest.TestCase):
                         ("RUSTDOC", "rustdoc"),
                     ):
                         self.assertEqual(env[variable], str(nightly_bin / executable))
-                    lock = (
-                        Path(kwargs["env"]["CARGO_TARGET_DIR"])
-                        / "osdk/pvisor-kernel-run-base/Cargo.lock"
-                    )
+                    target = Path(env["CARGO_TARGET_DIR"])
+                    if "cargo" in command:
+                        if artifact is None:
+                            artifact = target / "release" / "cargo-osdk"
+                            artifact.parent.mkdir(parents=True)
+                            artifact.write_text("fixture intermediate")
+                        else:
+                            self.assertEqual(artifact.read_text(), "fixture intermediate")
+                        self.assertFalse((kwargs["cwd"] / "interrupted").exists())
+                        return
+                    if not (target / "osdk").exists():
+                        (target / "osdk").mkdir()
+                        (kwargs["cwd"].parent / "interrupted").touch()
+                        raise subprocess.CalledProcessError(1, command)
+                    lock = target / "osdk/pvisor-kernel-run-base/Cargo.lock"
                     lock.parent.mkdir(parents=True, exist_ok=True)
                     lock.write_text("fixture dependency lock")
 
@@ -133,12 +147,17 @@ class SourceTests(unittest.TestCase):
             )
             output = io.StringIO()
             with redirect_stdout(output):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    build.main()
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(list((root / "cache").glob("*/bundle")), [])
                 build.main()
             directory = Path(output.getvalue().strip())
             self.assertEqual(len(output.getvalue().splitlines()), 1)
             self.assertTrue(directory.is_absolute())
             self.assertTrue((directory / "kernel.bin").is_file())
-            self.assertEqual(commands.call_count, 3)
+            self.assertTrue((directory / "pvisor-kernel.SOURCE").is_file())
+            self.assertEqual(commands.call_count, 6)
 
     def test_sources_are_local_and_driver_profile_is_trimmed(self):
         for name in ("kernel", "ostd", "osdk", "vdso"):
