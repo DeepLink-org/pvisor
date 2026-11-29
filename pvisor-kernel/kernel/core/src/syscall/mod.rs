@@ -381,6 +381,8 @@ impl SyscallArgument {
     }
 }
 
+// Single caller on the per-syscall path.
+#[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     let syscall_frame = SyscallArgument::new_from_context(user_ctx);
     let syscall_return = arch::syscall_dispatch(
