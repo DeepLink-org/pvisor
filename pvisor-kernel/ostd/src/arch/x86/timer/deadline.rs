@@ -7,13 +7,18 @@ use spin::Once;
 use super::apic::{configure_oneshot, deadline_after, program_oneshot};
 use crate::{
     arch::{kernel::kvm_clock::RuntimeClock, read_tsc, trap::TrapFrame, tsc_freq},
-    cpu_local,
+    cpu::{CpuId, PinCurrentCpu},
+    cpu_local, cpu_local_cell,
     irq::{DisabledLocalIrqGuard, disable_local},
     timer::{TIMER_FREQ, call_timer_callback_functions},
 };
 
 static ON_EVENT: Once<fn()> = Once::new();
 static CPU_RUNTIME: Once<(RuntimeClock, fn())> = Once::new();
+
+cpu_local_cell! {
+    static EVENT_READY: bool = false;
+}
 
 cpu_local! {
     static TIMER: Cell<Deadlines> = Cell::new(Deadlines {
@@ -23,6 +28,7 @@ cpu_local! {
         preemption: None,
         idle: None,
         programmed: None,
+        waiting: false,
     });
 }
 
@@ -34,6 +40,7 @@ struct Deadlines {
     preemption: Option<u64>,
     idle: Option<u64>,
     programmed: Option<u64>,
+    waiting: bool,
 }
 
 impl Deadlines {
@@ -47,6 +54,7 @@ impl Deadlines {
         f: impl FnOnce(&mut Self),
     ) {
         let cell = TIMER.get_with(irq);
+        let cell = cell.deref_target();
         let mut state = cell.get();
         f(&mut state);
         let next = state
@@ -71,12 +79,20 @@ impl Deadlines {
 
 pub(crate) fn enable_event_timer(on_event: fn()) {
     let irq = disable_local();
-    assert_eq!(crate::cpu::num_cpus(), 1);
+    assert_eq!(irq.current_cpu(), CpuId::bsp());
     assert!(!event_timer_enabled());
     ON_EVENT.call_once(|| on_event);
     crate::timer::enable_idle_clock();
-    configure_oneshot(&irq);
-    leave_idle(&irq);
+    init_event_timer_on_cpu();
+}
+
+pub(crate) fn init_event_timer_on_cpu() {
+    let irq = disable_local();
+    if event_timer_enabled() && !EVENT_READY.load() {
+        configure_oneshot(&irq);
+        EVENT_READY.store(true);
+        leave_idle(&irq);
+    }
 }
 
 pub(crate) fn event_timer_enabled() -> bool {
@@ -91,6 +107,7 @@ pub(crate) fn set_event_timer(delay: Option<Duration>) {
 pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
     let irq = disable_local();
     assert!(event_timer_enabled() && CPU_RUNTIME.get().is_none());
+    assert_eq!(crate::cpu::num_cpus(), 1);
     let Some(clock) = RuntimeClock::setup() else {
         return false;
     };
@@ -103,8 +120,9 @@ pub(crate) fn cpu_runtime_enabled() -> bool {
     CPU_RUNTIME.get().is_some()
 }
 
-pub(crate) fn read_cpu_runtime_ns(_irq: &DisabledLocalIrqGuard) -> u64 {
-    CPU_RUNTIME.get().unwrap().0.read_ns()
+#[inline]
+pub(crate) fn read_cpu_runtime_ns(_irq: &DisabledLocalIrqGuard) -> Option<u64> {
+    CPU_RUNTIME.get().map(|(clock, _)| clock.read_ns())
 }
 
 pub(crate) fn set_cpu_runtime_timer(delay: Option<Duration>, irq: &DisabledLocalIrqGuard) {
@@ -121,24 +139,30 @@ pub(crate) fn set_preemption_deadline(deadline: Option<u64>, irq: &DisabledLocal
 
 pub(super) fn enter_idle(retry: Option<u64>, irq: &DisabledLocalIrqGuard) {
     Deadlines::change(irq, |state| {
-        state.tick = None;
+        // Short remote wakeups can reuse the already armed compatibility
+        // tick. If it fires in idle, handling it does not restart the tick.
+        if crate::cpu::num_cpus() == 1 {
+            state.tick = None;
+        }
+        state.waiting = true;
         state.idle = retry;
     });
 }
 
 pub(super) fn leave_idle(irq: &DisabledLocalIrqGuard) {
     Deadlines::change(irq, |state| {
+        state.waiting = false;
         state.idle = None;
-        if !cpu_runtime_enabled() {
+        if state.tick.is_none() && !cpu_runtime_enabled() {
             state.tick = Some(read_tsc() + tsc_freq() / TIMER_FREQ);
         }
     });
 }
 
 pub(super) fn handle_interrupt(trapframe: &TrapFrame) -> bool {
-    let Some(on_event) = ON_EVENT.get() else {
+    if !EVENT_READY.load() {
         return false;
-    };
+    }
     let irq = disable_local();
     let now = read_tsc();
     let mut tick_due = false;
@@ -150,8 +174,8 @@ pub(super) fn handle_interrupt(trapframe: &TrapFrame) -> bool {
         // undelivered deadline, even when its absolute target has not changed.
         state.programmed = None;
         if state.tick.is_some_and(|tick| tick <= now) {
-            tick_due = true;
-            state.tick = Some(now + tsc_freq() / TIMER_FREQ);
+            tick_due = !state.waiting;
+            state.tick = tick_due.then(|| now + tsc_freq() / TIMER_FREQ);
         }
         if state.event.is_some_and(|event| event <= now) {
             event_due = true;
@@ -179,7 +203,7 @@ pub(super) fn handle_interrupt(trapframe: &TrapFrame) -> bool {
         crate::task::scheduler::check_preemption();
     }
     if event_due {
-        on_event();
+        ON_EVENT.get().unwrap()();
     }
     true
 }

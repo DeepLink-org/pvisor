@@ -174,6 +174,8 @@ pub(crate) struct TimerManager {
     clock: Arc<dyn Clock>,
     timer_callbacks: SpinLock<BinaryHeap<Arc<TimerCallback>>>,
     #[cfg(target_arch = "x86_64")]
+    has_callbacks: AtomicBool,
+    #[cfg(target_arch = "x86_64")]
     wall_clock: bool,
 }
 
@@ -194,6 +196,8 @@ impl TimerManager {
         Arc::new(Self {
             clock,
             timer_callbacks: SpinLock::new(BinaryHeap::new()),
+            #[cfg(target_arch = "x86_64")]
+            has_callbacks: AtomicBool::new(false),
             #[cfg(target_arch = "x86_64")]
             wall_clock,
         })
@@ -222,6 +226,10 @@ impl TimerManager {
             && callbacks.peek().is_none_or(|head| {
                 head.is_cancelled() || timer_callback.expired_time < head.expired_time
             });
+        #[cfg(target_arch = "x86_64")]
+        if callbacks.is_empty() {
+            self.has_callbacks.store(true, Ordering::Release);
+        }
         callbacks.push(timer_callback);
         #[cfg(target_arch = "x86_64")]
         if head_changed {
@@ -266,9 +274,17 @@ impl TimerManager {
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn next_delay(&self) -> Option<Duration> {
+        // An empty heap is common on task switches. The first insertion
+        // publishes the change before notifying the deadline owner.
+        if !self.has_callbacks.load(Ordering::Acquire) {
+            return None;
+        }
         let mut callbacks = self.timer_callbacks.disable_irq().lock();
         while callbacks.peek().is_some_and(|timer| timer.is_cancelled()) {
             callbacks.pop();
+        }
+        if callbacks.is_empty() {
+            self.has_callbacks.store(false, Ordering::Release);
         }
         callbacks
             .peek()
@@ -296,6 +312,10 @@ impl TimerManager {
                 } else {
                     break;
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if timeout_list.is_empty() {
+                self.has_callbacks.store(false, Ordering::Release);
             }
             callbacks
         };

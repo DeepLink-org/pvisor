@@ -52,6 +52,7 @@ impl RuntimeClock {
         Some(Self { page, multiplier })
     }
 
+    #[inline]
     pub(in crate::arch) fn read_ns(&self) -> u64 {
         let ptr = mm::paddr_to_vaddr(self.page.paddr()) as *const StealTime;
         loop {

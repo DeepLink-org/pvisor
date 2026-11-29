@@ -117,3 +117,47 @@ unchanged standard gate was not rerun. In the same follow-up the busy-loop
 interrupt median was still 3 with tickless enabled versus 153 in
 compatibility mode. Logs, digests, order, and per-VM samples are in
 `benchmark/vm/.data/cpu-runtime-getpid.pdANHg/`.
+
+## Multi-vCPU idle tick suppression and hot paths
+
+The multi-vCPU mode centralizes wall deadlines on the BSP and uses local
+one-shots for preemption. Busy CPUs keep the CPU-accounting tick. An armed
+accounting tick can be reused on a short idle/wake round trip; if it fires
+while idle, it is not restarted. In separate functional boots, 250 ms of
+idle produced 508 → 19 hardware IRQs at 2 vCPUs, 1010 → 27 at 4, 2011 → 28
+at 8, and 4004 → 34 at 16. Each run checked a wall deadline inserted from an
+AP and a process CPU timer that accumulated runtime on another vCPU.
+
+On the same KVM host, with affinity `4-7`, 256 MiB, no host idle handoff,
+and the unchanged VM guest probe, each row uses 16 balanced fresh-VM pairs.
+The ranges are the 4th and 13th order statistics of paired changes.
+
+| Workload | Comparison | Paired median change |
+| --- | --- | ---: |
+| 1-vCPU `getpid` | Optimized vs `bdde9671`, both fully tickless | −7.14% [−8.67%, −6.57%] |
+| 1-vCPU pipe | Optimized vs `bdde9671`, both fully tickless | −3.10% [−8.68%, +0.18%] |
+| 1-vCPU `getpid` | Optimized tickless vs its periodic override | +25.29% [+18.16%, +27.56%] |
+| 1-vCPU pipe | Optimized tickless vs its periodic override | +13.08% [+10.98%, +15.08%] |
+| 2-vCPU pipe | Optimized idle tickless vs its periodic default | +4.22% [+1.38%, +5.21%] |
+
+Before reusing the already armed accounting tick, the 2-vCPU mode comparison
+was +28.70% [+25.38%, +30.66%] in a separate paired batch. These are targeted
+diagnostics, not the full regression gate. The single-vCPU `getpid` lower
+bound still exceeds 15%. Logs, digests, and all 160 measured runs are in
+`benchmark/vm/.data/smp-idle-tickless-opt.m8zaTK/`.
+
+## Default SMP mode and the four-vCPU gate
+
+The expanded local B-VM-GUEST-ENG gate compared `e6fa999f` with the candidate
+that defaults to idle tick suppression on SMP. Each revision used its own
+defaults, with the same probe, pinned Firecracker reference, and host affinity
+`4-7`. Both revisions completed all 102 cells. In the 4-vCPU set, all 34
+product checks passed and all 17 reference cells completed. Rust native
+cross-vCPU pipe wake changed by +5.75% at 2 vCPUs and +6.69% at 4 vCPUs in
+the sequential cohorts. The 4-vCPU probe verified both guest CPU count and
+distinct placement for the cross-vCPU wake case.
+
+The overall gate still failed: the 16-pair replay confirmed the 1-vCPU
+`getpid` (+26.52%, lower bound +23.76%) and pipe roundtrip (+16.29%, lower
+bound +15.14%) regressions against the unchanged 15% threshold. Logs,
+manifests, hashes, and estimates are in `benchmark/vm/.data/gate-4vcpu.J6OiEH/`.

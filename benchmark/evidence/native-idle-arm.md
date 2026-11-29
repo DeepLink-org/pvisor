@@ -24,8 +24,10 @@ from the latency interval, and input delivery/exit from both intervals.
 
 The [KVM fixture](../../crates/pvisor-vm/tests/native_idle_handoff.rs) runs
 the short diagnostic with `PVISOR_CASE_IDLE_DIAGNOSTIC` set; use `periodic`
-to disable handoff or set it to the arm name otherwise. Pass the shared phase
-offset in `PVISOR_CASE_IDLE_ARM_PHASE_MS`. The ordinary fixture separately
+to disable handoff and deadlines or set it to the arm name otherwise.
+To reproduce the historical handoff arms, set `PVISOR_DIAG_NATIVE_TICKLESS=0`
+and leave the wall-only override unset. Pass the shared phase offset in
+`PVISOR_CASE_IDLE_ARM_PHASE_MS`. The ordinary fixture separately
 checks device wake, timer wake and resume-and-arm. Enable `PVISOR_DIAG_IDLE=1`
 only in the untimed check to distinguish an injected `native_arm_irq` from
 the retry fallback.

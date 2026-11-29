@@ -4,7 +4,10 @@ pub const DIRECT_START: &str = "direct-command-start";
 pub const WARM_START: &str = "linux-warm-command-start";
 pub const REFERENCE: &str = "firecracker";
 pub const BACKENDS: [&str; 3] = ["linux", "rust-native", REFERENCE];
-pub const METRICS: [&str; 17] = [
+const CROSS_VCPU_WAKE: &str = "ipc-wake-cross-vcpu";
+const SMP_VCPUS: u32 = 4;
+pub const GUEST_VCPU_COUNTS: [u32; 3] = [1, 2, SMP_VCPUS];
+const METRICS: [&str; 17] = [
     "cpu-integer",
     "syscall-getpid",
     "ipc-pipe-roundtrip",
@@ -20,14 +23,21 @@ pub const METRICS: [&str; 17] = [
     "tmpfs-shuffled-overwrite",
     "tmpfs-metadata",
     "tmpfs-dirscan",
-    "ipc-wake-cross-vcpu",
+    CROSS_VCPU_WAKE,
     "fs-metadata-tree",
 ];
 
-pub fn cells() -> impl Iterator<Item = (&'static str, &'static str, String)> {
+pub fn cells() -> impl Iterator<Item = (&'static str, String, String, u32)> {
     BACKENDS.into_iter().flat_map(|backend| {
-        METRICS
+        let original = METRICS.into_iter().map(|metric| {
+            let vcpus = if metric == CROSS_VCPU_WAKE { 2 } else { 1 };
+            (metric.to_owned(), vcpus)
+        });
+        let smp = METRICS
             .into_iter()
-            .map(move |metric| (backend, metric, format!("{backend}-{metric}")))
+            .map(|metric| (format!("{metric}-{SMP_VCPUS}vcpu"), SMP_VCPUS));
+        original
+            .chain(smp)
+            .map(move |(metric, vcpus)| (backend, format!("{backend}-{metric}"), metric, vcpus))
     })
 }

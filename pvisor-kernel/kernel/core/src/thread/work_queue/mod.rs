@@ -116,6 +116,16 @@ struct WorkQueueInner {
     pending_work_items: LinkedList<WorkItemAdapter>,
 }
 
+fn on_demand_monitor() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Notification and the backlog probe currently cover only the BSP pool.
+        ostd::cpu::num_cpus() == 1 && ostd::timer::event_timer_enabled()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 impl WorkQueue {
     /// Create a `WorkQueue` and specify a `WorkerPool` to
     /// process the submitted `WorkItems`.
@@ -139,7 +149,7 @@ impl WorkQueue {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
-        let notify = ostd::timer::event_timer_enabled() && work_item.is_valid_cpu(CpuId::bsp());
+        let notify = on_demand_monitor() && work_item.is_valid_cpu(CpuId::bsp());
         self.inner
             .disable_irq()
             .lock()

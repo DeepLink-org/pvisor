@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -110,8 +117,114 @@ static int compare(const void *a, const void *b) {
     return (lhs > rhs) - (lhs < rhs);
 }
 
+static volatile sig_atomic_t prof_fired;
+
+static void on_prof(int sig) {
+    prof_fired = sig;
+}
+
+struct cpu_burner {
+    int caller_cpu;
+    atomic_int peer_cpu;
+    atomic_bool stop;
+};
+
+static void *burn_on_peer(void *argument) {
+    struct cpu_burner *burner = argument;
+    int cpu = sched_getcpu();
+    assert(cpu >= 0);
+    atomic_store(&burner->peer_cpu, cpu);
+    if (cpu != burner->caller_cpu) {
+        uint64_t end = now(CLOCK_MONOTONIC) + 3 * SEC;
+        while (!atomic_load(&burner->stop))
+            assert(now(CLOCK_MONOTONIC) < end);
+    }
+    return NULL;
+}
+
+static void check_ap_deadlines(int cpu, long cpus) {
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    assert(fd >= 0);
+    arm(fd, now(CLOCK_MONOTONIC) + SEC, 0);
+    uint64_t deadline = now(CLOCK_MONOTONIC) + 2 * MS;
+    arm(fd, deadline, 0);
+    expect_expired(fd);
+    uint64_t expired = now(CLOCK_MONOTONIC);
+    assert(expired >= deadline && expired - deadline < 80 * MS);
+    assert(close(fd) == 0);
+
+    assert(signal(SIGPROF, on_prof) != SIG_ERR);
+    sigset_t mask, saved;
+    assert(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGPROF) == 0);
+    assert(pthread_sigmask(SIG_BLOCK, &mask, &saved) == 0);
+    struct cpu_burner burner = {.caller_cpu = cpu, .peer_cpu = -1};
+    pthread_t peer;
+    for (long attempt = 0; ; attempt++) {
+        assert(attempt < 2 * cpus);
+        atomic_store(&burner.peer_cpu, -1);
+        assert(pthread_create(&peer, NULL, burn_on_peer, &burner) == 0);
+        while (atomic_load(&burner.peer_cpu) < 0)
+            assert(sched_yield() == 0);
+        if (atomic_load(&burner.peer_cpu) != cpu)
+            break;
+        assert(pthread_join(peer, NULL) == 0);
+    }
+    // The AP waits while a thread on a different guest CPU earns the time.
+    const struct itimerval timer = {.it_value = {.tv_usec = 30000}};
+    uint64_t start = now(CLOCK_PROCESS_CPUTIME_ID);
+    alarm(2);
+    assert(setitimer(ITIMER_PROF, &timer, NULL) == 0);
+    while (!prof_fired)
+        assert(sigsuspend(&saved) == -1 && errno == EINTR);
+    alarm(0);
+    assert(prof_fired == SIGPROF && now(CLOCK_PROCESS_CPUTIME_ID) - start >= 29 * MS);
+    atomic_store(&burner.stop, 1);
+    assert(pthread_join(peer, NULL) == 0);
+    assert(pthread_sigmask(SIG_SETMASK, &saved, NULL) == 0);
+}
+
+static void check_smp(int deadline_mode) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    assert(cpus > 1);
+    uint64_t before = read_counters().irqs;
+    wait_for(250 * MS);
+    uint64_t idle_irqs = read_counters().irqs - before;
+    if (deadline_mode)
+        assert(idle_irqs < 80);
+    else
+        assert(idle_irqs > (uint64_t)cpus * 100);
+
+    // Affinity changes do not currently migrate a runnable task. Test an
+    // actual AP selected by the scheduler, not just a requested affinity.
+    for (long attempt = 0; attempt < 2 * cpus; attempt++) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            int cpu = sched_getcpu();
+            assert(cpu >= 0);
+            if (cpu == 0)
+                _exit(77);
+            check_ap_deadlines(cpu, cpus);
+            printf("SMP_DEADLINE_OK cpu=%d idle_irqs=%" PRIu64 "\n", cpu, idle_irqs);
+            fflush(stdout);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+        if (WEXITSTATUS(status) == 77)
+            continue;
+        assert(WEXITSTATUS(status) == 0);
+        return;
+    }
+    assert(0 && "scheduler did not pick an AP");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "smp-deadline") == 0 || strcmp(argv[1], "smp-periodic") == 0) {
+        check_smp(strcmp(argv[1], "smp-deadline") == 0);
+        return 0;
+    }
     for (size_t i = 0; i < 3; i++) {
         const clockid_t clocks[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME};
         check_replacement(clocks[i]);

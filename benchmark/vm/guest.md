@@ -7,7 +7,8 @@ Benchmark: B-VM-GUEST-ENG ([注册表](../REGISTRY.md#b-vm-guest-eng))，enginee
 
 PR 的目标提交和待合并版本在同一台 Linux x86_64/KVM 主机上顺序测量。每个版本都跑
 pvisor-vm + Linux 固件、pvisor-vm + 嵌入式 Rust native kernel、固定的 Firecracker；
-每个后端 17 项负载，共 34 个独立的产品门禁和 17 个必测参照。
+每个后端保留原有 17 项，再用 4 vCPU 各跑一次同一组负载。每版共 102 项：
+68 个独立的产品门禁和 34 个必测参照。每项只与同后端、同 vCPU 数的基线比较。
 每项取 Criterion 的 `median.point_estimate`（ns/整项操作，越小越好）。
 两个 pVisor 后端各自和自己的基线比：**顺序比较中任意一项超过基线的 115% 时，
 在同一 runner 上用 16 对平衡 AB/BA 试次复核；复核的配对变化下四分位
@@ -18,7 +19,7 @@ Firecracker 的两个读数用来识别宿主波动，不要求 pVisor 快于它
 
 将 GitHub 状态检查 **`VM guest regression gate`** 设为目标分支的 required check，
 才能用这个失败状态阻止合并。PR 的 **Conversation** 中，GitHub Actions 会更新同一条
-**VM guest performance** 评论。表格按负载分 17 行，三列并排显示各后端的基线 → 候选
+**VM guest performance** 评论。表格按负载和 vCPU 数分 34 行，三列并排显示各后端的基线 → 候选
 中位耗时（ms/整项）和变化率；顺序比较超过阈值的 pVisor 项会标红，平衡复核确认未超阈值的项标 ✅。
 若本次测量未产出完整报告，评论会给出运行链接而不是显示通过。评论不改变门禁结果。
 [benchmark CI](../../.github/workflows/pvisor-benchmark.yml) 在同仓库 PR 的两项 VM 门禁结束后直接调用
@@ -36,8 +37,12 @@ SHA、制品哈希、逐次命令与日志、Criterion 样本及 `comparison/rep
 
 ## 测量内容
 
-每次操作在新 VM 中执行，1 vCPU（跨 vCPU 唤醒项为 2 vCPU）、256 MiB、相同的静态工作负载，用 guest 的
-`CLOCK_MONOTONIC` 计时。启动、关机、准备目录/镜像、挂载和文件内容回读校验不计入。
+每次操作在新 VM 中执行，256 MiB、相同的静态探针，用 guest 的 `CLOCK_MONOTONIC` 计时。
+无后缀项仍用 1 vCPU（`ipc-wake-cross-vcpu` 为 2 vCPU）；`-4vcpu` 行要求 guest 实际报告 4 个在线
+vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负载本身并行使用 4 核。
+启动、关机、准备目录/镜像、挂载和文件内容回读校验不计入。
+两版各用自身的默认定时器策略；候选默认开启的单核完全 tickless 和多核空闲 tickless 都纳入门禁，
+多核忙时保留 CPU 记账 tick。
 每个 cell 用 Flat 采样，10 个统计样本，100 ms 预热和 1 秒目标测量预算；
 不丢慢样本。它不是跨机器的排行榜，也不衡量 VM 启动、内存占用或尾延迟。
 
@@ -45,7 +50,7 @@ SHA、制品哈希、逐次命令与日志、Criterion 样本及 `comparison/rep
 | --- | --- |
 | `cpu-integer` | 800 万次有数据依赖的 xorshift32；检查最终值 |
 | `syscall-getpid` | 131,072 次直接 `SYS_getpid`，每次检查 PID，测进入和返回 guest 内核的成本 |
-| `ipc-pipe-roundtrip` | 单 vCPU 上两个进程经两条管道完成 4,096 次单字节请求/应答，每次验证应答；不含 fork、首次握手及 waitpid |
+| `ipc-pipe-roundtrip` | 两个进程经两条管道完成 4,096 次单字节请求/应答，每次验证应答；不含 fork、首次握手及 waitpid；4 vCPU 版不约束两个进程的放置 |
 | `memory-copy` | 在已触页的两个 16 MiB 缓冲区间复制 16 次；验证目标字节 |
 | `memory-map-touch` | 私有匿名映射 32 MiB，并对每个 4 KiB 页首次写一个字节；不含读回校验和解除映射 |
 | `disk-write-fsync` | 每次 4 KiB，顺序写 4 MiB 并 `fsync`；回读逐字节校验 |
@@ -58,13 +63,13 @@ SHA、制品哈希、逐次命令与日志、Criterion 样本及 `comparison/rep
 | `tmpfs-shuffled-overwrite` | 乱序覆写已有 tmpfs 文件中的所有 4 KiB 块，不含 `fsync` |
 | `tmpfs-metadata` | 1,024 轮创建、关闭、重命名、`stat` 和删除；检查最终路径不存在 |
 | `tmpfs-dirscan` | 对含 512 个文件的目录执行 16 次完整的打开、遍历、复制名称、关闭；逐轮在计时外校验名称集合 |
-| `ipc-wake-cross-vcpu` | 2 vCPU；两个进程分别绑定 guest CPU 0/1，经两条管道完成 4,096 次单字节请求/应答；覆盖跨 vCPU 唤醒路径 |
+| `ipc-wake-cross-vcpu` | 2 vCPU；两个进程请求绑定 guest CPU 0/1，经两条管道完成 4,096 次单字节请求/应答；4 vCPU 版在计时前另验证两端实际位于不同 vCPU |
 | `fs-metadata-tree` | 在 `/work` 上创建 32 个目录 × 32 个空文件，逐项 `stat`，再删除并检查不存在；覆盖 virtio-fs 根的多文件元数据路径 |
 
 定位读写负载都先填满文件并完整读回一次；磁盘文件在预热前另做一次 `fsync`。
 乱序负载用相同的固定种子打乱块顺序，每个偏移恰好访问一次，最后检查长度与全部字节。
 这些读数是**缓存预热后的文件访问**，不是冷读或物理设备随机 IOPS；磁盘覆写也不是每块一次持久化。
-管道往返测的是单 vCPU 上的 IPC 和调度，不是跨核扩展能力或网络延迟。
+管道往返测的是 IPC 和调度，不是跨核扩展能力或网络延迟。
 
 tmpfs 在 guest 内单独挂载，用 `statfs` 验证 `TMPFS_MAGIC`，不假设 `/tmp` 是 tmpfs。
 磁盘项要求证据目录在宿主磁盘上的 ext4、XFS 或 btrfs；pVisor 使用可写 virtio-fs
@@ -107,7 +112,7 @@ mise run benchmark-compare -- "$batch/criterion" --suite vm-guest --output "$bat
 ```
 
 共享同一候选 harness、探针、Firecracker 和对照内核；每对版本使用新批次，避免读取上次残留结果。
-不要沿用旧的六项基线：用新探针对目标提交重新测量，否则缺失的基线项会使比较失败。
+不要沿用未测 4 vCPU 的基线：用新探针和矩阵对目标提交重新测量，否则比较会失败。
 不要在测量机上同时构建或执行另一个 benchmark。顺序 cohort 中的百分比仅用于门禁，
 不能当作随机配对的因果结论。失败后保留证据，不反复执行择优。
 

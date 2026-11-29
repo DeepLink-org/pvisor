@@ -95,11 +95,9 @@ impl RawUserContext {
     ///
     /// If `trap_num` is `0x100`, it will go user by `sysret` (`rcx` and `r11` are dropped),
     /// otherwise it will use `iret`.
-    pub(in crate::arch) fn run(&mut self, guard: DisabledLocalIrqGuard) {
-        // Return to userspace with interrupts disabled. Otherwise, interrupts
-        // after executing `swapgs` will mess up the CPU state.
-        core::mem::forget(guard);
-
+    pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) {
+        // The guard keeps kernel IRQs disabled around the assembly's SWAPGS.
+        // The user return restores user flags and the next entry masks IRQs.
         unsafe { syscall_return(self) };
     }
 }

@@ -63,8 +63,16 @@ def render(report, *, startup=False):
             "warm-command-start": {"linux"},
         }
     else:
-        complete = len(table) == 17 and all(
-            cells.keys() == set(BACKENDS) for cells in table.values()
+        original = {name for name in table if not name.endswith("-4vcpu")}
+        counts = report.get("guest_vcpu_counts")
+        expected = original
+        if counts == [1, 2, 4]:
+            expected = original | {f"{name}-4vcpu" for name in original}
+        complete = (
+            ("guest_vcpu_counts" not in report or counts == [1, 2, 4])
+            and len(original) == 17
+            and table.keys() == expected
+            and all(cells.keys() == set(BACKENDS) for cells in table.values())
         )
     gate_passed = report.get("gate_passed", report["passed"])
     if type(gate_passed) is not bool:
@@ -105,7 +113,8 @@ def render(report, *, startup=False):
             f"exceed the {threshold:g}% regression threshold.{note}",
             "",
             "Baseline → candidate (change), Criterion median **ms/workload**; lower is better. "
-            "Firecracker is a reference, not a gate.",
+            "Firecracker is a reference, not a gate."
+            + (" Rows with `-4vcpu` use four guest vCPUs." if counts == [1, 2, 4] else ""),
             "",
             "| Workload | pVisor + Linux FW | pVisor + Rust native | Firecracker |",
             "|---|---:|---:|---:|",
