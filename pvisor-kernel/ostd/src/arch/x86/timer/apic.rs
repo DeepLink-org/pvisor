@@ -12,7 +12,8 @@ use crate::{
         trap::TrapFrame,
         tsc_freq,
     },
-    info,
+    cpu::CpuId,
+    cpu_local, info,
     irq::{DisabledLocalIrqGuard, IrqLine},
     task::disable_preempt,
     timer::TIMER_FREQ,
@@ -22,6 +23,14 @@ use crate::{
 ///
 /// Return the corresponding [`IrqLine`] for the system timer.
 pub(super) fn init_on_bsp() -> IrqLine {
+    COUNT_WRITES.store(
+        crate::boot::boot_info()
+            .kernel_cmdline
+            .split_ascii_whitespace()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "pvisor_timer_stats=1"),
+        Ordering::Relaxed,
+    );
     if is_tsc_deadline_mode_supported() {
         init_deadline_mode_config();
     } else {
@@ -42,8 +51,6 @@ pub(super) fn init_on_ap(timer_irq: &IrqLine) {
 
 /// A callback that needs to be called on timer interrupt.
 pub(super) fn timer_callback() {
-    use x86::msr::{IA32_TSC_DEADLINE, wrmsr};
-
     if IDLE_TIMER.load(Ordering::Relaxed) {
         return;
     }
@@ -51,13 +58,34 @@ pub(super) fn timer_callback() {
         Config::DeadlineMode { tsc_interval } => {
             let tsc_value = crate::arch::read_tsc();
             let next_tsc_value = tsc_interval + tsc_value;
-            unsafe { wrmsr(IA32_TSC_DEADLINE, next_tsc_value) };
+            write_tsc_deadline(next_tsc_value);
         }
         Config::PeriodicMode { .. } => {}
     }
 }
 
 static IDLE_TIMER: AtomicBool = AtomicBool::new(false);
+static COUNT_WRITES: AtomicBool = AtomicBool::new(false);
+cpu_local! {
+    static DEADLINE_WRITES: AtomicU64 = AtomicU64::new(0);
+}
+
+fn write_tsc_deadline(value: u64) {
+    // SAFETY: Both callers select this mode only after checking CPUID.
+    unsafe { x86::msr::wrmsr(x86::msr::IA32_TSC_DEADLINE, value) };
+    if COUNT_WRITES.load(Ordering::Relaxed) {
+        let irq = crate::irq::disable_local();
+        DEADLINE_WRITES
+            .get_with(&irq)
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn tsc_deadline_writes(cpu: CpuId) -> Option<u64> {
+    COUNT_WRITES
+        .load(Ordering::Relaxed)
+        .then(|| DEADLINE_WRITES.get_on_cpu(cpu).load(Ordering::Relaxed))
+}
 
 pub(super) fn deadline_after(delay: Duration) -> u64 {
     let cycles = (delay.as_nanos() * u128::from(tsc_freq())).div_ceil(1_000_000_000);
@@ -75,8 +103,7 @@ pub(super) fn configure_oneshot(irq: &DisabledLocalIrqGuard) {
 pub(super) fn program_oneshot(deadline: Option<u64>, irq: &DisabledLocalIrqGuard) {
     match *CONFIG.get().unwrap() {
         Config::DeadlineMode { .. } => {
-            // SAFETY: TSC-deadline support was checked when selecting this mode.
-            unsafe { x86::msr::wrmsr(x86::msr::IA32_TSC_DEADLINE, deadline.unwrap_or(0)) };
+            write_tsc_deadline(deadline.unwrap_or(0));
         }
         Config::PeriodicMode { init_count } => {
             let count = deadline.map_or(0, |deadline| {

@@ -90,7 +90,6 @@ fn update_cpu_time() {
 /// Registers a function to update the CPU clock in processes and
 /// threads during the system timer interrupt.
 pub(super) fn init_on_each_cpu() {
-    #[cfg(target_arch = "x86_64")]
     if timer::cpu_runtime_enabled() {
         return;
     }

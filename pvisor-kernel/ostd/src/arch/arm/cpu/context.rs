@@ -242,7 +242,9 @@ impl UserContextApiInternal for UserContext {
 
             let guard = crate::irq::disable_local();
             hooks.pre_user_run(&guard);
-            self.user_context.run(guard);
+            self.user_context.run(&guard);
+            hooks.post_user_run(&guard);
+            core::mem::forget(guard);
 
             let trap = CpuTrap::new(self.user_context.trap_num);
             match trap {

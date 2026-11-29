@@ -106,7 +106,6 @@ impl CpuController {
     }
 
     fn read_cpu_stat(&self, printer: &mut VmPrinter) -> Result<usize> {
-        #[cfg(target_arch = "x86_64")]
         crate::time::cpu_runtime::flush();
         fn counter_usec(counter: &PerCpuCounter) -> u64 {
             u64::try_from(counter.sum_all_cpus()).unwrap_or(u64::MAX) / 1000

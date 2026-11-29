@@ -9,6 +9,7 @@
 .global __atomic_cmpxchg_fallible
 .type __atomic_cmpxchg_fallible, @function
 __atomic_cmpxchg_fallible: # (ptr: *mut u32, old_val: u32, new_val: u32) -> u64
+    begin_user_access x0
 cmpxchg_load:
     ldxr    w4, [x0]
     cmp     w1, w4
@@ -18,9 +19,11 @@ cmpxchg_store:
     cbnz    w5, cmpxchg_load
 cmpxchg_done:
     mov     w0, w4
+    end_user_access
     ret
 cmpxchg_fault:
     mov     x0, #-1
+    end_user_access
     ret
 .size __atomic_cmpxchg_fallible, .-__atomic_cmpxchg_fallible
 

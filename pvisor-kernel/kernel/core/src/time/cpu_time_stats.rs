@@ -67,7 +67,6 @@ impl CpuTimeStatsManager {
 
     /// Collects the time statistics on the specific CPU.
     pub(crate) fn collect_stats_on_cpu(&self, cpu: CpuId) -> CpuTimeStats {
-        #[cfg(target_arch = "x86_64")]
         super::cpu_runtime::flush();
         CpuTimeStats {
             user: from_nanos(self.user.get_on_cpu(cpu) as u64),
@@ -85,7 +84,6 @@ impl CpuTimeStatsManager {
 
     /// Collects the time statistics across all CPUs.
     pub(crate) fn collect_stats_on_all_cpus(&self) -> CpuTimeStats {
-        #[cfg(target_arch = "x86_64")]
         super::cpu_runtime::flush();
         CpuTimeStats {
             user: from_nanos(self.user.sum_all_cpus() as u64),
@@ -185,8 +183,14 @@ pub(crate) fn init() {
 }
 
 pub(crate) fn init_on_each_cpu() {
-    #[cfg(target_arch = "x86_64")]
     if ostd::timer::cpu_runtime_enabled() {
+        if !ostd::timer::event_timer_enabled() {
+            ostd::timer::register_callback_on_cpu(|| {
+                if is_idle() {
+                    CpuTimeStatsManager::singleton().add_idle_time(CpuId::current_racy(), 1);
+                }
+            });
+        }
         return;
     }
     ostd::timer::register_callback_on_cpu(update_cpu_statistics);

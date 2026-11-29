@@ -4,7 +4,9 @@
 
 use core::{
     arch::asm,
+    cell::Cell,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use spin::Once;
@@ -17,8 +19,8 @@ use crate::{
         trap::TrapFrame,
         tsc_freq,
     },
-    cpu_local_cell,
-    irq::IrqLine,
+    cpu_local, cpu_local_cell,
+    irq::{DisabledLocalIrqGuard, IrqLine},
     timer::TIMER_FREQ,
 };
 
@@ -27,6 +29,53 @@ static TIMER_IRQ: Once<MappedIrqLine> = Once::new();
 static COUNTER_STEP: AtomicUsize = AtomicUsize::new(0);
 cpu_local_cell! {
     static COUNTER_VAL: usize = 0;
+}
+
+static RUNTIME_MULTIPLIER: Once<u64> = Once::new();
+cpu_local! {
+    static CPU_DEADLINE_NS: Cell<Option<u64>> = Cell::new(None);
+}
+
+pub(crate) fn event_timer_enabled() -> bool {
+    false
+}
+
+pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
+    if crate::cpu::num_cpus() != 1 {
+        return false;
+    }
+    assert!(!cpu_runtime_enabled());
+    RUNTIME_MULTIPLIER.call_once(|| ((1_000_000_000u128 << 32) / u128::from(tsc_freq())) as u64);
+    crate::timer::register_callback_on_cpu(move || {
+        let irq = crate::irq::disable_local();
+        let pending = CPU_DEADLINE_NS.get_with(&irq);
+        if pending
+            .get()
+            .is_some_and(|deadline| read_cpu_runtime_ns(&irq).unwrap() >= deadline)
+        {
+            pending.set(None);
+            on_event();
+        }
+    });
+    true
+}
+
+pub(crate) fn cpu_runtime_enabled() -> bool {
+    RUNTIME_MULTIPLIER.get().is_some()
+}
+
+pub(crate) fn read_cpu_runtime_ns(_irq: &DisabledLocalIrqGuard) -> Option<u64> {
+    RUNTIME_MULTIPLIER
+        .get()
+        .map(|mult| ((u128::from(read_tsc()) * u128::from(*mult)) >> 32) as u64)
+}
+
+pub(crate) fn set_cpu_runtime_timer(delay: Option<Duration>, irq: &DisabledLocalIrqGuard) {
+    CPU_DEADLINE_NS.get_with(irq).set(delay.map(|delay| {
+        read_cpu_runtime_ns(irq)
+            .unwrap()
+            .saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX))
+    }));
 }
 
 pub(super) fn init() {

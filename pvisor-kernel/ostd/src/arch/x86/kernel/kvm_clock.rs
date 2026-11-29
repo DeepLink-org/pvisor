@@ -32,12 +32,21 @@ struct StealTime {
 }
 
 pub(in crate::arch) struct RuntimeClock {
-    page: Frame<StealTimePageMeta>,
+    page: Option<Frame<StealTimePageMeta>>,
     multiplier: u64,
 }
 
 impl RuntimeClock {
-    pub(in crate::arch) fn setup() -> Option<Self> {
+    pub(in crate::arch) fn setup() -> Self {
+        let page = Self::setup_steal_page();
+        if page.is_none() {
+            crate::info!("CPU-runtime sampling uses TSC without host scheduling delay correction");
+        }
+        let multiplier = ((1_000_000_000u128 << 32) / u128::from(crate::arch::tsc_freq())) as u64;
+        Self { page, multiplier }
+    }
+
+    fn setup_steal_page() -> Option<Frame<StealTimePageMeta>> {
         if !cpuid::query_if_running_under_kvm() || !cpuid::query_kvm_feature(KVM_FEATURE_STEAL_TIME)
         {
             return None;
@@ -45,16 +54,18 @@ impl RuntimeClock {
         let page = FrameAllocOptions::new()
             .alloc_frame_with(StealTimePageMeta)
             .ok()?;
-        let multiplier = ((1_000_000_000u128 << 32) / u128::from(crate::arch::tsc_freq())) as u64;
         // SAFETY: KVM advertises the MSR, and the caller retains this aligned
         // frame for the remaining lifetime of the vCPU.
         unsafe { msr::wrmsr(MSR_KVM_STEAL_TIME, page.paddr() as u64 | KVM_MSR_ENABLE_BIT) };
-        Some(Self { page, multiplier })
+        Some(page)
     }
 
     #[inline]
     pub(in crate::arch) fn read_ns(&self) -> u64 {
-        let ptr = mm::paddr_to_vaddr(self.page.paddr()) as *const StealTime;
+        let Some(page) = &self.page else {
+            return self.tsc_to_nanos(crate::arch::read_tsc());
+        };
+        let ptr = mm::paddr_to_vaddr(page.paddr()) as *const StealTime;
         loop {
             let before: u32;
             let after: u32;
@@ -83,11 +94,14 @@ impl RuntimeClock {
             }
             if before == after && before & 1 == 0 {
                 let tsc = (u64::from(high) << 32) | u64::from(low);
-                let ns = (u128::from(tsc) * u128::from(self.multiplier)) >> 32;
-                return (ns as u64).saturating_sub(steal);
+                return self.tsc_to_nanos(tsc).saturating_sub(steal);
             }
             core::hint::spin_loop();
         }
+    }
+
+    fn tsc_to_nanos(&self, tsc: u64) -> u64 {
+        ((u128::from(tsc) * u128::from(self.multiplier)) >> 32) as u64
     }
 }
 

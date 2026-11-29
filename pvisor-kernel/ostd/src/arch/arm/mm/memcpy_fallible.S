@@ -11,6 +11,8 @@
 .global __memcpy_fallible
 .type __memcpy_fallible, @function
 __memcpy_fallible: # (dst: *mut u8, src: *const u8, size: usize) -> usize
+    and     x7, x0, x1
+    begin_user_access x7
 memcpy_loop:
     cbz     x2, memcpy_exit
 memcpy_load:
@@ -21,6 +23,7 @@ memcpy_store:
     b       memcpy_loop
 memcpy_exit:
     mov     x0, x2
+    end_user_access
     ret
 .size __memcpy_fallible, .-__memcpy_fallible
 

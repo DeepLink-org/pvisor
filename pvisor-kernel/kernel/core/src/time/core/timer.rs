@@ -87,7 +87,6 @@ impl TimerGuard<'_> {
     pub(crate) fn cancel(&self) {
         if let Some(timer_callback) = self.inner.timer_callback.upgrade() {
             timer_callback.cancel();
-            #[cfg(target_arch = "x86_64")]
             self.timer.timer_manager.rearm_if_head(&timer_callback);
         }
     }
@@ -152,7 +151,6 @@ impl Timer {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 impl Drop for Timer {
     fn drop(&mut self) {
         if self.timer_manager.notifies_deadline()
@@ -173,9 +171,7 @@ impl Drop for Timer {
 pub(crate) struct TimerManager {
     clock: Arc<dyn Clock>,
     timer_callbacks: SpinLock<BinaryHeap<Arc<TimerCallback>>>,
-    #[cfg(target_arch = "x86_64")]
     has_callbacks: AtomicBool,
-    #[cfg(target_arch = "x86_64")]
     wall_clock: bool,
 }
 
@@ -191,14 +187,10 @@ impl TimerManager {
     }
 
     fn new_with_clock(clock: Arc<dyn Clock>, wall_clock: bool) -> Arc<Self> {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = wall_clock;
         Arc::new(Self {
             clock,
             timer_callbacks: SpinLock::new(BinaryHeap::new()),
-            #[cfg(target_arch = "x86_64")]
             has_callbacks: AtomicBool::new(false),
-            #[cfg(target_arch = "x86_64")]
             wall_clock,
         })
     }
@@ -221,17 +213,14 @@ impl TimerManager {
 
     fn insert(&self, timer_callback: Arc<TimerCallback>) {
         let mut callbacks = self.timer_callbacks.disable_irq().lock();
-        #[cfg(target_arch = "x86_64")]
         let head_changed = self.notifies_deadline()
             && callbacks.peek().is_none_or(|head| {
                 head.is_cancelled() || timer_callback.expired_time < head.expired_time
             });
-        #[cfg(target_arch = "x86_64")]
         if callbacks.is_empty() {
             self.has_callbacks.store(true, Ordering::Release);
         }
         callbacks.push(timer_callback);
-        #[cfg(target_arch = "x86_64")]
         if head_changed {
             // Keep IRQs disabled via TimerGuard, but release the heap before
             // the combiner reads its head.
@@ -240,7 +229,6 @@ impl TimerManager {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn notifies_deadline(&self) -> bool {
         if self.wall_clock {
             ostd::timer::event_timer_enabled()
@@ -249,7 +237,6 @@ impl TimerManager {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn deadline_changed(&self) {
         if self.wall_clock {
             crate::time::softirq::rearm_wall_timer();
@@ -258,7 +245,6 @@ impl TimerManager {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn rearm_if_head(&self, timer: &Arc<TimerCallback>) {
         if self.notifies_deadline()
             && self
@@ -272,7 +258,6 @@ impl TimerManager {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn next_delay(&self) -> Option<Duration> {
         // An empty heap is common on task switches. The first insertion
         // publishes the change before notifying the deadline owner.
@@ -313,7 +298,6 @@ impl TimerManager {
                     break;
                 }
             }
-            #[cfg(target_arch = "x86_64")]
             if timeout_list.is_empty() {
                 self.has_callbacks.store(false, Ordering::Release);
             }

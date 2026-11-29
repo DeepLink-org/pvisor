@@ -144,11 +144,9 @@ impl UserModeHooks for Context<'_> {
         self.thread_local
             .supp_user_context()
             .before_user_exec(guard);
-        #[cfg(target_arch = "x86_64")]
         crate::time::cpu_runtime::user_boundary(self.task, true, guard);
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
         crate::time::cpu_runtime::user_boundary(self.task, false, guard);
     }

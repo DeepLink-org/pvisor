@@ -251,6 +251,24 @@ class SourceTests(unittest.TestCase):
 
 
 class ElfTests(unittest.TestCase):
+    def test_x86_vdso_fits_guest_text_page_and_exports_clock_abi(self):
+        from elftools.elf.elffile import ELFFile
+
+        with (build.HERE / "vdso/vdso_x86_64.so").open("rb") as stream:
+            elf = ELFFile(stream)
+            self.assertEqual(elf["e_machine"], "EM_X86_64")
+            loads = [ph for ph in elf.iter_segments() if ph["p_type"] == "PT_LOAD"]
+            self.assertEqual(len(loads), 1)
+            text = loads[0]
+            self.assertEqual((text["p_offset"], text["p_vaddr"], text["p_flags"]), (0, 0, 5))
+            self.assertLessEqual(text["p_memsz"], 4096)
+            symbols = elf.get_section_by_name(".dynsym")
+            for name in ("__vdso_clock_gettime", "__vdso_clock_getres", "__vdso_time",
+                         "__vdso_gettimeofday", "__vdso_getcpu", "__vdso_sgx_enter_enclave"):
+                (symbol,) = symbols.get_symbol_by_name(name)
+                self.assertGreater(symbol["st_size"], 0)
+                self.assertLessEqual(symbol["st_value"] + symbol["st_size"], text["p_filesz"])
+
     @staticmethod
     def elf() -> bytes:
         data = bytearray(0x2240)

@@ -2,6 +2,9 @@
 
 #define _GNU_SOURCE
 #include <assert.h>
+#ifdef __x86_64__
+#include <cpuid.h>
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <linux/futex.h>
@@ -77,6 +80,44 @@ static struct counters read_counters(void) {
     assert(seen == 3 && fclose(stat) == 0);
     free(line);
     return counts;
+}
+
+static uint64_t read_deadline_writes(int enabled) {
+    FILE *stat = fopen("/proc/stat", "r");
+    assert(stat);
+    char *line = NULL;
+    size_t capacity = 0;
+    unsigned cpus = 0, rows = 0, id;
+    uint64_t total = 0, writes;
+    while (getline(&line, &capacity, stat) != -1) {
+        if (strncmp(line, "cpu", 3) == 0 && line[3] >= '0' && line[3] <= '9')
+            ++cpus;
+        if (sscanf(line, "pvisor_tsc_deadline_writes %u %" SCNu64, &id, &writes) == 2) {
+            assert(id == rows++);
+            total += writes;
+        }
+    }
+    assert(cpus > 0 && rows == (enabled ? cpus : 0));
+    assert(!ferror(stat) && fclose(stat) == 0);
+    free(line);
+    return total;
+}
+
+static void check_timer_stats(int enabled) {
+    uint64_t before = read_deadline_writes(enabled);
+    wait_for(20 * MS);
+    uint64_t after = read_deadline_writes(enabled);
+    int deadline_mode = 0;
+#ifdef __x86_64__
+    unsigned a, b, c, d;
+    assert(__get_cpuid(1, &a, &b, &c, &d));
+    deadline_mode = (c >> 24) & 1;
+#endif
+    if (enabled && deadline_mode)
+        assert(after > before);
+    else
+        assert(after == 0 && before == 0);
+    printf("TIMER_STATS_OK enabled=%d writes=%" PRIu64 "\n", enabled, after - before);
 }
 
 static void check_replacement(clockid_t clock) {
@@ -221,6 +262,10 @@ static void check_smp(int deadline_mode) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "timer-stats") == 0 || strcmp(argv[1], "timer-stats-off") == 0) {
+        check_timer_stats(strcmp(argv[1], "timer-stats") == 0);
+        return 0;
+    }
     if (strcmp(argv[1], "smp-deadline") == 0 || strcmp(argv[1], "smp-periodic") == 0) {
         check_smp(strcmp(argv[1], "smp-deadline") == 0);
         return 0;

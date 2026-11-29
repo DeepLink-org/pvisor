@@ -205,16 +205,7 @@ struct Vdso {
     data_frame: UFrame,
 }
 
-/// The binary of a prebuilt Linux vDSO library.
-///
-/// These binaries can be found in [this repo](https://github.com/asterinas/linux_vdso).
-/// The development environment should download these binaries before compiling the kernel.
-/// and provide the path of the local copy of the repo by setting the `VDSO_LIBRARY_DIR` env var.
-//
-// TODO: Remove this dependency of a Linux's prebuilt vDSO library.
-// Rust native kernel can implement vDSO library independently.
-// As long as our vDSO provides the same symbols as Linux does,
-// the libc will work just fine.
+/// The x86_64 Linux vDSO carries the TSC interpolation patch in `vdso/`.
 #[cfg(target_arch = "x86_64")]
 const PREBUILT_VDSO_LIB: &[u8] =
     include_bytes!(concat!(env!("VDSO_LIBRARY_DIR"), "/vdso_x86_64.so"));
@@ -336,11 +327,21 @@ impl Vdso {
     }
 }
 
-/// Publishes one clocksource sample for both resolutions.
-pub(crate) fn refresh_time(instant: Instant, cycles: u64) {
-    if let Some(vdso) = VDSO.get() {
-        vdso.update_instant(instant, cycles);
+/// Refreshes the shared time page on existing timer softirqs on the boot CPU.
+pub(crate) fn refresh_on_timer_event() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use ostd::timer::{Jiffies, TIMER_FREQ};
+
+    static LAST_UPDATE: AtomicU64 = AtomicU64::new(0);
+    let Some(vdso) = VDSO.get() else { return };
+    let now = Jiffies::elapsed().as_u64();
+    if now.wrapping_sub(LAST_UPDATE.load(Ordering::Relaxed)) < TIMER_FREQ / 10 {
+        return;
     }
+    LAST_UPDATE.store(now, Ordering::Relaxed);
+    let (instant, cycles) = aster_time::refresh_clocksource();
+    vdso.update_instant(instant, cycles);
 }
 
 /// Initializes the time duration from 1970-01-01 00:00:00 to the start time.

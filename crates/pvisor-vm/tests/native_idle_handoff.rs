@@ -67,6 +67,9 @@ fn run_vm(root: &std::path::Path) {
     let mut vm = VmBuilder::new(1, 256).unwrap();
     let diagnostic = std::env::var(DIAGNOSTIC).ok();
     let periodic_control = diagnostic.as_deref() == Some(PERIODIC_CONTROL);
+    if diagnostic.is_none() {
+        vm.ram_backing(tempfile::tempfile().unwrap()).unwrap();
+    }
     if !periodic_control {
         vm.guest_idle_handoff().unwrap();
     }
@@ -159,7 +162,11 @@ fn run_vm(root: &std::path::Path) {
                 .resume_and_arm_guest_idle(epoch, Duration::from_secs(1))
                 .unwrap();
             assert_ne!(next, epoch);
-            claim_epoch(&handle, next, Instant::now() + Duration::from_secs(2)).unwrap();
+            let remaining =
+                claim_epoch(&handle, next, Instant::now() + Duration::from_secs(2)).unwrap();
+            assert!(remaining > Duration::from_secs(1), "{remaining:?}");
+            phase("offload long idle offer");
+            assert!(handle.offload_guest_idle(next).unwrap().is_some());
             handle.resume().unwrap();
 
             host_input.write_all(b"B").unwrap();

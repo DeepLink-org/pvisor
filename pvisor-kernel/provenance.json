@@ -11,5 +11,12 @@
     "url": "https://codeload.github.com/asterinas/linux_vdso/tar.gz/8af571775a3d3a1df3e84fc9709b9d6b160c771a",
     "sha256": "ce018ab2f2ea84859e6a1e1f099abf093cb46e4250a4806b85aeaa8949017fcf"
   },
+  "vdso_x86_64": {
+    "version": "6.2.10",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.2.10.tar.xz",
+    "sha256": "57c562c3cd2753f232549cab05c8ad770ed848ae86401619c7581bdffaeea4fe",
+    "patch": "vdso/x86-tickless.patch",
+    "rebuild": "vdso/rebuild-x86.sh"
+  },
   "toolchain": "nightly-2026-07-21"
 }

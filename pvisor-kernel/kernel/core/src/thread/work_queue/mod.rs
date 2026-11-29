@@ -94,14 +94,8 @@ where
 /// Submit a work item to a global work queue.
 pub(crate) fn submit_work_item(work_item: Arc<WorkItem>, work_priority: WorkPriority) -> bool {
     match work_priority {
-        WorkPriority::High => WORKQUEUE_GLOBAL_HIGH_PRI
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
-        WorkPriority::Normal => WORKQUEUE_GLOBAL_NORMAL
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
+        WorkPriority::High => WORKQUEUE_GLOBAL_HIGH_PRI.get().unwrap().enqueue(work_item),
+        WorkPriority::Normal => WORKQUEUE_GLOBAL_NORMAL.get().unwrap().enqueue(work_item),
     }
 }
 
@@ -114,16 +108,6 @@ pub(crate) struct WorkQueue {
 
 struct WorkQueueInner {
     pending_work_items: LinkedList<WorkItemAdapter>,
-}
-
-fn on_demand_monitor() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // Notification and the backlog probe currently cover only the BSP pool.
-        ostd::cpu::num_cpus() == 1 && ostd::timer::event_timer_enabled()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    false
 }
 
 impl WorkQueue {
@@ -148,16 +132,13 @@ impl WorkQueue {
         if !work_item.try_pending() {
             return false;
         }
-        #[cfg(target_arch = "x86_64")]
-        let notify = on_demand_monitor() && work_item.is_valid_cpu(CpuId::bsp());
         self.inner
             .disable_irq()
             .lock()
             .pending_work_items
-            .push_back(work_item);
-        #[cfg(target_arch = "x86_64")]
-        if notify && let Some(pool) = self.worker_pool.upgrade() {
-            pool.notify_work();
+            .push_back(work_item.clone());
+        if let Some(pool) = self.worker_pool.upgrade() {
+            pool.notify_work(&work_item);
         }
 
         true

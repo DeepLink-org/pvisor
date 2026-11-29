@@ -27,6 +27,21 @@ use crate::{
 /// spent in executing timer code.
 pub const TIMER_FREQ: u64 = 1000;
 
+/// Reads the number of TSC-deadline MSR writes on `cpu` since timer setup.
+/// Includes disarms and periodic-mode rearms. Returns zero for count-mode
+/// APICs, or `None` when the diagnostic is disabled or unavailable.
+pub fn tsc_deadline_writes(cpu: CpuId) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::timer::tsc_deadline_writes(cpu)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = cpu;
+        None
+    }
+}
+
 /// Enables the APIC event timer alongside the busy-time tick on x86-64.
 ///
 /// Call once on the BSP after APIC initialization. `on_event`
@@ -48,8 +63,7 @@ pub fn init_event_timer_on_cpu() {
     crate::arch::timer::init_event_timer_on_cpu();
 }
 
-/// Reports whether the x86-64 APIC event timer is enabled.
-#[cfg(target_arch = "x86_64")]
+/// Reports whether wall deadlines drive a hardware event timer on this guest.
 pub fn event_timer_enabled() -> bool {
     crate::arch::timer::event_timer_enabled()
 }
@@ -66,41 +80,31 @@ pub fn set_event_timer(delay: Option<core::time::Duration>) {
     crate::arch::timer::set_event_timer(delay);
 }
 
-/// Replaces the compatibility tick with a CPU-runtime event deadline.
-///
-/// Call once on a single-vCPU guest after enabling the event timer, before
-/// registering tick users. Panics on SMP.
-/// Returns `false` and leaves the tick unchanged without KVM steal time.
-/// The callback runs with local interrupts disabled and must not block.
-#[cfg(target_arch = "x86_64")]
+/// Enables execution-interval accounting and CPU timer delivery on one vCPU.
+/// Call once at boot before registering the accounting tick. Returns false on
+/// unsupported configurations. The callback runs with local IRQs disabled.
+/// ARM checks deadlines on its periodic tick. x86 uses its enabled APIC event timer.
 pub fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
     crate::arch::timer::enable_cpu_runtime_timer(on_event)
 }
 
-/// Reports whether execution-interval accounting has replaced the tick.
-#[cfg(target_arch = "x86_64")]
+/// Reports whether execution intervals are used to charge task CPU time.
 pub fn cpu_runtime_enabled() -> bool {
     crate::arch::timer::cpu_runtime_enabled()
 }
 
-/// Samples TSC time minus KVM's reported vCPU scheduling delay, in nanoseconds.
-///
-/// Returns `None` if CPU-runtime accounting is disabled. Requires disabled
-/// local interrupts so the sample belongs to the current CPU.
-#[cfg(target_arch = "x86_64")]
+/// Samples the current vCPU's execution clock in nanoseconds, deducting host
+/// scheduling delay where reported. Returns `None` when accounting is disabled.
 #[inline]
-pub fn read_cpu_runtime_ns(irq: &crate::irq::DisabledLocalIrqGuard) -> Option<u64> {
+pub fn read_cpu_runtime_ns(irq: &irq::DisabledLocalIrqGuard) -> Option<u64> {
     crate::arch::timer::read_cpu_runtime_ns(irq)
 }
 
-/// Arms a wall-time estimate of a CPU timer's remaining runtime, or disarms it.
-///
-/// Call only with CPU runtime support enabled. Recheck the actual CPU clock
-/// at expiry: a vCPU descheduled by the host may not have run long enough.
-#[cfg(target_arch = "x86_64")]
+/// Arms a CPU timer estimate, or disarms it with `None`. The handler rechecks
+/// the charged runtime at delivery. Requires enabled CPU-runtime accounting.
 pub fn set_cpu_runtime_timer(
     delay: Option<core::time::Duration>,
-    irq: &crate::irq::DisabledLocalIrqGuard,
+    irq: &irq::DisabledLocalIrqGuard,
 ) {
     assert!(cpu_runtime_enabled());
     crate::arch::timer::set_cpu_runtime_timer(delay, irq);

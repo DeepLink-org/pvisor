@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -92,8 +93,68 @@ static void check_thread_timer(void) {
     assert(syscall(SYS_timer_delete, id) == 0);
 }
 
+static uint64_t proc_cpu_ticks(void) {
+    FILE *stat = fopen("/proc/self/stat", "r");
+    char line[2048];
+    assert(stat && fgets(line, sizeof(line), stat) && fclose(stat) == 0);
+    char *end = strrchr(line, ')');
+    assert(end);
+    char *field = strtok(end + 1, " ");
+    for (int index = 3; index < 14; ++index) {
+        assert(field);
+        field = strtok(NULL, " ");
+    }
+    assert(field);
+    uint64_t user = strtoull(field, NULL, 10);
+    field = strtok(NULL, " ");
+    assert(field);
+    return user + strtoull(field, NULL, 10);
+}
+
+static uint64_t cgroup_cpu_usec(void) {
+    FILE *stat = fopen("/sys/fs/cgroup/cpu.stat", "r");
+    uint64_t usage;
+    assert(stat && fscanf(stat, "usage_usec %" SCNu64, &usage) == 1 && fclose(stat) == 0);
+    return usage;
+}
+
+static void measure_bursts(void) {
+    struct rusage before, after;
+    uint64_t ticks = proc_cpu_ticks(), usage = cgroup_cpu_usec();
+    assert(getrusage(RUSAGE_SELF, &before) == 0);
+    uint64_t cpu_start = now(CLOCK_PROCESS_CPUTIME_ID);
+    uint64_t deadline = now(CLOCK_MONOTONIC), busy = 0;
+    for (int i = 0; i < 250; ++i) {
+        deadline += 2 * MS;
+        struct timespec wake = {.tv_sec = deadline / 1000000000,
+                                .tv_nsec = deadline % 1000000000};
+        assert(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, NULL) == 0);
+        uint64_t start = now(CLOCK_MONOTONIC), stop;
+        do {
+            stop = now(CLOCK_MONOTONIC);
+        } while (stop - start < MS / 2);
+        busy += stop - start;
+    }
+    uint64_t cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu_start;
+    assert(getrusage(RUSAGE_SELF, &after) == 0);
+    uint64_t rusage = timeval_ns(after.ru_utime) + timeval_ns(after.ru_stime)
+                      - timeval_ns(before.ru_utime) - timeval_ns(before.ru_stime);
+    ticks = proc_cpu_ticks() - ticks;
+    usage = cgroup_cpu_usec() - usage;
+    printf("CPU_BURST busy_wall_ns=%" PRIu64 " process_ns=%" PRIu64 " rusage_ns=%" PRIu64
+           " proc_ticks=%" PRIu64 " root_cgroup_usec=%" PRIu64 "\n",
+           busy, cpu, rusage, ticks, usage);
+    assert(fflush(stdout) == 0);
+    assert(cpu >= 100 * MS && cpu <= busy + 60 * MS);
+    assert(rusage >= 100 * MS && ticks > 0 && usage >= 100000);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "burst") == 0) {
+        measure_bursts();
+        return 0;
+    }
     int contended = strcmp(argv[1], "contended") == 0;
     assert(contended || strcmp(argv[1], "ordinary") == 0);
     uint64_t start = now(CLOCK_THREAD_CPUTIME_ID);

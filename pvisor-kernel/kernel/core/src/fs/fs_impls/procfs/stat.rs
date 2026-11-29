@@ -139,6 +139,11 @@ impl StatFileOps {
             0usize,                                             // Reserved
         )?;
 
+        for cpu in ostd::cpu::all_cpus() {
+            if let Some(writes) = ostd::timer::tsc_deadline_writes(cpu) {
+                writeln!(printer, "pvisor_tsc_deadline_writes {} {}", cpu.as_usize(), writes)?;
+            }
+        }
         Ok(())
     }
 }
