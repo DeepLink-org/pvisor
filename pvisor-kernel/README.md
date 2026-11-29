@@ -73,6 +73,31 @@ export PVISOR_GUEST_KERNEL=rust-native
 Selection applies to the existing Docker-compatible and Agent VM workflows,
 not a separate public execution command.
 
+On Linux x86_64/KVM, pVisor enables the Rust guest's virtio-MMIO balloon
+reporting queue by default. Set `PVISOR_DIAG_NATIVE_FREE_PAGE_REPORTING=0` to
+disable it. The allocator offers
+newly coalesced, aligned 2 MiB blocks when at least 8 MiB appears free.
+At most one block is reserved until the host returns the descriptor. A
+simultaneous free while that slot is occupied is not retried, and small
+free blocks are not reported. Returned blocks are not offered again by
+the return operation. There is no periodic scan or balloon inflation.
+Linux firmware does not receive this setting.
+
+For a KVM check, build `vm_api_case` with the native bundle as described under
+[KVM memory acceptance](#kvm-memory-acceptance), then run:
+
+```sh
+cc -O2 -static pvisor-kernel/tests/free_report_guest.c -o target/native-report-guest
+python3 pvisor-kernel/tests/free_report.py \
+  --binary target/debug/examples/vm_api_case --guest target/native-report-guest \
+  --require-reclaim
+```
+
+The probe checks that reallocated anonymous memory is zero and a separate
+live mapping keeps its contents. `--require-reclaim` checks for an incremental
+PSS drop on the single-vCPU fixture with THP disabled. Host PSS and anonymous
+huge-page residency are not a guaranteed discard quota.
+
 Selection never downloads, compiles or reads an external kernel at runtime.
 Unset `PVISOR_GUEST_KERNEL` to return to Linux. If a standalone Cargo
 build did not embed this payload, selection fails rather than reading a bundle

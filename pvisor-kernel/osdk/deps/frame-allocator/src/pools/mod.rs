@@ -84,6 +84,7 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
             &mut local_pool,
             &mut global_pool,
             [(chunk_addr + layout.size(), allocated_size - layout.size())].into_iter(),
+            false,
         );
     }
 
@@ -96,13 +97,30 @@ pub(super) fn dealloc(
     guard: &DisabledLocalIrqGuard,
     segments: impl Iterator<Item = (Paddr, usize)>,
 ) {
+    dealloc_impl(guard, segments, true);
+}
+
+pub(super) fn return_report(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
+    dealloc_impl(guard, [(addr, size)].into_iter(), false);
+}
+
+fn dealloc_impl(
+    guard: &DisabledLocalIrqGuard,
+    segments: impl Iterator<Item = (Paddr, usize)>,
+    reporting: bool,
+) {
     let local_pool_cell = LOCAL_POOL.get_with(guard);
     let mut local_pool = local_pool_cell.borrow_mut();
     let mut global_pool = OnDemandGlobalLock::new();
 
-    do_dealloc(&mut local_pool, &mut global_pool, segments);
+    let report = do_dealloc(&mut local_pool, &mut global_pool, segments, reporting);
 
     balancing::balance(local_pool.deref_mut(), &mut global_pool);
+    drop(global_pool);
+    drop(local_pool);
+    if let Some(addr) = report {
+        super::free_report::publish(guard, addr);
+    }
 }
 
 pub(super) fn add_free_memory(_guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
@@ -117,16 +135,40 @@ fn do_dealloc(
     local_pool: &mut BuddySet<MAX_LOCAL_BUDDY_ORDER>,
     global_pool: &mut OnDemandGlobalLock,
     segments: impl Iterator<Item = (Paddr, usize)>,
-) {
+    reporting: bool,
+) -> Option<Paddr> {
+    let mut report = None;
     segments.for_each(|(addr, size)| {
         split_to_chunks(addr, size).for_each(|(addr, order)| {
-            if order >= MAX_LOCAL_BUDDY_ORDER {
-                global_pool.get().insert_chunk(addr, order);
+            let may_report = reporting && report.is_none();
+            let candidate = if order >= MAX_LOCAL_BUDDY_ORDER {
+                insert(global_pool.get(), addr, order, may_report)
             } else {
-                local_pool.insert_chunk(addr, order);
+                insert(local_pool, addr, order, may_report)
+            };
+            if candidate.is_some() {
+                report = candidate;
             }
         });
     });
+    report
+}
+
+fn insert<const MAX_ORDER: BuddyOrder>(
+    pool: &mut BuddySet<MAX_ORDER>,
+    addr: Paddr,
+    order: BuddyOrder,
+    reporting: bool,
+) -> Option<Paddr> {
+    use super::free_report::{REPORT_BYTES, REPORT_ORDER, try_reserve};
+    let (base, merged_order) = pool.insert_chunk(addr, order);
+    if reporting && merged_order >= REPORT_ORDER && try_reserve() {
+        let address = addr & !(REPORT_BYTES - 1);
+        pool.reserve_chunk_at(base, merged_order, address, REPORT_ORDER);
+        Some(address)
+    } else {
+        None
+    }
 }
 
 type GlobalLockGuard = SpinLockGuard<'static, BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled>;

@@ -27,7 +27,7 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
     }
 
     /// Inserts a free chunk into the set.
-    pub(crate) fn insert_chunk(&mut self, addr: Paddr, order: BuddyOrder) {
+    pub(crate) fn insert_chunk(&mut self, addr: Paddr, order: BuddyOrder) -> (Paddr, BuddyOrder) {
         debug_assert!(order < MAX_ORDER);
 
         let inserted_size = size_of_order(order);
@@ -51,9 +51,40 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         }
         // Insert the coalesced chunk into the free lists.
         let order = chunk.order();
+        let base = chunk.addr();
         self.lists[order].push_front(chunk.into_unique_head());
 
         self.total_size += inserted_size;
+        (base, order)
+    }
+
+    pub(crate) fn reserve_chunk_at(
+        &mut self,
+        base: Paddr,
+        mut order: BuddyOrder,
+        address: Paddr,
+        target: BuddyOrder,
+    ) {
+        let head = self.lists[order]
+            .cursor_mut_at(base)
+            .unwrap()
+            .take_current()
+            .unwrap();
+        let mut chunk = FreeChunk::from_free_head(head);
+        while order > target {
+            order -= 1;
+            let (left, right) = chunk.split_free();
+            let (keep, free) = if address < right.addr() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            self.lists[order].push_front(free.into_unique_head());
+            chunk = keep;
+        }
+        debug_assert_eq!(chunk.addr(), address);
+        chunk.into_unique_head().reset_as_unused();
+        self.total_size -= size_of_order(target);
     }
 
     /// Allocates a chunk from the set.

@@ -33,6 +33,10 @@ macro_rules! __log_prefix {
 
 pub mod device;
 mod dma_buf;
+#[cfg(target_arch = "x86_64")]
+mod free_report;
+#[cfg(target_arch = "x86_64")]
+pub use free_report::{has_free_page_reporter, run_free_page_reporting};
 mod queue;
 mod transport;
 
@@ -98,6 +102,10 @@ fn virtio_component_init() -> Result<(), ComponentInitError> {
             VirtioDeviceType::Network => NetworkDevice::init(device_transport),
             VirtioDeviceType::Socket => SocketDevice::init(device_transport),
             VirtioDeviceType::FileSystem => FileSystemDevice::init(device_transport, selected),
+            #[cfg(target_arch = "x86_64")]
+            VirtioDeviceType::TraditionalMemoryBalloon if free_report::enabled() => {
+                free_report::init(device_transport, selected)
+            }
             _ => {
                 warn!("Found unimplemented device: {:?}", device_type);
                 Ok(())
@@ -133,6 +141,10 @@ fn negotiate_features(transport: &mut Box<dyn VirtioTransport>) -> u64 {
         VirtioDeviceType::Socket => SocketDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::FileSystem => {
             FileSystemDevice::negotiate_features(device_specified_features)
+        }
+        #[cfg(target_arch = "x86_64")]
+        VirtioDeviceType::TraditionalMemoryBalloon if free_report::enabled() => {
+            device_specified_features & free_report::REPORTING
         }
         _ => device_specified_features,
     };

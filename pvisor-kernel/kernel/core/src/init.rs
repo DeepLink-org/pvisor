@@ -224,6 +224,10 @@ static INIT_PROCESS: Once<Arc<Process>> = Once::new();
 fn init_in_first_kthread() {
     component::init_all(InitStage::Kthread, component::parse_metadata!()).unwrap();
     crate::thread::init_in_first_kthread();
+    #[cfg(target_arch = "x86_64")]
+    if aster_virtio::has_free_page_reporter() {
+        ThreadOptions::new(aster_virtio::run_free_page_reporting).spawn();
+    }
     crate::fs::init_in_first_kthread();
     crate::device::init_in_first_kthread();
     crate::net::init_in_first_kthread();
