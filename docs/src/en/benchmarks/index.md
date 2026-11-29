@@ -35,6 +35,7 @@ Lazy images and layered filesystem tasks use independent retests from 2026-10-25
 | Question | Measured level (sampling scope on each topic page) |
 |---|---|
 | [Startup](startup.md) | 2026-10-11 retest: VM 130.71 ms; Firecracker MMIO 287.13 ms; QEMU microvm 260.10 ms; QEMU 663.25 ms |
+| [Rust native guest kernel](guest-kernels.md) | Why pVisor builds a second kernel, current trial limits, and same-host performance versus Linux firmware and Firecracker |
 | [Repair completion](agent-tasks.md) | staged 0.64 s; Docker 0.81 s; VM 3.25 s; QEMU microvm 1.40 s |
 | [Layered filesystem tasks](filesystem.md#complete-task) | 2026-10-25, N=3, three publication rounds: pVisor VM 11.675 s; pVisor VM + writeback 6.171 s; Docker 1.637 s; Firecracker (stock kernel) 5.074 s; QEMU q35 3.170 s; QEMU microvm 3.433 s |
 | [Review workflow](supervision-cost.md) | 10,000 files: stage 141 ms; Git 248 ms; reflink 343 ms |

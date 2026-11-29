@@ -258,6 +258,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
 - **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以[普通根和混合工作区](evidence/native-guest-immutable-lower.md#automatic-reuse-in-a-mixed-workspace)对照自动逐文件复用、关闭缓存和独占 passthrough。
+- **共享路径复测：** 同一 Rust native 制品和不可变程序根，4 vCPU / 256 MiB、CPU 2–5，比较普通直通、独占直通（1 秒 TTL）和 immutable lower + 私有 stage 上三遍真实 `rg`。每臂独立副本、宿主页缓存不清空；1 预热组、18 次平衡随机区组。核对每轮完整输出及宿主输入文件内容不变；独立 profile VM 分别执行 0–3 轮，用相邻前缀的最终请求数之差估计分轮增量，不混入耗时。[复现](vm/shared-paths.md)。
 - **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/rust-kernel-filesystem.md)。共享 rootfs VM API 结果不填充九运行时用户表。
 - **Rust native 写路径：** [配对实验](evidence/rust-kernel-write-path.md)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。
 - **固定输入的供给成本：** 在 Rust native KVM 中，[对照逐文件只读共享与打包后一次导入 guest tmpfs](filesystem/read-input.md)。分别测少量单次读取与重复整树扫描；报告宿主打包、guest 导入和完整使用成本，逐字节验证。限定固定普通文件，不比较 live 工作区或整棵 rootfs。[工程对照结果](evidence/native-fs-boundaries.md)。
@@ -1206,6 +1207,14 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **Linux 固件：** [virtio-fs 往返与目录发布](evidence/linux-fw-file-io.md) 记录同固件 tmpfs 配对、传输层消融、完整门禁和新目录的分阶段发布边界。
 - **受限提交：** [定长批量提交](vm/packed-tree.md) 对照逐文件导出与 guest 退出后宿主一次导入；相同的新目录内容，区分生产结束、可见与同步确认，不改变普通共享写语义。
 - **写入粒度：** [同一新目录的三档生产写入](vm/tree-granularity.md)，比较直接生成和 guest 本地生成后批量导出的完整发布耗时；不改变 gate cell 或用户默认挂载。
+- **共享路径复测：** [复现](vm/shared-paths.md)。在 4 vCPU / 256 MiB 的 Rust native 直通根拆分原文件树探针的创建、stat、删除与清理后目录同步；1 次预热、18 次正式计时。三组独立 profile 分别跑 0–4 个阶段的前缀，以相邻前缀最终请求数之差估计阶段增量。另用现有八文件发布探针比较 shared/local/pack，1 vCPU / 256 MiB，1 预热组、18 次平衡随机区组，包含真实宿主同步和内容校验，不把八文件成绩外推到 1,024 文件。
+
+### B-GUEST-KERNEL：为何做 Rust guest 内核、何时值得试用 {#b-guest-kernel}
+
+- **文档：** `guest-kernels.md`（中英文），user-facing。独立于启动与运行时工程门禁。
+- **问题与结论：** 在同机预算下，默认 Linux 固件、实验性 Rust native guest 与 Firecracker 在首命令、计算、IPC、内存和文件访问上各有什么取舍？解释对 Agent VM 的架构动机与当前试用边界，区分已支持能力、实测结论和未验证目标。按操作报告中位耗时与同区组差值区间，不合成总分；工程 A/B 与诊断只链接原报告。
+- **设计：** Linux x86_64/KVM，4 vCPU、256 MiB、四个不同物理核的逻辑 CPU，同一静态探针和全新可写根。pVisor 两臂共用 VMM 和 virtio-fs；Firecracker 使用 Linux 与 ext4/virtio-blk，比较整条路径。直接启动从宿主 spawn 到探针首个命令标记；其余 17 项沿用 [guest 探针](vm/guest.md#测量内容)的 4 vCPU 口径。每项先运行一个不取样的区组，再做 30 个三臂区组；每连续六组覆盖随机打乱的全部六种顺序。不丢慢样本；挂载、输出、内容、退出或超时校验失败即停止并保留证据。报告 P50 和配对差的保守至少 95% 符号区间；检查分布形状，无尾分位。未测驻留内存、生产密度、网络、整条 Agent 工作流或等价持久性。
+- **入口：** `mise run benchmark -- vm/guest-kernels`；[复现](vm/guest-kernels.md)。Rust benchmark 工具使用固定样本区组，不使用 Criterion 自适应采样或门禁基线。
 
 ## 检查清单 {#checklist}
 

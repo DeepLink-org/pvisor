@@ -290,12 +290,14 @@ static uint64_t metadata(void) {
     return ns;
 }
 
-static uint64_t fs_metadata_tree(void) {
+static uint64_t fs_metadata_tree(int phases, unsigned limit) {
     enum { DIRS = 32, FILES = 32 };
     char dir[32], path[64];
     struct stat st;
+    int work = phases ? open(".", O_RDONLY | O_DIRECTORY) : -1;
+    CHECK(!phases || work >= 0);
     uint64_t start = now();
-    for (int d = 0; d < DIRS; ++d) {
+    for (int d = 0; limit >= 1 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         CHECK(mkdir(dir, 0700) == 0);
         for (int f = 0; f < FILES; ++f) {
@@ -304,14 +306,18 @@ static uint64_t fs_metadata_tree(void) {
             CHECK(fd >= 0 && close(fd) == 0);
         }
     }
-    for (int d = 0; d < DIRS; ++d) {
+    uint64_t create = phases ? now() - start : 0;
+    uint64_t stat_start = phases ? now() : 0;
+    for (int d = 0; limit >= 2 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         for (int f = 0; f < FILES; ++f) {
             CHECK(snprintf(path, sizeof(path), "%s/f%02d", dir, f) > 0);
             CHECK(stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
         }
     }
-    for (int d = 0; d < DIRS; ++d) {
+    uint64_t stat_time = phases ? now() - stat_start : 0;
+    uint64_t delete_start = phases ? now() : 0;
+    for (int d = 0; limit >= 3 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         for (int f = 0; f < FILES; ++f) {
             CHECK(snprintf(path, sizeof(path), "%s/f%02d", dir, f) > 0);
@@ -320,8 +326,19 @@ static uint64_t fs_metadata_tree(void) {
         CHECK(rmdir(dir) == 0);
     }
     uint64_t ns = now() - start;
-    CHECK(stat("benchmeta-00", &st) == -1 && errno == ENOENT);
-    return ns;
+    if (phases) {
+        uint64_t delete_time = now() - delete_start;
+        uint64_t sync_start = now();
+        if (limit >= 4)
+            CHECK(fsync(work) == 0);
+        uint64_t sync = now() - sync_start;
+        CHECK(close(work) == 0);
+        printf("TREE_PHASES %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+               create, stat_time, delete_time, sync);
+    }
+    if (limit >= 3)
+        CHECK(stat("benchmeta-00", &st) == -1 && errno == ENOENT);
+    return ns ? ns : 1;
 }
 
 static int compare_names(const void *a, const void *b) {
@@ -396,7 +413,14 @@ int main(int argc, char **argv) {
         ns = map_touch();
     } else if (!strcmp(metric, "fs-metadata-tree")) {
         CHECK(chdir("/work") == 0);
-        ns = fs_metadata_tree();
+        ns = fs_metadata_tree(0, 3);
+    } else if (!strcmp(metric, "fs-metadata-phases")) {
+        CHECK(chdir("/work") == 0);
+        ns = fs_metadata_tree(1, 4);
+    } else if (!strncmp(metric, "fs-metadata-prefix", 18)) {
+        CHECK(strlen(metric) == 19 && metric[18] >= '0' && metric[18] <= '4');
+        CHECK(chdir("/work") == 0);
+        ns = fs_metadata_tree(1, metric[18] - '0');
     } else if (!strncmp(metric, "disk-", 5)) {
         CHECK(chdir("/work") == 0);
         if (!strcmp(metric, "disk-write-fsync"))
