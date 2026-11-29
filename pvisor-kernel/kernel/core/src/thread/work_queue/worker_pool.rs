@@ -161,6 +161,9 @@ impl WorkerPool {
     /// local worker drains the item when its current one returns; the monitor
     /// only covers a worker that blocks for longer than its stall period.
     pub(super) fn notify_work(&self, item: &WorkItem) {
+        if self.polled() {
+            return;
+        }
         let current = CpuId::current_racy();
         if item.is_valid_cpu(current)
             && let Some(local) = self.local_pools.iter().find(|l| l.cpu_id == current)
@@ -185,6 +188,11 @@ impl WorkerPool {
         self.local_pools
             .iter()
             .any(|local| self.has_pending_work_items(local.cpu_id))
+    }
+
+    // EXPERIMENT: pre-#223 SMP behaviour for the normal pool.
+    fn polled(&self) -> bool {
+        ostd::cpu::num_cpus() > 1 && self.priority == WorkPriority::Normal
     }
 
     fn add_missing_workers(&self) {
@@ -306,6 +314,20 @@ impl Monitor {
     fn run_monitor_loop(self: &Arc<Self>) {
         let (sleep_waiter, _) = Waiter::new_pair();
         let sleep_duration = Duration::from_millis(100);
+        if self.worker_pool.upgrade().is_some_and(|pool| pool.polled()) {
+            loop {
+                let Some(worker_pool) = self.worker_pool.upgrade() else {
+                    return;
+                };
+                worker_pool.schedule();
+                for local_pool in worker_pool.local_pools.iter() {
+                    local_pool.set_heartbeat(false);
+                }
+                drop(worker_pool);
+                let _ =
+                    sleep_waiter.wait_until_or_timeout(|| -> Option<()> { None }, &sleep_duration);
+            }
+        }
         loop {
             self.work_available.wait_until(|| {
                 self.worker_pool
