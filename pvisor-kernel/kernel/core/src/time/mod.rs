@@ -36,6 +36,21 @@ pub(super) fn init() {
     softirq::init();
     cpu_time_stats::init();
     cpu_runtime::init();
+    init_clock_refresh();
+}
+
+// EXPERIMENT: restore the pre-#223 100 ms monotonic timer.
+static CLOCK_REFRESH_TIMER: spin::Once<Arc<Timer>> = spin::Once::new();
+
+fn init_clock_refresh() {
+    const INTERVAL: Duration = Duration::from_millis(100);
+    let refresh = CLOCK_REFRESH_TIMER.call_once(|| {
+        clocks::MonotonicClock::timer_manager()
+            .create_timer(|_guard| crate::vdso::refresh_on_timer_event())
+    });
+    let mut timer = refresh.lock();
+    timer.set_interval(INTERVAL);
+    timer.set_timeout(timer::Timeout::After(INTERVAL));
 }
 
 pub(super) fn init_on_each_cpu() {
