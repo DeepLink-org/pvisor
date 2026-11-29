@@ -141,7 +141,9 @@ errors instead of reporting every failed probe as ENOENT.
 ## Host request scheduling
 
 The FUSE receive thread serves LOOKUP, GETATTR, ACCESS, STATFS, macOS GETXTIMES,
-READDIR/READDIRPLUS, FORGET and atime-only SETATTR through the shared state lock.
+READDIR/READDIRPLUS, FORGET, BATCH_FORGET and atime-only SETATTR through the shared state lock.
+BATCH_FORGET applies all lookup count decrements under one lock acquisition.
+If any inodes can be reclaimed, it scans the object-to-inode map once for the batch.
 Directory GETXATTR/LISTXATTR use that path too: macOS stat can probe parent
 FinderInfo before LOOKUP, and directories have no regular-file bytes to hash.
 Both xattr reads and listings hide Core's backing opacity hint on a recreated

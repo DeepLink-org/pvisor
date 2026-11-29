@@ -1438,6 +1438,24 @@ reboot a surviving instance requires its recorded durable revision. A publicatio
 error is recorded in the import's `publication-error.json`; an explicit pull can
 retry publication.
 
+By default, each OCI start waits up to 30 seconds for its generation to become
+ready. For a same-host rollout, set `PVISOR_OCI_START_DEADLINE_NS` to an
+absolute host `CLOCK_MONOTONIC` timestamp in nanoseconds. Compute it once at
+arrival and pass the same value to the parent and its branch command:
+
+```sh
+export PVISOR_OCI_START_DEADLINE_NS="$(python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 3600 * 10**9)')"
+pvisor run -d --branchable --name parent IMAGE COMMAND
+pvisor container branch parent --names child1 child2 child3 child4
+```
+
+Image preparation consumes the same budget. Startup admission checks and each
+child's readiness wait use the remaining time. In-flight image or filesystem I/O
+and failure cleanup can outlast the deadline. An admitted parent can still become
+ready after the caller times out. With `PVISOR_STARTUP_TIMING=1`, a wait that
+continues past 30 seconds emits `oci.start.wait.30s`. The wait, guest Ping
+response, ready publication and caller observation carry the same generation ID.
+
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
 skips background Image Pack publication. Each instance and its forks pin the

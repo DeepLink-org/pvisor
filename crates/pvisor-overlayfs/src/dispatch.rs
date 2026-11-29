@@ -827,6 +827,14 @@ impl Filesystem for DispatchFs {
         });
     }
 
+    fn batch_forget(&mut self, _request: &Request<'_>, nodes: &[fuser::fuse_forget_one]) {
+        self.metadata(|state| {
+            if let Ok(fs) = state {
+                fs.batch_forget(nodes);
+            }
+        });
+    }
+
     fn lookup(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let name = name.to_owned();
         self.metadata(reply_callback!(reply, lookup(parent, &name)));
