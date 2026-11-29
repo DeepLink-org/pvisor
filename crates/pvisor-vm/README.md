@@ -39,8 +39,8 @@ Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
 其他暂停状态不能注册。Rust guest 的宿主内存能力按
 [KVM 内存验收](../../pvisor-kernel/README.md#kvm-memory-acceptance) 分项验证。
 
-`PVISOR_DIAG_NATIVE_THP=1` 在 Linux x86_64/KVM 的全新 Rust native VM 上
-试用透明大页。普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
+Linux x86_64/KVM 的全新 Rust native VM 默认尝试使用宿主透明大页。
+设 `PVISOR_DIAG_NATIVE_THP=0` 可恢复原 RAM 布局。普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
 对齐的 memslot，并向 Linux 请求 `MADV_HUGEPAGE`；首尾余量、嵌入内核和
 共享设备窗口不请求。无法对齐或请求失败时使用原 RAM 布局。文件背书和恢复
 路径不使用此开关。不预留 hugetlb 页、不主动 fault-in RAM，也不修改宿主
