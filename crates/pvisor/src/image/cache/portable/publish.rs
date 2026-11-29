@@ -452,17 +452,22 @@ impl PortableCache {
                     let directories = &directories;
                     scope.spawn(move || -> anyhow::Result<()> {
                         for (key, upload) in uploads.iter().skip(worker).step_by(worker_limit) {
-                            let bytes = upload.read(frame_data)?;
-                            if batch_directories {
-                                let Storage::Pool(pool) = &self.storage else { unreachable!() };
-                                let expected_len = bytes.len();
-                                let expected_digest = hash(&bytes);
-                                pool.put_deferred(key, &bytes, directories)?;
-                                drop(bytes);
-                                let stored = self.storage.get(key)?.context("published object is missing")?;
-                                ensure!(stored.len() == expected_len && hash(&stored) == expected_digest,
-                                    "immutable cache object digest mismatch; repair requires administrative action");
-                            } else { self.put_verified(key, bytes)?; }
+                            match upload {
+                                aggregate::Upload::Recipe(recipe) => {
+                                    let Storage::Pool(pool) = &self.storage else {
+                                        bail!("staged recipe requires local pool storage")
+                                    };
+                                    recipe.publish(
+                                        key,
+                                        pool,
+                                        frame_data.context("missing staged compressed frames")?,
+                                        batch_directories.then_some(directories),
+                                    )?;
+                                }
+                                aggregate::Upload::File(path) => {
+                                    self.put_verified(key, std::fs::read(path)?)?
+                                }
+                            }
                         }
                         Ok(())
                     })

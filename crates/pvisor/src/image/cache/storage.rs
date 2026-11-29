@@ -2,7 +2,7 @@
 use anyhow::{Context, ensure};
 use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutOptions, UpdateVersion};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -387,23 +387,51 @@ impl Storage {
             result => result,
         }
     }
-    pub(super) fn put_deferred(
+    /// Verify the installed content even if another publisher wins creation.
+    pub(super) fn put_local_blob(
         &self,
         key: &str,
-        bytes: &[u8],
-        directories: &std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+        length: u64,
+        digest: &[u8; 32],
+        directories: Option<&std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
+        stage: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        use sha2::{Digest as _, Sha256};
         validate_key(key)?;
-        ensure!(bytes.len() <= MAX_OBJECT, "cache object exceeds size limit");
+        ensure!(
+            length <= MAX_OBJECT as u64,
+            "cache object exceeds size limit"
+        );
         let Self::Filesystem(root) = self else {
-            anyhow::bail!("directory batching requires filesystem storage");
+            anyhow::bail!("streaming publication requires filesystem storage");
         };
         let target = confined(root, key, true)?;
-        match write_immutable(root, &target, bytes, Some(directories)) {
-            Err(error) if is_conflict(&error) => Ok(()),
-            result => result,
+        match write_immutable(root, &target, directories, stage) {
+            Err(error) if is_conflict(&error) => (),
+            result => result?,
         }
+        let file = open_regular(&confined(root, key, false)?)?;
+        let mut hash = Sha256::new();
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::with_capacity(64 * 1024, file.take(length + 1));
+        let mut count = 0;
+        loop {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                break;
+            }
+            hash.update(bytes);
+            let chunk = bytes.len();
+            reader.consume(chunk);
+            count += chunk as u64;
+        }
+        ensure!(
+            count == length && <[u8; 32]>::from(hash.finalize()) == *digest,
+            "immutable cache object digest mismatch; repair requires administrative action"
+        );
+        Ok(())
     }
+
     pub(crate) fn compare_and_swap(
         &self,
         key: &str,
@@ -436,7 +464,12 @@ impl Storage {
                 let target = confined(root, key, true)?;
                 let parent = target.parent().context("object requires parent")?;
                 if mode == PutMode::Create {
-                    return write_immutable(root, &target, &bytes, None);
+                    return write_immutable(
+                        root,
+                        &target,
+                        None,
+                        |file| Ok(file.write_all(&bytes)?),
+                    );
                 }
 
                 // Keep the lock file permanently: unlinking it would allow two
@@ -471,7 +504,6 @@ impl Storage {
                     PutMode::Overwrite => {}
                 }
                 let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-                use std::io::Write;
                 staging.write_all(&bytes)?;
                 staging.as_file().sync_all()?;
                 staging.persist(&target).map_err(|e| e.error)?;
@@ -512,22 +544,27 @@ fn object_directory_barrier(
     Ok(())
 }
 
+fn open_regular(path: &Path) -> anyhow::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "cache object is not a regular file"
+    );
+    Ok(file)
+}
+
 fn write_immutable(
     root: &Path,
     target: &Path,
-    bytes: &[u8],
     directories: Option<&std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
+    stage: impl FnOnce(&mut fs::File) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let parent = target.parent().context("object requires parent")?;
     let open_existing = || -> anyhow::Result<()> {
-        let existing = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(target)?;
-        ensure!(
-            existing.metadata()?.is_file(),
-            "cache object is not a regular file"
-        );
+        let existing = open_regular(target)?;
         existing.sync_all()?;
         object_directory_barrier(root, parent, directories)
     };
@@ -540,8 +577,7 @@ fn write_immutable(
         Err(error) => return Err(error.into()),
     }
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-    use std::io::Write;
-    staging.write_all(bytes)?;
+    stage(staging.as_file_mut())?;
     staging.as_file().sync_all()?;
     match staging.persist_noclobber(target) {
         Ok(_) => object_directory_barrier(root, parent, directories),
@@ -974,6 +1010,37 @@ mod directory_batch_tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::Mutex;
+    fn put(
+        store: &Storage,
+        key: &str,
+        bytes: &[u8],
+        directories: &Mutex<BTreeSet<PathBuf>>,
+    ) -> anyhow::Result<()> {
+        use sha2::Digest as _;
+        store.put_local_blob(
+            key,
+            bytes.len() as u64,
+            &sha2::Sha256::digest(bytes).into(),
+            Some(directories),
+            |file| Ok(file.write_all(bytes)?),
+        )
+    }
+
+    #[test]
+    fn failed_staging_leaves_no_immutable_object_and_allows_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Storage::filesystem(tmp.path().join("objects"), true).unwrap();
+        let error = store
+            .put_local_blob("data/blob", 9, &[0; 32], None, |file| {
+                file.write_all(b"partial")?;
+                anyhow::bail!("failed staging")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "failed staging");
+        assert!(store.get("data/blob").unwrap().is_none());
+        put(&store, "data/blob", b"recovered", &Mutex::default()).unwrap();
+    }
+
     #[test]
     fn batch_coalesces_ancestors_and_preserves_existing_bytes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -981,13 +1048,15 @@ mod directory_batch_tests {
         let store = Storage::filesystem(root.clone(), true).unwrap();
         let directories = Mutex::new(BTreeSet::new());
         for i in 0..20 {
-            store
-                .put_deferred(&format!("data/sha256/object{i}"), b"content", &directories)
-                .unwrap();
-        }
-        store
-            .put_deferred("data/sha256/object0", b"different", &directories)
+            put(
+                &store,
+                &format!("data/sha256/object{i}"),
+                b"content",
+                &directories,
+            )
             .unwrap();
+        }
+        put(&store, "data/sha256/object0", b"different", &directories).unwrap_err();
         assert_eq!(
             store.get("data/sha256/object0").unwrap().unwrap(),
             b"content"
@@ -1001,9 +1070,7 @@ mod directory_batch_tests {
         let root = tmp.path().join("objects");
         let store = Storage::filesystem(root.clone(), true).unwrap();
         let directories = Mutex::new(BTreeSet::new());
-        store
-            .put_deferred("data/blob", b"content", &directories)
-            .unwrap();
+        put(&store, "data/blob", b"content", &directories).unwrap();
         FAIL_BATCH_DIRECTORY_SYNC.with(|fail| fail.set(true));
         let result = flush_object_directories(&directories);
         FAIL_BATCH_DIRECTORY_SYNC.with(|fail| fail.set(false));
@@ -1015,20 +1082,25 @@ mod directory_batch_tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Storage::filesystem(tmp.path().join("objects"), true).unwrap();
         let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            for byte in [1, 2] {
+        let successes = std::thread::scope(|scope| {
+            let writers = [1, 2].map(|byte| {
                 let store = &store;
                 let barrier = &barrier;
                 scope.spawn(move || {
                     let directories = Mutex::new(BTreeSet::new());
                     barrier.wait();
-                    store
-                        .put_deferred("data/blob", &vec![byte; 1024 * 1024], &directories)
-                        .unwrap();
+                    let result = put(store, "data/blob", &vec![byte; 1024 * 1024], &directories);
                     flush_object_directories(&directories).unwrap();
-                });
-            }
+                    result
+                })
+            });
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .filter(Result::is_ok)
+                .count()
         });
+        assert_eq!(successes, 1);
         let bytes = store.get("data/blob").unwrap().unwrap();
         assert_eq!(bytes.len(), 1024 * 1024);
         assert!(bytes.iter().all(|b| *b == bytes[0]));

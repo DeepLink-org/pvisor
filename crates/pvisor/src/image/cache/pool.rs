@@ -40,13 +40,16 @@ impl PoolStorage {
     ) -> anyhow::Result<Option<StoredObject>> {
         self.files.read(key, range, limit)
     }
-    pub(super) fn put_deferred(
+    pub(super) fn put_blob(
         &self,
         key: &str,
-        bytes: &[u8],
-        directories: &std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+        length: u64,
+        digest: &[u8; 32],
+        directories: Option<&std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
+        stage: impl FnOnce(&mut std::fs::File) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.files.put_deferred(key, bytes, directories)
+        self.files
+            .put_local_blob(key, length, digest, directories, stage)
     }
     pub(super) fn write(&self, key: &str, bytes: Vec<u8>, mode: PutMode) -> anyhow::Result<()> {
         self.files.write(key, bytes, mode)

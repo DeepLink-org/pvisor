@@ -232,36 +232,50 @@ impl Chunk {
 /// retained by the planner. Other stores still read their staged blob file.
 pub(super) enum Upload {
     File(PathBuf),
-    Recipe {
-        blob: Blob,
-        frames: Vec<Span>,
-        seek_table: Vec<u8>,
-    },
+    Recipe(Recipe),
 }
 
-impl Upload {
-    pub(super) fn read(&self, frame_data: Option<&Spool>) -> anyhow::Result<Vec<u8>> {
-        let (blob, frames, seek_table) = match self {
-            Self::File(path) => return Ok(fs::read(path)?),
-            Self::Recipe {
-                blob,
-                frames,
-                seek_table,
-            } => (blob, frames, seek_table),
-        };
-        let mut bytes = Vec::with_capacity(blob.bytes as usize);
-        let frame_data = frame_data.context("missing staged compressed frames")?;
-        for &frame in frames {
-            let offset = bytes.len();
-            bytes.resize(offset + frame.length, 0);
-            frame_data.read_into(frame, &mut bytes[offset..])?;
+pub(super) struct Recipe {
+    blob: Blob,
+    frames: Vec<Span>,
+    seek_table: Vec<u8>,
+}
+
+impl Recipe {
+    pub(super) fn publish(
+        &self,
+        key: &str,
+        pool: &crate::image::cache::pool::PoolStorage,
+        spool: &Spool,
+        directories: Option<&Mutex<BTreeSet<PathBuf>>>,
+    ) -> anyhow::Result<()> {
+        pool.put_blob(
+            key,
+            self.blob.bytes,
+            &self.blob.digest,
+            directories,
+            |file| self.write_to(spool, file),
+        )
+    }
+
+    fn write_to(&self, spool: &Spool, mut writer: impl std::io::Write) -> anyhow::Result<()> {
+        let mut hash = Sha256::new();
+        let mut encoded = Vec::new();
+        let mut length = self.seek_table.len() as u64;
+        for &frame in &self.frames {
+            encoded.resize(frame.length, 0);
+            spool.read_into(frame, &mut encoded)?;
+            writer.write_all(&encoded)?;
+            hash.update(&encoded);
+            length += encoded.len() as u64;
         }
-        bytes.extend_from_slice(seek_table);
+        writer.write_all(&self.seek_table)?;
+        hash.update(&self.seek_table);
         ensure!(
-            bytes.len() as u64 == blob.bytes && frames::digest(&bytes) == blob.digest,
+            length == self.blob.bytes && Digest::from(hash.finalize()) == self.blob.digest,
             "staged blob recipe digest mismatch"
         );
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -402,11 +416,11 @@ impl Planner {
         let key = blob.key();
         if !self.output.uploads.contains_key(&key) {
             let upload = if let Some(frames) = recipe_frames {
-                Upload::Recipe {
+                Upload::Recipe(Recipe {
                     blob: blob.clone(),
                     frames,
                     seek_table: bytes,
-                }
+                })
             } else {
                 let path = self
                     .staging
@@ -881,7 +895,14 @@ fn recipe_planning_preserves_pack_bytes_and_rejects_a_changed_frame() {
         }
         planner.seal(tail, Some(&mut chunks))?;
         let (key, upload) = planner.output.uploads.into_iter().next().unwrap();
-        let bytes = upload.read(Some(&planner.source.frames.spool))?;
+        let bytes = match upload {
+            Upload::File(path) => fs::read(path)?,
+            Upload::Recipe(recipe) => {
+                let mut bytes = Vec::new();
+                recipe.write_to(&planner.source.frames.spool, &mut bytes)?;
+                bytes
+            }
+        };
         let refs = chunks
             .into_iter()
             .map(|chunk| chunk.frame)
@@ -912,7 +933,7 @@ fn recipe_materialization_checks_staged_frame_bytes() {
     let mut writer = frames::Writer::default();
     writer.append(reference, &encoded).unwrap();
     let bytes = writer.finish().unwrap();
-    let recipe = Upload::Recipe {
+    let recipe = Recipe {
         blob: Blob {
             digest: frames::digest(&bytes),
             bytes: bytes.len() as u64,
@@ -920,11 +941,16 @@ fn recipe_materialization_checks_staged_frame_bytes() {
         frames: vec![frame],
         seek_table: bytes[encoded.len()..].to_vec(),
     };
-    assert_eq!(recipe.read(Some(&source)).unwrap(), bytes);
+    let mut actual = Vec::new();
+    recipe.write_to(&source, &mut actual).unwrap();
+    assert_eq!(actual, bytes);
     encoded[0] ^= 1;
     source.file.write_all_at(&encoded, frame.offset).unwrap();
     assert_eq!(
-        recipe.read(Some(&source)).unwrap_err().to_string(),
+        recipe
+            .write_to(&source, std::io::sink())
+            .unwrap_err()
+            .to_string(),
         "staged blob recipe digest mismatch"
     );
 }
