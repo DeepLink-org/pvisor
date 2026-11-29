@@ -63,6 +63,34 @@ impl Project {
         Ok(())
     }
 
+    fn recover_and_list(&self, store: &Store) -> anyhow::Result<Vec<Instance>> {
+        let snapshot = store.instances(true)?;
+        let mut changed = false;
+        for candidate in &snapshot {
+            if let Some(member) = &candidate.compose
+                && member.project == self.name
+                && let Some(previous) = &member.replaces
+            {
+                changed = true;
+                if !snapshot.iter().any(|old| &old.id == previous) {
+                    ensure!(
+                        self.document.services.contains_key(&member.service),
+                        "interrupted replacement is now an orphan; inspect it or use compose down"
+                    );
+                    self.promote(store, &candidate.id, previous, &member.service)?;
+                }
+            }
+        }
+        // The caller holds the project lease. Without a pending member there is
+        // nothing to recover, and this is already the current planning snapshot.
+        if changed {
+            self.cleanup_pending(store, false)?;
+            store.instances(true)
+        } else {
+            Ok(snapshot)
+        }
+    }
+
     pub(super) fn reconcile(
         &self,
         store: &Store,
@@ -70,25 +98,8 @@ impl Project {
         options: &UpOptions,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Vec<Instance>> {
-        // Complete an interrupted promotion if its old record was already
-        // removed. Do not discard its links to inherited anonymous volume data.
-        let snapshot = store.instances(true)?;
-        for candidate in &snapshot {
-            if let Some(member) = &candidate.compose
-                && member.project == self.name
-                && let Some(previous) = &member.replaces
-                && !snapshot.iter().any(|old| &old.id == previous)
-            {
-                ensure!(
-                    self.document.services.contains_key(&member.service),
-                    "interrupted replacement is now an orphan; inspect it or use compose down"
-                );
-                self.promote(store, &candidate.id, previous, &member.service)?;
-            }
-        }
-        self.cleanup_pending(store, false)?;
+        let existing = self.recover_and_list(store)?;
         let order = self.order(services, options.dependencies)?;
-        let existing = store.instances(true)?;
         let mut plans = vec![];
         // Reject name/ownership/platform conflicts before builds or volume creation.
         for name in &order {
