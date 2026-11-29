@@ -293,6 +293,10 @@ host `/` as a live, read-only lower. Unlike `spawn --rootfs host`, it retains
 **whole-rootfs changes** after exit, not just workspace edits. Concurrent host
 changes remain visible.
 
+This workflow requires the default Linux guest kernel. If you have set
+`PVISOR_GUEST_KERNEL=rust-native`, unset it before running `pvisor run @root`.
+To try the Rust native kernel, start a fresh image-based container instead.
+
 ```bash
 pvisor run -it -v ../experiment:/:stage @root /bin/sh
 # In the shell: echo changed > example.txt; exit
@@ -1658,9 +1662,12 @@ ownership, resource, output and lifecycle contracts.
 
 `PVISOR_GUEST_KERNEL=rust-native` selects the experimental embedded Rust native payload
 within the same VM configuration path; it does not select another CLI workflow.
-The current kernel lacks named task stdio and therefore rejects ordinary captured
-container/Session execution. It never substitutes Linux or bypasses those
-contracts; see [`pvisor-kernel`](../../pvisor-kernel/README.md).
+Captured task streams use named virtio-serial ports. The Rust native kernel
+requires a fresh VM without snapshot or restore support; `pvisor run @root`
+is not supported. An unsupported configuration or a build without the embedded
+payload fails instead of falling back to Linux.
+See [`pvisor-kernel`](../../pvisor-kernel/README.md#experimental-selection) for
+supported configurations and workload limits.
 
 Direct rootfs execution is confined to the `pvisor-vm` example `vm_api_case` and
 the hardware test driver. Neither is installed as a product command. Windows
