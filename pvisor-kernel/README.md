@@ -96,6 +96,18 @@ through both `getcpu(2)` and the Linux vDSO.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
+The scheduler does not migrate threads between wakeups; placement happens
+only at spawn and wakeup, within the thread's affinity. A thread woken from an
+interrupt on an idle CPU runs there, since device interrupts target one CPU
+and a remote wakeup costs an IPI and a halt exit. Otherwise it returns to its
+last CPU when that CPU is idle, stays there when a task on that CPU woke it,
+and else moves to an idle CPU if one exists.
+The scheduler does not migrate threads between wakeups; placement happens
+only at spawn and wakeup, within the thread's affinity. A thread woken from an
+interrupt on an idle CPU runs there, since device interrupts target one CPU
+and a remote wakeup costs an IPI and a halt exit. Otherwise it returns to its
+last CPU when that CPU is idle, stays there when a task on that CPU woke it,
+and else moves to an idle CPU if one exists.
 Linux aarch64/KVM and macOS aarch64/HVF still require one vCPU and at least 256 MiB.
 ARM64 uses the existing RAM base `0x80000000`, an Image/header entry at
 `0x80200000`, FDT in `x0`, GICv3, the architectural timer and PSCI.

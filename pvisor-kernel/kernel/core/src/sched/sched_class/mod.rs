@@ -9,8 +9,8 @@ use core::{fmt, ops::Bound, sync::atomic::Ordering};
 
 use ostd::{
     arch::read_tsc as sched_clock,
-    cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus},
-    irq::disable_local,
+    cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus, num_cpus},
+    irq::{InterruptLevel, disable_local},
     sync::{LocalIrqDisabled, SpinLock},
     task::{
         AtomicCpuId, Task,
@@ -334,7 +334,10 @@ impl ClassScheduler {
     // TODO: Implement a better algorithm and replace the current naive implementation.
     fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
         if let Some(last_cpu) = thread.sched_attr().last_cpu() {
-            return last_cpu;
+            return match flags {
+                EnqueueFlags::Wake if num_cpus() > 1 => self.select_wake_cpu(thread, last_cpu),
+                _ => last_cpu,
+            };
         }
         debug_assert!(flags == EnqueueFlags::Spawn);
 
@@ -368,6 +371,42 @@ impl ClassScheduler {
 
         self.last_chosen_cpu.set_anyway(selected);
         selected
+    }
+
+    /// Places a woken thread. No balancer migrates threads later, so a wakeup
+    /// is the only point at which a thread can leave a busy CPU.
+    fn select_wake_cpu(&self, thread: &Thread, last_cpu: CpuId) -> CpuId {
+        let guard = disable_local();
+        let current = guard.current_cpu();
+        let in_irq = InterruptLevel::current().is_interrupt_context();
+        let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
+        let free = |cpu: CpuId| {
+            affinity.contains(cpu) && {
+                let stats = self.rqs[cpu.as_usize()].lock().load_stats();
+                stats.is_idle && stats.queue_len == 0
+            }
+        };
+
+        // Device interrupts target one CPU. Running the waiter there avoids
+        // an IPI and a remote halt exit for each completion.
+        if in_irq && current != last_cpu && free(current) {
+            return current;
+        }
+        if free(last_cpu) {
+            return last_cpu;
+        }
+        // A task waking a thread on its own CPU usually blocks next.
+        if !in_irq && current == last_cpu && affinity.contains(last_cpu) {
+            return last_cpu;
+        }
+        if let Some(cpu) = affinity.iter().find(|&cpu| free(cpu)) {
+            return cpu;
+        }
+        if affinity.contains(last_cpu) {
+            last_cpu
+        } else {
+            affinity.iter().next().unwrap_or(last_cpu)
+        }
     }
 
     /// Returns a cycling iterator over the CPUs in the [`CpuSet`], starting *after*
