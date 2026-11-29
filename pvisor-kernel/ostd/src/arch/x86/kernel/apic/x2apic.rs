@@ -2,8 +2,8 @@
 
 use x86::msr::{
     IA32_APIC_BASE, IA32_X2APIC_APICID, IA32_X2APIC_CUR_COUNT, IA32_X2APIC_DIV_CONF,
-    IA32_X2APIC_EOI, IA32_X2APIC_ESR, IA32_X2APIC_ICR, IA32_X2APIC_INIT_COUNT,
-    IA32_X2APIC_LVT_TIMER, IA32_X2APIC_SIVR, IA32_X2APIC_VERSION, rdmsr, wrmsr,
+    IA32_X2APIC_EOI, IA32_X2APIC_ICR, IA32_X2APIC_INIT_COUNT, IA32_X2APIC_LVT_TIMER,
+    IA32_X2APIC_SIVR, IA32_X2APIC_VERSION, rdmsr, wrmsr,
 };
 
 use super::ApicTimer;
@@ -74,23 +74,9 @@ impl super::Apic for X2Apic {
     }
 
     unsafe fn send_ipi(&self, icr: super::Icr) {
-        let _guard = crate::irq::disable_local();
-
-        // SAFETY: These operations write the interrupt command to APIC and wait for results. The
-        // caller guarantees it's safe to execute this interrupt command.
-        unsafe {
-            wrmsr(IA32_X2APIC_ESR, 0);
-            wrmsr(IA32_X2APIC_ICR, icr.0);
-            loop {
-                let icr = rdmsr(IA32_X2APIC_ICR);
-                if ((icr >> 12) & 0x1) == 0 {
-                    break;
-                }
-                if rdmsr(IA32_X2APIC_ESR) > 0 {
-                    break;
-                }
-            }
-        }
+        // x2APIC has no delivery status: the single ICR write sends the IPI.
+        // SAFETY: The caller guarantees it's safe to execute this interrupt command.
+        unsafe { wrmsr(IA32_X2APIC_ICR, icr.0) };
     }
 }
 

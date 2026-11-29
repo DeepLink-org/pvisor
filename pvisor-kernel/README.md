@@ -96,6 +96,8 @@ through both `getcpu(2)` and the Linux vDSO.
 On x86 KVM the BSP sends INIT and one SIPI, then waits for all configured
 CPUs to report online. A missing CPU fails startup rather than reducing the
 guest's CPU count. Other x86 APIC platforms retain the timed startup sequence.
+In x2APIC mode an IPI is one ICR write, without error-status or delivery
+polling.
 Linux aarch64/KVM and macOS aarch64/HVF still require one vCPU and at least 256 MiB.
 ARM64 uses the existing RAM base `0x80000000`, an Image/header entry at
 `0x80200000`, FDT in `x0`, GICv3, the architectural timer and PSCI.
