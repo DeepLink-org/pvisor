@@ -165,3 +165,26 @@ Evidence paths below are relative to those worktree roots.
   guarantee is inferred.
 - Evidence: `.data/t988/fixed-three-hour-audit.json` and
   `.data/t988/apply-target-{before,after}/observations.json`.
+
+## 2026-11-29 — six-hour Rust native guest campaign
+
+- Scope: Linux x86_64/KVM, frozen CLI from `f94b3bfb` (CI run
+  `46257515835`), Alpine, one 1-vCPU/256-MiB guest at a time. The VM ran in
+  a dedicated cgroup capped at one CPU and 1536 MiB with no cgroup swap.
+- Result: 6h02m19s of measured rounds (includes paced idle and per-round
+  setup/cleanup, excludes gaps; 6h24m47s elapsed). Passed 1,065 paced file/pipe
+  batches and 50 restart persistence checks, plus foreground stdio/PTY,
+  interrupt, log-follow and loopback HTTP recovery, staged conflict refusal,
+  read-only bind replacement across restart, and binary copy round-trip.
+- [PR #233](https://github.com/DeepLink-org/pvisor/pull/233) corrects CLI
+  guidance after `@root` was rejected before boot and preserves Cargo build
+  artifacts after an interrupted compile. The builder regression passed
+  `mise run kernel -- test` (12 tests). The frozen runtime did not contain
+  these changes. No runtime defect was reproduced in the supported scenarios.
+- Cleanup: test VMs and containers were removed. A private image cache and
+  logs were retained. One round stopped early under a campaign guard for
+  concurrent compilation; fixture setup failures were excluded from coverage.
+- Limits: no ARM/HVF, multi-vCPU, or host port forwarding coverage. HTTP
+  disconnect recovery was tested on guest loopback only.
+- Evidence: `target/delta-ci-chaos-46257515835/`, including
+  `round-summary.txt`, per-round logs, and watchdog records.
