@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(super) const VERIFY_BUFFER_BYTES: usize = 64 * 1024;
 pub(super) const MAX_OBJECT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -413,7 +414,7 @@ impl Storage {
         let file = open_regular(&confined(root, key, false)?)?;
         let mut hash = Sha256::new();
         use std::io::{BufRead, BufReader};
-        let mut reader = BufReader::with_capacity(64 * 1024, file.take(length + 1));
+        let mut reader = BufReader::with_capacity(VERIFY_BUFFER_BYTES, file.take(length + 1));
         let mut count = 0;
         loop {
             let bytes = reader.fill_buf()?;
@@ -576,7 +577,17 @@ fn write_immutable(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    // Keep the open errno visible to the publisher's descriptor-pressure retry.
+    let mut staging = tempfile::Builder::new()
+        .make_in(parent, |path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        })
+        .with_context(|| format!("cannot stage immutable object in {}", parent.display()))?;
     stage(staging.as_file_mut())?;
     staging.as_file().sync_all()?;
     match staging.persist_noclobber(target) {
@@ -798,6 +809,15 @@ pub(super) async fn s3_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn immutable_staging_preserves_the_open_errno() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("missing/object");
+        let error = write_immutable(root.path(), &target, None, |_| unreachable!()).unwrap_err();
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(libc::ENOENT));
+    }
+
     #[test]
     fn immutable_publication_reuses_only_verified_identical_objects() {
         let temp = tempfile::tempdir().unwrap();

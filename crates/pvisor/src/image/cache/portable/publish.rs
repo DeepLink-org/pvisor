@@ -27,6 +27,106 @@ fn publication_workers(value: Option<&std::ffi::OsStr>) -> anyhow::Result<usize>
     Ok(workers)
 }
 
+// Immutable files occupy their full encoded size on disk even when a worker
+// needs only one frame in memory. Bound the sum of concurrent local creates.
+struct StagingBudget {
+    available: Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+impl StagingBudget {
+    fn new() -> Self {
+        Self {
+            available: Mutex::new(MAX_OBJECT as u64),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn reserve(&self, bytes: u64) -> anyhow::Result<StagedBytes<'_>> {
+        ensure!(
+            bytes <= MAX_OBJECT as u64,
+            "cache object exceeds size limit"
+        );
+        let available = self.available.lock().unwrap();
+        let mut available = self
+            .changed
+            .wait_while(available, |amount| *amount < bytes)
+            .unwrap();
+        *available -= bytes;
+        Ok(StagedBytes {
+            budget: self,
+            bytes,
+        })
+    }
+}
+
+struct StagedBytes<'a> {
+    budget: &'a StagingBudget,
+    bytes: u64,
+}
+
+impl Drop for StagedBytes<'_> {
+    fn drop(&mut self) {
+        *self.budget.available.lock().unwrap() += self.bytes;
+        self.budget.changed.notify_all();
+    }
+}
+
+/// Finish the unstarted part of a local lane serially if concurrently opened
+/// files exhaust the process or system descriptor table. An interrupted create
+/// can be retried because the local immutable path verifies any winning file.
+fn upload_objects<T: Sync>(
+    objects: &[T],
+    limit: usize,
+    retry_local_fds: bool,
+    put: impl Fn(&T) -> anyhow::Result<()> + Sync,
+) -> anyhow::Result<()> {
+    let put = &put;
+    let pending = std::thread::scope(|scope| {
+        let workers = (0..objects.len().min(limit))
+            .map(|lane| {
+                scope.spawn(move || -> anyhow::Result<Option<usize>> {
+                    for index in (lane..objects.len()).step_by(limit) {
+                        if let Err(error) = put(&objects[index]) {
+                            if retry_local_fds
+                                && limit > 1
+                                && error.chain().any(|cause| {
+                                    cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                        matches!(
+                                            io.raw_os_error(),
+                                            Some(libc::EMFILE | libc::ENFILE)
+                                        )
+                                    })
+                                })
+                            {
+                                return Ok(Some(index));
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Ok(None)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        for worker in workers {
+            if let Some(index) = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("content publisher panicked"))??
+            {
+                pending.push(index);
+            }
+        }
+        Ok::<_, anyhow::Error>(pending)
+    })?;
+    for start in pending {
+        for object in objects.iter().skip(start).step_by(limit) {
+            put(object)?;
+        }
+    }
+    Ok(())
+}
+
 fn visit_source(
     store: &ImageStore,
     digest: &str,
@@ -356,8 +456,14 @@ impl PortableCache {
             recipes,
         )?;
         let mut metadata = binary::encode(&entries, &contents, &plan)?;
-        let largest = plan.objects.values().copied().max().unwrap_or(1) as usize;
-        let worker_limit = worker_limit.min(MAX_OBJECT / largest);
+        // Local recipes stream one compressed frame at a time. Readback starts
+        // after staging returns and releases that frame buffer.
+        let worker_bytes = if recipes {
+            frames::MAX_FRAME_ENCODED.max(super::super::storage::VERIFY_BUFFER_BYTES)
+        } else {
+            plan.objects.values().copied().max().unwrap_or(1) as usize
+        };
+        let worker_limit = worker_limit.min(MAX_OBJECT / worker_bytes);
         metadata.insert(
             "objects.bin".into(),
             frames::encode(&plan.objects.into_iter().collect::<Vec<_>>())?,
@@ -445,41 +551,27 @@ impl PortableCache {
         let uploads = plan.uploads.into_iter().collect::<Vec<_>>();
         let frame_data = plan.frame_data.as_ref();
         let publication_started = batch_directories.then(std::time::Instant::now);
-        std::thread::scope(|scope| {
-            let workers = (0..uploads.len().min(worker_limit))
-                .map(|worker| {
-                    let uploads = &uploads;
-                    let directories = &directories;
-                    scope.spawn(move || -> anyhow::Result<()> {
-                        for (key, upload) in uploads.iter().skip(worker).step_by(worker_limit) {
-                            match upload {
-                                aggregate::Upload::Recipe(recipe) => {
-                                    let Storage::Pool(pool) = &self.storage else {
-                                        bail!("staged recipe requires local pool storage")
-                                    };
-                                    recipe.publish(
-                                        key,
-                                        pool,
-                                        frame_data.context("missing staged compressed frames")?,
-                                        batch_directories.then_some(directories),
-                                    )?;
-                                }
-                                aggregate::Upload::File(path) => {
-                                    self.put_verified(key, std::fs::read(path)?)?
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                })
-                .collect::<Vec<_>>();
-            for worker in workers {
-                worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("content publisher panicked"))??;
-            }
-            Ok::<_, anyhow::Error>(())
-        })?;
+        let staging_budget = StagingBudget::new();
+        upload_objects(
+            &uploads,
+            worker_limit,
+            recipes,
+            |(key, upload)| match upload {
+                aggregate::Upload::Recipe(recipe) => {
+                    let Storage::Pool(pool) = &self.storage else {
+                        bail!("staged recipe requires local pool storage")
+                    };
+                    let _reservation = staging_budget.reserve(recipe.encoded_bytes())?;
+                    recipe.publish(
+                        key,
+                        pool,
+                        frame_data.context("missing staged compressed frames")?,
+                        batch_directories.then_some(&directories),
+                    )
+                }
+                aggregate::Upload::File(path) => self.put_verified(key, std::fs::read(path)?),
+            },
+        )?;
         drop(plan.frame_data);
         if batch_directories {
             let upload_seconds = publication_started.unwrap().elapsed().as_secs_f64();
@@ -596,6 +688,104 @@ mod worker_tests {
         assert!(cache.put_verified(key, bytes.clone()).is_err());
         assert!(storage.matches_bytes(key, &bytes).unwrap());
         cache.put_verified(key, bytes).unwrap();
+    }
+
+    #[test]
+    fn concurrent_creates_share_a_bounded_staging_budget() {
+        let budget = StagingBudget::new();
+        let mib = 1024 * 1024;
+        let first = budget.reserve(33 * mib).unwrap();
+        let small = budget.reserve(3 * mib).unwrap();
+        assert_eq!(*budget.available.lock().unwrap(), 28 * mib);
+        assert!(budget.reserve(MAX_OBJECT as u64 + 1).is_err());
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let (acquired, done) = std::sync::mpsc::channel();
+            let budget = &budget;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let _reservation = budget.reserve(32 * mib).unwrap();
+                acquired.send(()).unwrap();
+            });
+            ready.recv().unwrap();
+            drop(small);
+            assert_eq!(*budget.available.lock().unwrap(), 31 * mib);
+            assert!(done.try_recv().is_err());
+            drop(first);
+            done.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        });
+        assert_eq!(*budget.available.lock().unwrap(), MAX_OBJECT as u64);
+    }
+
+    #[test]
+    fn descriptor_pressure_retries_unfinished_local_objects_after_join() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = [const { AtomicUsize::new(0) }; 6];
+        let successful = Mutex::new(Vec::new());
+        let leader = std::thread::current().id();
+        upload_objects(&[0, 1, 2, 3, 4, 5], 2, true, |&i: &usize| {
+            let n = attempts[i].fetch_add(1, Ordering::Relaxed);
+            if matches!(i, 1 | 2) && n == 0 {
+                let code = if i == 1 { libc::EMFILE } else { libc::ENFILE };
+                return Err(std::io::Error::from_raw_os_error(code)).context("file open");
+            }
+            if i != 0 {
+                assert_eq!(leader, std::thread::current().id());
+            }
+            successful.lock().unwrap().push(i);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts.map(AtomicUsize::into_inner), [1, 2, 2, 1, 1, 1]);
+        let mut successful = successful.into_inner().unwrap();
+        successful.sort_unstable();
+        assert_eq!(successful, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn immutable_publication_keeps_io_errors_and_stops_after_a_failed_serial_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (local, errno, calls) in [
+            (true, libc::EIO, 1),
+            (false, libc::EMFILE, 1),
+            (true, libc::ENFILE, 2),
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let result = upload_objects(&[0, 1], 2, local, |&i| {
+                if i == 0 {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::from_raw_os_error(errno).into());
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(errno)
+            );
+            assert_eq!(attempts.into_inner(), calls);
+        }
+    }
+
+    #[test]
+    fn concurrent_storage_failure_prevents_retrying_descriptor_pressure() {
+        let parent = std::thread::current().id();
+        let result = upload_objects(&[libc::EMFILE, libc::EIO], 2, true, |&errno| {
+            assert_ne!(std::thread::current().id(), parent);
+            Err(std::io::Error::from_raw_os_error(errno).into())
+        });
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EIO)
+        );
     }
 
     #[test]

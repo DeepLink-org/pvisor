@@ -242,6 +242,10 @@ pub(super) struct Recipe {
 }
 
 impl Recipe {
+    pub(super) fn encoded_bytes(&self) -> u64 {
+        self.blob.bytes
+    }
+
     pub(super) fn publish(
         &self,
         key: &str,
@@ -260,13 +264,19 @@ impl Recipe {
 
     fn write_to(&self, spool: &Spool, mut writer: impl std::io::Write) -> anyhow::Result<()> {
         let mut hash = Sha256::new();
-        let mut encoded = Vec::new();
+        let largest = self
+            .frames
+            .iter()
+            .map(|frame| frame.length)
+            .max()
+            .unwrap_or(0);
+        let mut buffer = vec![0; largest];
         let mut length = self.seek_table.len() as u64;
         for &frame in &self.frames {
-            encoded.resize(frame.length, 0);
-            spool.read_into(frame, &mut encoded)?;
-            writer.write_all(&encoded)?;
-            hash.update(&encoded);
+            let encoded = &mut buffer[..frame.length];
+            spool.read_into(frame, encoded)?;
+            writer.write_all(encoded)?;
+            hash.update(&*encoded);
             length += encoded.len() as u64;
         }
         writer.write_all(&self.seek_table)?;
