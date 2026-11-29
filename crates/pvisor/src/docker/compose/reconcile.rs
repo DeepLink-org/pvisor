@@ -328,13 +328,11 @@ impl Project {
             .container_name
             .as_ref()
             .unwrap();
+        let members = store.all_allocation_members()?;
         ensure!(
-            !store
-                .all()?
-                .iter()
-                .any(|instance| instance.id != previous_id
-                    && instance.id != candidate.id
-                    && instance.name == *name),
+            !members.iter().any(|instance| instance.id != previous_id
+                && instance.id != candidate.id
+                && instance.name == *name),
             "replacement name is already in use"
         );
         if previous.is_none() {
@@ -350,6 +348,7 @@ impl Project {
             name,
             Some(service),
             &[previous_id, &candidate.id],
+            &members,
         )?;
         candidate.config = config;
         // Persist the validated pending state first. A crash leaves either the

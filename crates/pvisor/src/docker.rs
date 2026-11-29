@@ -1445,7 +1445,7 @@ impl Store {
             !members.iter().any(|i| i.name == name),
             "container name already in use: {name}"
         );
-        self.assign_network_reading(
+        self.assign_network_excluding(
             &mut config,
             &name,
             membership
@@ -1453,7 +1453,7 @@ impl Store {
                 .filter(|member| member.replaces.is_none())
                 .map(|member| member.service.as_str()),
             &[],
-            || Ok(&*members),
+            members,
         )?;
         let directory = self.directory(&id);
         private_directory(&directory)?;

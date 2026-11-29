@@ -352,19 +352,7 @@ impl Store {
         name: &str,
         service: Option<&str>,
         excluded: &[&str],
-    ) -> anyhow::Result<()> {
-        self.assign_network_reading(config, name, service, excluded, || {
-            self.all_allocation_members()
-        })
-    }
-
-    pub(super) fn assign_network_reading<C: AsRef<[super::AllocationMember]>>(
-        &self,
-        config: &mut Create,
-        name: &str,
-        service: Option<&str>,
-        excluded: &[&str],
-        read_catalog: impl FnOnce() -> anyhow::Result<C>,
+        catalog: &[super::AllocationMember],
     ) -> anyhow::Result<()> {
         let Some(selector) = config.network_name.as_deref() else {
             return Ok(());
@@ -386,9 +374,7 @@ impl Store {
             !network.builtin || config.ipv4_address.is_none(),
             "--ip requires a user-defined network"
         );
-        let catalog = read_catalog()?;
         let existing: Vec<_> = catalog
-            .as_ref()
             .iter()
             .filter(|instance| !excluded.contains(&instance.id.as_str()))
             .collect();
@@ -617,7 +603,7 @@ mod tests {
         .unwrap();
         let _guard = store.lock().unwrap();
         store
-            .assign_network_excluding(&mut cfg, "one", None, &[])
+            .assign_network_excluding(&mut cfg, "one", None, &[], &[])
             .unwrap();
         let peer = cfg.peers.unwrap();
         assert_eq!(peer.address, "172.17.0.2".parse::<Ipv4Addr>().unwrap());
@@ -629,7 +615,7 @@ mod tests {
         };
         assert!(
             store
-                .assign_network_excluding(&mut cfg, "two", None, &[])
+                .assign_network_excluding(&mut cfg, "two", None, &[], &[])
                 .is_err()
         );
         drop(_guard);
@@ -640,7 +626,7 @@ mod tests {
         cfg.ipv4_address = Some("192.168.50.11".parse().unwrap());
         let _guard = store.lock().unwrap();
         store
-            .assign_network_excluding(&mut cfg, "web", None, &[])
+            .assign_network_excluding(&mut cfg, "web", None, &[], &[])
             .unwrap();
         let peer = cfg.peers.as_ref().unwrap();
         assert_eq!(peer.aliases, vec!["web"]);
