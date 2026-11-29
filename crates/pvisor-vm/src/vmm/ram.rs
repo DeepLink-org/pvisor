@@ -82,6 +82,103 @@ pub(crate) fn map(
     GuestMemoryMmap::from_ranges_with_files(ranges).map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+pub(crate) use native_thp::map as map_native_thp;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+mod native_thp {
+    use super::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::{mmap::MmapRegion, GuestMemoryRegion, GuestRegionMmap};
+
+    const PMD_SIZE: usize = 2 << 20;
+
+    fn split(base: u64, size: usize) -> Option<[usize; 3]> {
+        let head = (base.wrapping_neg() as usize & (PMD_SIZE - 1)).min(size);
+        let body = (size - head) & !(PMD_SIZE - 1);
+        (body != 0).then_some([head, body, size - head - body])
+    }
+
+    pub(crate) fn map(
+        ram: &[(GuestAddress, usize)],
+        shared: &[(GuestAddress, usize)],
+    ) -> Option<GuestMemoryMmap> {
+        if !ram
+            .iter()
+            .any(|&(base, size)| split(base.0, size).is_some())
+        {
+            return None;
+        }
+        let mut regions = Vec::new();
+        let mut advised_bytes = 0;
+        for &(base, size) in ram {
+            if let Some([head, body, tail]) = split(base.0, size) {
+                push(&mut regions, base.0, head, false)?;
+                push(&mut regions, base.0 + head as u64, body, true)?;
+                push(&mut regions, base.0 + (head + body) as u64, tail, false)?;
+                advised_bytes += body;
+            } else {
+                push(&mut regions, base.0, size, false)?;
+            }
+        }
+        for &(base, size) in shared {
+            push(&mut regions, base.0, size, false)?;
+        }
+        regions.sort_by_key(GuestMemoryRegion::start_addr);
+        let memory = GuestMemoryMmap::from_regions(regions).ok()?;
+        debug!("native THP: advised_bytes={advised_bytes}");
+        Some(memory)
+    }
+
+    fn push(
+        regions: &mut Vec<GuestRegionMmap>,
+        base: u64,
+        size: usize,
+        advise: bool,
+    ) -> Option<()> {
+        if size == 0 {
+            return Some(());
+        }
+        let mapping = MmapRegion::new(size).ok()?;
+        // SAFETY: The owned anonymous mapping covers this entire range.
+        if advise
+            && (!(mapping.as_ptr() as usize).is_multiple_of(PMD_SIZE)
+                || unsafe { libc::madvise(mapping.as_ptr().cast(), size, libc::MADV_HUGEPAGE) }
+                    != 0)
+        {
+            return None;
+        }
+        regions.push(GuestRegionMmap::new(mapping, GuestAddress(base))?);
+        Some(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rstest::rstest;
+
+        #[rstest]
+        #[case::aligned(0, 2 * PMD_SIZE, Some([0, 2 * PMD_SIZE, 0]))]
+        #[case::with_edges(4096, 3 * PMD_SIZE, Some([PMD_SIZE - 4096, 2 * PMD_SIZE, 4096]))]
+        #[case::unaligned_without_body(4096, PMD_SIZE, None)]
+        #[case::below_pmd(0, PMD_SIZE - 4096, None)]
+        fn splits_only_full_guest_pmds(
+            #[case] base: u64,
+            #[case] size: usize,
+            #[case] expected: Option<[usize; 3]>,
+        ) {
+            assert_eq!(split(base, size), expected);
+        }
+    }
+}
+
 pub(crate) fn residency(memory: &GuestMemoryMmap) -> Option<u64> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page <= 0 {
