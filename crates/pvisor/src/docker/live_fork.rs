@@ -632,6 +632,7 @@ impl Store {
                     == names.len(),
             "invalid or duplicate child names"
         );
+        let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;
         ensure!(
@@ -646,10 +647,11 @@ impl Store {
             "nested OCI fork is unsupported"
         );
         let mut stream = UnixStream::connect(socket(&source)?.with_extension("fork"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        stream.set_read_timeout(Some(deadline.limit(Duration::from_secs(120))?))?;
         stream.write_all(id.as_bytes())?;
         let mut ok = [0];
         stream.read_exact(&mut ok)?;
+        stream.set_read_timeout(Some(deadline.limit(Duration::from_secs(120))?))?;
         if ok != [1] {
             let mut error = String::new();
             stream.take(8192).read_to_string(&mut error)?;
@@ -661,6 +663,7 @@ impl Store {
         let mut children = Vec::new();
         let mut staged = Vec::new();
         for name in names {
+            deadline.check()?;
             let mut child = source.clone();
             child.id = format!("{}{}", uuid(), uuid());
             child.name = name.clone();
@@ -696,7 +699,7 @@ impl Store {
             .map(|child| acquire_lease(&self.directory(&child.id).join("owner.lock")))
             .collect::<anyhow::Result<Vec<_>>>()?;
         {
-            let _guard = self.lock()?;
+            let _guard = self.lock_for_start(deadline)?;
             let current = self.resolve(&source.id)?;
             ensure!(
                 current.generation == source.generation && current.state == "running",
@@ -709,6 +712,7 @@ impl Store {
                     .all(|name| !existing.iter().any(|i| &i.name == name)),
                 "child name already in use"
             );
+            deadline.check()?;
             std::thread::scope(|scope| {
                 let writes: Vec<_> = children
                     .iter()
@@ -734,12 +738,15 @@ impl Store {
                     let placement = placements.get(index);
                     let ram = &ram;
                     s.spawn(move || {
-                        if let Err(error) = self.spawn_owner(c, lease, Some(ram), placement) {
+                        let spawn = deadline
+                            .check()
+                            .and_then(|()| self.spawn_owner(c, lease, Some(ram), placement));
+                        if let Err(error) = spawn {
                             let _guard = self.lock()?;
                             finish_instance(self, &mut c.clone(), 125, Some(format!("{error:#}")))?;
                             return Err(error);
                         }
-                        let child = self.wait_for_start(c.clone())?;
+                        let child = self.wait_for_start(c.clone(), deadline)?;
                         ensure!(
                             child.state == "running",
                             "fork child exited before readiness"

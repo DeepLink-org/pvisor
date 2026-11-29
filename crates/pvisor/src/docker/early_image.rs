@@ -46,8 +46,9 @@ impl Store {
         config: Create,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Instance> {
+        let deadline = StartupDeadline::from_env()?;
         if imports(self).try_exists()? {
-            let _guard = self.lock()?;
+            let _guard = self.lock_for_start(deadline)?;
             collect(self)?;
         }
         let ephemeral = crate::env::cache::experiment_setting(

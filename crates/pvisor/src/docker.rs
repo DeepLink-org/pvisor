@@ -46,6 +46,8 @@ pub use session::ContainerProfile;
 pub mod managed;
 mod retirement;
 mod staging;
+mod startup_deadline;
+use startup_deadline::StartupDeadline;
 mod volumes;
 pub use lifecycle::RestartPolicy;
 pub use staging::StagedMount;
@@ -689,6 +691,10 @@ impl Store {
         Ok(false)
     }
     fn lock(&self) -> anyhow::Result<File> {
+        self.lock_for_start(StartupDeadline::default())
+    }
+
+    fn lock_for_start(&self, deadline: StartupDeadline) -> anyhow::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -697,7 +703,7 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.root.join("catalog.lock"))?;
-        file.lock_exclusive()?;
+        deadline.lock_exclusive(&file)?;
         Ok(file)
     }
     fn catalog(&self) -> anyhow::Result<BTreeMap<String, Image>> {
@@ -1432,10 +1438,11 @@ impl Store {
         selector: &str,
         attach: bool,
     ) -> anyhow::Result<(Instance, Option<Output>)> {
+        let deadline = StartupDeadline::from_env()?;
         let mut instance;
         let mut output = None;
         {
-            let _guard = self.lock()?;
+            let _guard = self.lock_for_start(deadline)?;
             instance = self.resolve(selector)?;
             ensure!(
                 instance
@@ -1468,10 +1475,11 @@ impl Store {
                 // those probes rather than making the detached owner race them.
                 // Transfer this open description through stdin across self-exec.
                 let owner_lease = lease_file(&self.directory(&instance.id).join("owner.lock"))?;
-                owner_lease.lock_exclusive()?;
+                deadline.lock_exclusive(&owner_lease)?;
                 if attach {
                     output = Some(self.output(&instance)?);
                 }
+                deadline.check()?;
                 instance.generation = uuid();
                 instance.owner_epoch = instance.generation.clone();
                 instance.started_ms = crate::unix_now_ms();
@@ -1492,7 +1500,7 @@ impl Store {
                 }
             }
         }
-        Ok((self.wait_for_start(instance)?, output))
+        Ok((self.wait_for_start(instance, deadline)?, output))
     }
 
     fn spawn_owner(
@@ -1540,8 +1548,15 @@ impl Store {
         Ok(())
     }
 
-    fn wait_for_start(&self, instance: Instance) -> anyhow::Result<Instance> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+    fn wait_for_start(
+        &self,
+        instance: Instance,
+        budget: StartupDeadline,
+    ) -> anyhow::Result<Instance> {
+        let default_end = Instant::now() + Duration::from_secs(30);
+        let deadline = budget.readiness_end(default_end);
+        let mut warned = false;
+        crate::util::startup_mark_run("oci.start.wait.begin", &instance.generation);
         let ready = self
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
@@ -1557,7 +1572,13 @@ impl Store {
                 }
                 _ => Ok(false),
             };
-            if let Some(result) = self.completion(&instance)? {
+            let completion = self.completion(&instance)?;
+            budget.check()?;
+            if !warned && deadline > default_end && Instant::now() >= default_end {
+                crate::util::startup_mark_run("oci.start.wait.30s", &instance.generation);
+                warned = true;
+            }
+            if let Some(result) = completion {
                 if !ready_observed && let Some(error) = result.error {
                     bail!("container failed to start: {error}");
                 }
@@ -1582,6 +1603,7 @@ impl Store {
                 "container owner exited without a completion receipt"
             );
             if ready_observed {
+                crate::util::startup_mark_run("oci.start.ready.observed", &instance.generation);
                 return Ok(current);
             }
             if current.state == "exited" {
@@ -1595,7 +1617,11 @@ impl Store {
                 Instant::now() < deadline,
                 "container startup timed out; inspect logs before retrying"
             );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            );
         }
     }
     fn diagnostic(&self, instance: &Instance) -> anyhow::Result<File> {
@@ -2510,6 +2536,7 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                 && endpoint.exists()
                 && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
             {
+                crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
                 instance.state = "running".into();
                 running_since = Some(Instant::now());
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2533,6 +2560,7 @@ fn run_owner_generation(store: &Store, instance: &mut Instance) -> anyhow::Resul
                     b"ready",
                 )?;
                 drop(guard);
+                crate::util::startup_mark_run("oci.start.ready.published", &instance.generation);
                 if let Some(check) = instance.config.healthcheck.clone() {
                     health = Some(health::Monitor::start(
                         store.clone(),
@@ -4477,6 +4505,51 @@ mod tests {
         assert!(!store.create(config).unwrap().env.contains_key("IMAGE_ENV"));
     }
     #[test]
+    fn docker_start_expired_wait_preserves_the_active_generation() {
+        let (_temporary, store, _) = fixture();
+        let mut instance = store.create(request()).unwrap();
+        instance.generation = uuid();
+        instance.state = "starting".into();
+        store.save(&instance).unwrap();
+        let dir = store.directory(&instance.id);
+        let _lease = acquire_lease(&dir.join("owner.lock")).unwrap();
+        let end = crate::util::host_monotonic_ns().unwrap() + 100_000_000;
+        let budget = StartupDeadline::parse(Some(&end.to_string())).unwrap();
+        let error = store.wait_for_start(instance.clone(), budget).unwrap_err();
+        assert!(error.to_string().contains("OCI startup deadline expired"));
+
+        fs::write(dir.join(format!("ready-{}", instance.generation)), b"ready").unwrap();
+        assert!(store.wait_for_start(instance.clone(), budget).is_err());
+        let observed = store
+            .wait_for_start(instance.clone(), StartupDeadline::default())
+            .unwrap();
+        assert_eq!(observed.generation, instance.generation);
+    }
+
+    #[test]
+    #[ignore = "holds a live generation beyond the default 30-second readiness wait"]
+    fn docker_start_observes_ready_after_thirty_seconds_with_shared_deadline() {
+        let (_temporary, store, _) = fixture();
+        let mut instance = store.create(request()).unwrap();
+        instance.generation = uuid();
+        instance.state = "starting".into();
+        store.save(&instance).unwrap();
+        let dir = store.directory(&instance.id);
+        let _lease = acquire_lease(&dir.join("owner.lock")).unwrap();
+        let ready = dir.join(format!("ready-{}", instance.generation));
+        let end = crate::util::host_monotonic_ns().unwrap() + 120_000_000_000;
+        let budget = StartupDeadline::parse(Some(&end.to_string())).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(31));
+                fs::write(ready, b"ready").unwrap();
+            });
+            let observed = store.wait_for_start(instance.clone(), budget).unwrap();
+            assert_eq!(observed.generation, instance.generation);
+        });
+    }
+
+    #[test]
     fn docker_start_requires_the_original_receipt_for_a_superseded_generation() {
         let (_temporary, store, _) = fixture();
         let mut instance = store.create(request()).unwrap();
@@ -4502,7 +4575,9 @@ mod tests {
         finish_instance(&store, &mut instance, 0, None).unwrap();
 
         let assert_superseded = || {
-            let error = store.wait_for_start(admitted.clone()).unwrap_err();
+            let error = store
+                .wait_for_start(admitted.clone(), StartupDeadline::default())
+                .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -4516,14 +4591,18 @@ mod tests {
         assert_superseded();
         fs::rename(&hidden, &receipt).unwrap();
 
-        let result = store.wait_for_start(admitted.clone()).unwrap();
+        let result = store
+            .wait_for_start(admitted.clone(), StartupDeadline::default())
+            .unwrap();
         assert_eq!(result.generation, admitted.generation);
         assert_eq!(result.exit_code, Some(7));
         let current = store.resolve(&instance.id).unwrap();
         assert_eq!(current.generation, instance.generation);
         assert_eq!(current.exit_code, Some(0));
         fs::write(store.directory(&instance.id).join("session.json"), b"{").unwrap();
-        let result = store.wait_for_start(admitted).unwrap();
+        let result = store
+            .wait_for_start(admitted, StartupDeadline::default())
+            .unwrap();
         assert_eq!(result.exit_code, Some(7));
     }
 
@@ -4542,7 +4621,9 @@ mod tests {
         )
         .unwrap();
 
-        let error = store.wait_for_start(admitted).unwrap_err();
+        let error = store
+            .wait_for_start(admitted, StartupDeadline::default())
+            .unwrap_err();
         assert!(
             error
                 .to_string()

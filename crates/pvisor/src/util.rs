@@ -222,7 +222,7 @@ fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
         if !startup_logging_enabled() {
             return;
         }
-        if let Some(timestamp) = startup_monotonic_us() {
+        if let Some(timestamp) = host_monotonic_ns() {
             crate::diagnostics::diagnostic(format_args!(
                 "pvisor-startup level=info timestamp_ms={} pid={} ppid={} run_id={} stage={} monotonic_us={} process_elapsed_us={}",
                 unix_now_ms(),
@@ -230,7 +230,7 @@ fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
                 unsafe { libc::getppid() },
                 serde_json::to_string(run_id.unwrap_or("-")).unwrap_or_default(),
                 stage,
-                timestamp,
+                timestamp / 1_000,
                 start.elapsed().as_micros()
             ));
         }
@@ -240,7 +240,7 @@ fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
 }
 
 #[cfg(unix)]
-fn startup_monotonic_us() -> Option<u64> {
+pub(crate) fn host_monotonic_ns() -> Option<u64> {
     let mut timestamp = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -248,12 +248,10 @@ fn startup_monotonic_us() -> Option<u64> {
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut timestamp) } != 0 {
         return None;
     }
-    Some(
-        u64::try_from(timestamp.tv_sec)
-            .ok()?
-            .checked_mul(1_000_000)?
-            + u64::try_from(timestamp.tv_nsec).ok()? / 1_000,
-    )
+    u64::try_from(timestamp.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(timestamp.tv_nsec).ok()?)
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
@@ -349,8 +347,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn startup_clock_is_monotonic() {
-        let before = startup_monotonic_us().expect("host monotonic clock");
-        let after = startup_monotonic_us().expect("host monotonic clock");
+        let before = host_monotonic_ns().expect("host monotonic clock");
+        let after = host_monotonic_ns().expect("host monotonic clock");
         assert!(after >= before);
     }
 
