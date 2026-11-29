@@ -50,7 +50,6 @@ impl CpuClock {
 
 impl Clock for CpuClock {
     fn read_time(&self) -> Duration {
-        #[cfg(target_arch = "x86_64")]
         crate::time::cpu_runtime::flush();
         self.accounted_time()
     }
@@ -84,7 +83,6 @@ impl ProfClock {
 
 impl Clock for ProfClock {
     fn read_time(&self) -> Duration {
-        #[cfg(target_arch = "x86_64")]
         crate::time::cpu_runtime::flush();
         self.user_clock.accounted_time() + self.kernel_clock.accounted_time()
     }

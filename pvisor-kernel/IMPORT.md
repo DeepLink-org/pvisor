@@ -43,9 +43,29 @@ Imported files retain their original MPL-2.0 or per-file licenses, including
 the Apache-2.0/MIT exceptions in the component tooling. This directory is not
 relicensed under the parent project's Apache-2.0 license.
 
-The separately pinned prebuilt Linux vDSOs are retained locally for the
-kernel's userspace ABI: x86_64 from Linux 6.2.10 and aarch64 from Linux 6.8.0.
-Their upstream
-archive does not include corresponding sources or license texts. A complete
-redistribution must supply those independently, along with the modified
-kernel sources and applicable notices.
+The aarch64 vDSO is the Linux 6.8.0 binary from the archive recorded in
+`provenance.json`. Its input archive omits the corresponding source and
+license texts. A redistribution must supply these alongside the kernel.
+
+The x86_64 vDSO is built from Linux 6.2.10 with `vdso/x86-tickless.patch`.
+The patch makes coarse clocks and `time()` interpolate from TSC. The
+64-bit clock path uses a wide intermediate for long intervals between
+kernel updates. Retain the upstream source and per-file notices when
+redistributing the modified library.
+
+To rebuild, unpack the [Linux 6.2.10 source](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.2.10.tar.xz)
+(SHA-256 `57c562c3cd2753f232549cab05c8ad770ed848ae86401619c7581bdffaeea4fe`).
+Use LLVM 23.1.4 and its `clang`, `ld.lld`, and `llvm-strip` on PATH.
+With `src` set to the extracted source, `build` to an empty absolute build
+directory, and the working directory set to `pvisor-kernel`, prepare the
+x86 headers on Linux and build the ELF.
+
+```sh
+patch -d "$src" -p1 < vdso/x86-tickless.patch
+make -C "$src" O="$build" ARCH=x86_64 LLVM=1 x86_64_defconfig
+"$src/scripts/config" --file "$build/.config" -d UNWINDER_ORC -e UNWINDER_FRAME_POINTER \
+    -d STACK_VALIDATION -d X86_KERNEL_IBT -d FTRACE -d RETPOLINE -d TIME_NS \
+    -e X86_X2APIC -e CRYPTO -e CRYPTO_SHA256 -e X86_SGX
+make -C "$src" O="$build" ARCH=x86_64 LLVM=1 olddefconfig prepare
+vdso/rebuild-x86.sh "$src" "$build" vdso/vdso_x86_64.so
+```

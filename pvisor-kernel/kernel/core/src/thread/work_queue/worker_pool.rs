@@ -151,12 +151,19 @@ impl WorkerPool {
         self.monitor.run();
     }
 
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn notify_work(&self) {
-        let cpu = CpuId::bsp();
-        if self.cpu_set.contains(cpu) && !self.wake_worker(cpu) {
-            self.monitor.work_available.wake_one();
+    pub(super) fn notify_work(&self, item: &WorkItem) {
+        for local in &self.local_pools {
+            if item.is_valid_cpu(local.cpu_id) && local.wake_worker() {
+                return;
+            }
         }
+        self.monitor.work_available.wake_one();
+    }
+
+    fn has_backlog(&self) -> bool {
+        self.local_pools
+            .iter()
+            .any(|local| self.has_pending_work_items(local.cpu_id))
     }
 
     pub(crate) fn assign_work_queue(&self, work_queue: Arc<WorkQueue>) {
@@ -271,16 +278,12 @@ impl Monitor {
         let (sleep_waiter, _) = Waiter::new_pair();
         let sleep_duration = Duration::from_millis(100);
         loop {
-            let on_demand = super::on_demand_monitor();
-            let backlog = |pool: &WorkerPool| pool.has_pending_work_items(CpuId::bsp());
-            if on_demand {
-                self.work_available.wait_until(|| {
-                    self.worker_pool
-                        .upgrade()
-                        .is_none_or(|pool| backlog(&pool))
-                        .then_some(())
-                });
-            }
+            self.work_available.wait_until(|| {
+                self.worker_pool
+                    .upgrade()
+                    .is_none_or(|pool| pool.has_backlog())
+                    .then_some(())
+            });
             let worker_pool = self.worker_pool.upgrade();
             let Some(worker_pool) = worker_pool else {
                 break;
@@ -289,7 +292,7 @@ impl Monitor {
             for local_pool in worker_pool.local_pools.iter() {
                 local_pool.set_heartbeat(false);
             }
-            let retry = !on_demand || backlog(&worker_pool);
+            let retry = worker_pool.has_backlog();
             drop(worker_pool);
             if retry {
                 let _ =

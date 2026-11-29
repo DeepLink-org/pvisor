@@ -9,11 +9,14 @@
 .global __atomic_load_fallible
 .type __atomic_load_fallible, @function
 __atomic_load_fallible: # (ptr: *const u32) -> u64;
+    begin_user_access x0
 load:
     ldr     w0, [x0]
+    end_user_access
     ret
 load_fault:
     mov     x0, #-1
+    end_user_access
     ret
 .size __atomic_load_fallible, .-__atomic_load_fallible
 

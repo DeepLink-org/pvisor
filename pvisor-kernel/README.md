@@ -11,7 +11,7 @@ supervisor remain the execution architecture. Linux remains the default.
 - `kernel/`: kernel assembler, syscall/VFS/process implementation and selected drivers.
 - `ostd/`: low-level Rust CPU, memory and interrupt framework.
 - `osdk/`: local kernel build tooling and allocators.
-- `vdso/`: pinned x86_64 and aarch64 userspace ABI helpers.
+- `vdso/`: the patched x86_64 and pinned aarch64 userspace ABI helpers.
 - `IMPORT.md`, `IMPORT-files.json`, `provenance.json`: original source attribution,
   imported-file hashes and local changes.
 
@@ -125,10 +125,10 @@ policy and SMP are unsupported for this guest. In idle, the APIC uses a
 one-shot for the earliest pending guest timer. Host offers are capped at five
 seconds. Elapsed time still advances from the TSC. Device interrupts can wake
 the guest earlier. The handoff is independent of [tickless](#single-vcpu-tickless).
-Clocksource and vDSO updates share an explicit 100 ms monotonic timer rather
-than counting scheduler ticks. This deadline remains active while idle.
-Short budgets may grant pause-only handoffs without meeting
-the default one-second offload limit.
+Clock reads on x86 interpolate from the TSC, including both coarse clocks
+at millisecond resolution. Clock maintenance adds no idle deadline. Pending
+guest timers still shorten offers, including the load-average timer at about
+five seconds. Offload requires more than one second remaining by default.
 
 On KVM with MSI injection, the guest registers a dedicated APIC wake vector
 before enabling event-driven acquisition. The host sends one interrupt on arm
@@ -141,7 +141,8 @@ pause requires explicit Host resume; the offer does not reclaim RAM.
 
 The hardware fixture exercises arming after the guest blocks, claiming the
 lease, revoking on virtio input while explicitly paused, and resuming on the
-guest timer. It verifies both monotonic clocks advance across that wait.
+guest timer. It verifies both monotonic clocks advance across that wait and checks that a
+long idle offer admits file-backed RAM offload at the default threshold.
 Build with the native bundle embedded and run:
 
 ```sh
@@ -259,8 +260,9 @@ data policy. Plain mutable passthrough and unqualified bind mounts are unchanged
 Wall-clock timer queues request their earliest APIC deadline instead of
 being scanned by the scheduler tick. The idle loop uses that same hardware
 deadline. Runqueue changes arm a one-shot preemption deadline when there is
-competition. Work submission wakes the worker or its monitor; the monitor
-checks for stalled work only while there is a backlog on single-vCPU guests.
+competition. Work submission wakes an idle worker eligible for the item or
+its pool monitor. The monitor checks for stalled work while any CPU in its
+pool has a backlog.
 The wall-only diagnostic
 keeps the 1 kHz tick while busy for CPU-time accounting and POSIX CPU-time timers.
 
@@ -313,10 +315,13 @@ also observe the reduction in idle IRQs.
 ### Single-vCPU tickless
 
 The pVisor VMM defaults to tickless for single-vCPU Rust native guests on
-Linux x86_64/KVM, independently of idle handoff. Linux firmware and other host
-architectures or backends retain their existing modes.
-Without KVM steal time the guest logs a warning and retains the busy-time
-accounting tick, while still using wall and preemption deadlines.
+Linux x86_64/KVM, independently of idle handoff. On aarch64, the Rust guest
+uses the architectural counter for interval accounting and delivers CPU
+timer events on the existing periodic interrupt. Set
+`PVISOR_DIAG_NATIVE_TICKLESS=0` for the sampled-accounting control on ARM.
+With KVM steal time the execution clock deducts host scheduling delay. Without
+that facility it charges elapsed TSC time, including host preemption during
+a running task’s interval.
 
 Set `PVISOR_DIAG_NATIVE_TICKLESS=0` to restore the periodic path when idle
 handoff is disabled. With handoff enabled, the guest still uses one-shots while
@@ -325,15 +330,23 @@ deadlines with a busy-time accounting tick. An explicit
 `PVISOR_DIAG_NATIVE_TICKLESS=1` takes precedence over the wall-only setting.
 
 The APIC wakes for wall timers, CPU-runtime timers, and scheduler deadlines.
-The 100 ms clock/vDSO maintenance timer and explicitly recurring timers
-still run.
+Explicitly recurring workload and load-average timers still run.
 
-The CPU clock samples time at user/kernel transitions and task switches,
-subtracting the runqueue wait reported by KVM. A CPU-time timer rechecks
+Set `PVISOR_DIAG_NATIVE_TIMER_STATS=1` to append one
+`pvisor_tsc_deadline_writes <cpu> <writes>` row per vCPU to guest
+`/proc/stat`. Subtract readings around the workload. The count includes
+periodic rearms, one-shot arms, and writes of zero to disarm. A count-mode
+APIC reports zero. Run the static `tests/wall_deadline.c` probe with
+`timer-stats` in the instrumented guest or `timer-stats-off` in a default
+guest to check the rows around a sleep. Host KVM exit counts require
+separate host measurements.
+
+The CPU clock samples time at user/kernel transitions and task switches. A CPU-time timer rechecks
 the charged runtime when the APIC fires and rearms if not yet due. KVM
 steal time does not distinguish time spent in host exit handling or a
 deliberate pause of a busy vCPU; this mode does not provide exact accounting
-for those intervals.
+for those intervals. HVF includes time spent handling an exit and host descheduling
+in the active interval. A blocked or idle task accrues no CPU time.
 
 With both diagnostic variables unset, run `wall_deadline.c` with `tickless`
 to check that a lone busy task no longer sees the periodic tick. Build
@@ -341,6 +354,8 @@ to check that a lone busy task no longer sees the periodic tick. Build
 with `contended` while a CPU-bound host process competes on the same logical
 CPU. It verifies that sleeping does not advance thread CPU time, and that
 process and thread CPU timers wait for execution time, not just wall time.
+The `burst` case schedules 250 half-millisecond bursts two milliseconds apart.
+It checks the process clock, `getrusage`, task stat ticks and root cgroup CPU usage.
 See the [CPU-runtime engineering measurements](../benchmark/evidence/native-cpu-runtime.md)
 for the measured cost of this mode.
 
@@ -349,17 +364,43 @@ for the measured cost of this mode.
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads
 back its write, rejects forged exit ioctls, and exits with code 7.
-The aarch64 source and cross-build path are restored; ARM KVM/HVF workload
-acceptance requires an ARM host and has not been run on the x86_64 development host.
-The ARM64 boot-only QEMU/TCG diagnostic passed through kernel-thread startup
-and the expected missing-rootfs failure. The ARM Linux VMM library cross-check
-and CLI cross-check also passed with the actual ARM payload embedded.
-Common filesystem records and control framing compile independently of
-backend-only checkpoint/restore code. The macOS VMM cross-check
-on Linux is blocked by the missing Darwin FUSE SDK; a native macOS build is
-still required.
-These VM API probes do not qualify the Docker CLI workload matrix or ARM guest
-execution.
+On Apple Silicon, the aarch64 Rust guest passed this workload on HVF with
+one vCPU and 256 MiB. The VM used the embedded Rust kernel and supervisor,
+returned exit code 7, and persisted the expected file on the host. ARM KVM
+workload acceptance remains pending.
+
+`tests/clock_refresh.c` calls both coarse clocks directly through the guest
+vDSO after a 1.25 s sleep and during a 400 ms userspace loop. It checks the
+coarse values against raw clock syscalls. Build it as a static Linux binary
+for the guest architecture and run it as `/probe` with a 15 s host timeout.
+On aarch64/HVF it returned `CLOCK_REFRESH_OK` with exit code zero using the
+existing periodic architectural timer. The same guest passed
+`wall_deadline.c periodic`, `cpu_runtime.c ordinary` and the short-burst
+accounting regression. The two-thread scheduling probe passed
+`SCHED_OTHER`, `SCHED_RR`, thread join and signal delivery. For the paired sampled control and interval results,
+see the [engineering record](../benchmark/evidence/native-cpu-runtime.md#apple-silicon-hvf-short-burst-accounting).
+
+To repeat the clock probe on Apple Silicon, run from the repository root
+with the development toolchain, Zig and Python 3. Set `PVISOR_KRUNFW_PATH`
+to the host-loadable firmware library if the runner also needs embedded
+Linux firmware.
+
+```sh
+export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$(mise run kernel -- build --architecture aarch64)"
+mise exec -- cargo build --locked -p pvisor-vm --features init-blob --example vm_api_case
+run_dir=$(mktemp -d)
+cp target/debug/examples/vm_api_case "$run_dir/runner"
+codesign --force --sign - --entitlements crates/pvisor/macos-hypervisor.entitlements "$run_dir/runner"
+mkdir -p "$run_dir/root"/{dev,proc,sys,tmp}
+zig cc -target aarch64-linux-musl -O2 -static pvisor-kernel/tests/clock_refresh.c -o "$run_dir/root/probe"
+PVISOR_GUEST_KERNEL=rust-native python3 - "$run_dir" <<'PYTHON'
+import pathlib, subprocess, sys
+work = pathlib.Path(sys.argv[1])
+subprocess.run([work / "runner", "--rootfs", work / "root", "--cpus", "1",
+                "--memory", "256", "--task-stdio", "--", "/probe"],
+               stdin=subprocess.DEVNULL, timeout=15, check=True)
+PYTHON
+```
 
 ```sh
 mise run kernel -- test
@@ -707,6 +748,5 @@ separates AP startup, headless VT allocation, and DMA pools.
 
 This imported source is primarily MPL-2.0, not Apache-2.0. See `LICENSE-MPL`,
 `.licenserc.yaml`, per-file notices and `IMPORT.md`. Keep modified source and
-applicable license notices with redistributed kernels. The pinned Linux vDSO
-also requires its matching source and notices before redistribution; the
-current binary input archive does not supply them.
+applicable license notices with redistributed kernels. See `IMPORT.md` for
+the matching Linux vDSO sources and rebuild procedure.

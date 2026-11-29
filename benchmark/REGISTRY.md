@@ -1200,6 +1200,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **[Rust native wall-clock deadline 诊断](evidence/native-wall-deadline.md)：** 同一制品在 Linux x86_64/KVM、1 vCPU 上随机交替启用／关闭 APIC deadline，两臂均不启用 idle handoff。检查 `timerfd` 和 futex 正确性，分别记录空闲硬件中断、忙时定时器 softirq 和 200 µs `timerfd` 唤醒超时量。不替代默认路径的 45 项门禁；以同一候选另跑一次开启 deadline 的矩阵，单独判定。
 - **[Rust native 短阻塞诊断](evidence/native-short-io.md)：** 固定 Linux x86_64/KVM 单 vCPU，均启用 wall-clock deadline，交替比较 idle 重编程优化前后与按需 worker／抢占 deadline。检查 `timerfd`、管道往返和间隔 1 ms 的热读；分别记录 guest 延迟与整个 runner CPU 时间，不以中断数代替 APIC 写次数，不改默认门禁。
 - **[Rust native CPU-time deadline 诊断](evidence/native-cpu-runtime.md)：** 同一单 vCPU 制品交替开关 CPU 执行区间记账，检验忙时中断数、CPU-time timer 在宿主争用下的到期行为，以及 `getpid` 和管道往返成本。优化采样时在同一随机区组中交替两版制品和两种记账模式，保留关闭记账的对照。另跑原有默认路径门禁，不以实验路径的正确性或中断数代替性能结论。
+- **单 vCPU tickless 临时工程豁免。** 默认路径门禁的 16 对复核中，`getpid` 慢 26.52%，本核管道往返慢 16.29%。允许在这两项仍为 FAIL 时继续修复计账、空闲交接并定位固定开销。两项与同制品 periodic 配对的中位回退均降至 15% 以内，且原门禁复核通过后撤销豁免。数据及对照见[工程记录](evidence/native-cpu-runtime.md)。
 - **[#219 红项复测](evidence/native-guest-regression-retest.md)：** 原 CI 制品和本地当前制品分别做热读配对，固定 virtio-fs 队列交接为 `auto` 或 `off`；此前本地红项另做配对和同制品顺序 A/A。区分版本差异、传输路径敏感性和测量漂移，不改门禁判据。
 - **tmpfs 对照：** [匿名页、文件空洞和并发读](evidence/native-guest-tmpfs.md) 用上一轮制品与 PR #209 为独立基线，区分共享文件同步成本和 guest 内存文件的访问成本。
 - **Linux 固件：** [virtio-fs 往返与目录发布](evidence/linux-fw-file-io.md) 记录同固件 tmpfs 配对、传输层消融、完整门禁和新目录的分阶段发布边界。

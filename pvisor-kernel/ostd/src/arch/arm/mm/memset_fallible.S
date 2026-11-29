@@ -9,6 +9,7 @@
 .global __memset_fallible
 .type __memset_fallible, @function
 __memset_fallible: # (dst: *mut u8, value: u8, size: usize) -> usize
+    begin_user_access x0
 memset_loop:
     cbz     x2, memset_exit
 memset_store:
@@ -17,6 +18,7 @@ memset_store:
     b       memset_loop
 memset_exit:
     mov     x0, x2
+    end_user_access
     ret
 .size __memset_fallible, .-__memset_fallible
 

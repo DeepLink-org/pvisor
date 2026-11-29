@@ -24,13 +24,14 @@ virtio-MMIO、virtio-fs `/dev/root` 和 guest supervisor；启动时仅补充
 实验 x86 内核需要的 ACPI CPU/IRQ/reset 描述。原有 Linux 启动路径不写入这些表。
 aarch64 沿用既有 FDT、GICv3、timer 和 PSCI；镜像从 `0x80200000`
 的 ARM64 Image 头启动，FDT 仍通过 `x0` 传入，并避免内核覆盖 RAM 尾部的 FDT。
-ARM KVM 不为实验内核回退到 GICv2。ARM64 内核已交叉编译，真实 KVM/HVF 启动尚未验收。
+ARM KVM 不为实验内核回退到 GICv2。Apple Silicon 上已验证 ARM64 Rust guest 在 HVF 下启动、共享目录读写和 supervisor 退出码。ARM KVM 的实际负载仍待验收。
 bundle 元数据、物理地址、长度和 SHA-256 在编译嵌入前验证；摘要检测损坏，
 不证明来源可信，构建者仍须信任本地构建输入。内核在进程内按需解包并共享。
 
 Linux x86_64/KVM 的 Rust guest 默认启用空闲停 tick 和按需抢占，不要求 idle handoff。
-仅单 vCPU 且 KVM 提供 steal time 时移除忙时 1 kHz CPU 记账 tick。设
-`PVISOR_DIAG_NATIVE_TICKLESS=0` 可关闭默认 tickless。其他架构和 Linux 固件不变。验收方法见
+单 vCPU 使用区间计账并移除忙时 1 kHz 记账 tick。KVM 提供 steal time 时扣除宿主调度等待，
+缺少该能力时直接使用 TSC。aarch64 Rust guest 从架构计数器结算运行区间，周期中断继续处理
+墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TICKLESS=0` 可切回周期采样对照。验收方法见
 [Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。

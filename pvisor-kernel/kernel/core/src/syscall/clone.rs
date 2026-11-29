@@ -11,18 +11,22 @@ use crate::{
     vm::vmar::is_userspace_vaddr,
 };
 
-// The order of arguments for clone differs in different architecture.
-// This order we use here is the order for x86_64. See https://man7.org/linux/man-pages/man2/clone.2.html.
 pub(super) fn sys_clone(
     clone_flags: u64,
     new_sp: u64,
     parent_tidptr: Vaddr,
-    child_tidptr: Vaddr,
-    tls: u64,
+    arg4: usize,
+    arg5: usize,
     ctx: &Context,
     parent_context: &UserContext,
 ) -> Result<SyscallReturn> {
-    let args = CloneArgs::for_clone(clone_flags, parent_tidptr, child_tidptr, tls, new_sp)?;
+    // The arm64 clone ABI passes TLS before child_tid.
+    let (child_tidptr, tls) = if cfg!(target_arch = "aarch64") {
+        (arg5, arg4)
+    } else {
+        (arg4, arg5)
+    };
+    let args = CloneArgs::for_clone(clone_flags, parent_tidptr, child_tidptr, tls as u64, new_sp)?;
     debug!("clone args = {:x?}", args);
 
     let child_pid = clone_child(ctx, parent_context, args)?;

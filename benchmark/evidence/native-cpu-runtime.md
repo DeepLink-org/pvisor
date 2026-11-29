@@ -161,3 +161,35 @@ The overall gate still failed: the 16-pair replay confirmed the 1-vCPU
 `getpid` (+26.52%, lower bound +23.76%) and pipe roundtrip (+16.29%, lower
 bound +15.14%) regressions against the unchanged 15% threshold. Logs,
 manifests, hashes, and estimates are in `benchmark/vm/.data/gate-4vcpu.J6OiEH/`.
+
+### Temporary engineering waiver
+
+Tickless correctness and diagnostic work may proceed with the two single-vCPU
+failures above. The default gate continues to report the measured failures.
+Retire the waiver when both paired median costs are within 15% of the
+same-binary periodic override and the original gate passes its replay.
+
+## Apple Silicon HVF short-burst accounting
+
+A fresh aarch64 Rust guest ran `tests/cpu_runtime.c burst` with one vCPU and
+256 MiB. The probe uses an absolute monotonic deadline every 2 ms, busy-reads
+the clock for 0.5 ms, and repeats 250 times. The busy span is elapsed wall
+time. The process clock and `getrusage` include syscall time. The root
+cgroup also includes other guest tasks.
+
+Two alternating pairs used the same kernel image (SHA-256
+`8eb485ad49c32f43bdf94825b962d27b908fab44ba79c62cc19be996fba07bbf`).
+The sampled control set `PVISOR_DIAG_NATIVE_TICKLESS=0`. The interval arm
+used the default. Both arms retained the 1 kHz ARM timer.
+
+| Run | Busy wall (ms) | Process CPU (ms) | getrusage (ms) | /proc/self/stat ticks | Root cpu.stat (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sampled 1 | 125.011 | 0.000 | 0.000 | 0 | 0 |
+| Interval 1 | 125.084 | 126.823 | 126.832 | 126 | 127,314 |
+| Sampled 2 | 125.000 | 0.000 | 0.000 | 0 | 0 |
+| Interval 2 | 125.004 | 126.659 | 126.670 | 127 | 127,281 |
+
+Both sampled runs failed the 100 ms lower bound. Both interval runs passed.
+HVF provides no steal-time correction, so these samples include host
+descheduling while a task is active. These are accounting checks. The x86
+getpid and pipe performance gate requires its own paired replay.

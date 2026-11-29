@@ -30,10 +30,7 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 /// The **cycles** here refer the counts of the base time counter.
 ///
 /// Additionally, the `ClockSource` also holds a last record for an `Instant` and the
-/// corresponding cycles, which acts as a reference point for subsequent time retrieval.
-/// To prevent numerical overflow during  the calculation of `Instant`, this last recorded instant
-/// **must be periodically refreshed**. The maximum interval for these updates must be determined
-/// at the time of the `ClockSource` initialization.
+/// corresponding cycles as a reference point. Long intervals use a wide multiply.
 ///
 /// # Examples
 /// Suppose we have a counter called `counter` which have the frequency `counter.freq`, and the method
@@ -48,9 +45,6 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 /// // read an instant.
 /// let instant = counter_clock.read_instant();
 /// ```
-///
-/// If using this `ClockSource`, you must ensure its internal instant will be updated
-/// at least once within a time interval of not more than `max_delay_secs.
 pub struct ClockSource {
     read_cycles: Arc<dyn Fn() -> u64 + Sync + Send>,
     base: ClockSourceBase,
@@ -62,11 +56,9 @@ pub struct ClockSource {
 impl ClockSource {
     /// Creates a new `ClockSource` instance.
     ///
-    /// This method requires basic information of the time counter, including the function for
-    /// reading cycles, the frequency, and the maximum delay seconds to update this `ClockSource`.
-    /// The `ClockSource` also calculates a reliable `Coeff` based on the counter's frequency and
-    /// the maximum delay seconds. This `Coeff` is used to convert the number of cycles into
-    /// the duration of time that has passed for those cycles.
+    /// `freq` is the frequency of `read_cycles` in Hz. `max_delay_secs` selects
+    /// the interval for which the conversion fits in a 64-bit multiply.
+    /// Longer intervals use the same coefficient with a wide multiply.
     pub fn new(
         freq: u64,
         max_delay_secs: u64,
@@ -75,7 +67,7 @@ impl ClockSource {
         let base = ClockSourceBase::new(freq, max_delay_secs);
         // Too big `max_delay_secs` will lead to a low resolution `Coeff`.
         debug_assert!(max_delay_secs < 600);
-        let coeff = Coeff::new(NANOS_PER_SECOND as u64, freq, max_delay_secs * freq);
+        let coeff = Coeff::new(NANOS_PER_SECOND as u64, freq, base.max_delay_secs * freq);
         Self {
             read_cycles,
             base,
@@ -99,7 +91,7 @@ impl ClockSource {
         };
 
         let delta_nanos = match instant_cycles.checked_sub(last_cycles) {
-            Some(delta) => self.cycles_to_nanos_lossy(delta),
+            Some(delta) => self.cycles_to_nanos(delta),
             None => {
                 ostd::warn!(
                     "The clock source becomes not reliable since TSC \
@@ -114,18 +106,13 @@ impl ClockSource {
         (last_instant + duration, instant_cycles)
     }
 
-    fn cycles_to_nanos_lossy(&self, cycles: u64) -> u64 {
+    fn cycles_to_nanos(&self, cycles: u64) -> u64 {
         let max_cycles = self.base.max_delay_secs * self.base.freq;
         if cycles <= max_cycles {
             self.coeff * cycles
         } else {
-            ostd::warn!(
-                "The clock source becomes not reliable since an \
-                interval of {} cycles exceeds the maximum delay {}(s)",
-                cycles,
-                max_cycles
-            );
-            self.coeff * max_cycles
+            let nanos = (u128::from(cycles) * u128::from(self.coeff.mult())) >> self.coeff.shift();
+            u64::try_from(nanos).unwrap_or(u64::MAX)
         }
     }
 
@@ -144,7 +131,7 @@ impl ClockSource {
         return *self.last_record.read();
     }
 
-    /// Returns the maximum delay seconds for updating of the `ClockSource`.
+    /// Returns the interval in seconds covered by the 64-bit conversion.
     pub fn max_delay_secs(&self) -> u64 {
         self.base.max_delay_secs
     }

@@ -398,6 +398,12 @@ impl<B: Backend> Builder<B> {
                 std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref(),
                 std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref(),
             ));
+            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && std::env::var_os("PVISOR_DIAG_NATIVE_TIMER_STATS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                prolog.push_str(" pvisor_timer_stats=1");
+            }
         }
         if self.guest_idle {
             command
@@ -1060,6 +1066,9 @@ fn native_timer_args(
     tickless: Option<&std::ffi::OsStr>,
     wall_deadline: Option<&std::ffi::OsStr>,
 ) -> &'static str {
+    if cfg!(target_arch = "aarch64") && vcpus == 1 && tickless.is_none_or(|v| v != "0") {
+        return " pvisor_cpu_runtime=1";
+    }
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return "";
     }
@@ -1172,6 +1181,8 @@ mod contract_tests {
         use std::ffi::OsStr;
         let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             expected
+        } else if cfg!(target_arch = "aarch64") && vcpus == 1 && tickless != Some("0") {
+            " pvisor_cpu_runtime=1"
         } else {
             ""
         };

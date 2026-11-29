@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -43,7 +44,7 @@ struct contender {
 
 static void *peer(void *arg) {
     struct contender *c = arg;
-    assert(sched_setscheduler(0, c->policy, &c->param) == 0);
+    assert(syscall(SYS_sched_setscheduler, 0, c->policy, &c->param) == 0);
     assert(sem_post(&c->ready) == 0);
     assert(sem_wait(&c->start) == 0);
     contend(1);
@@ -57,12 +58,12 @@ static void check_contention(int policy, int priority) {
     pthread_t thread;
     assert(pthread_create(&thread, NULL, peer, &c) == 0);
     assert(sem_wait(&c.ready) == 0);
-    assert(sched_setscheduler(0, policy, &c.param) == 0);
+    assert(syscall(SYS_sched_setscheduler, 0, policy, &c.param) == 0);
     assert(sem_post(&c.start) == 0);
     contend(0);
     assert(pthread_join(thread, NULL) == 0);
     const struct sched_param normal = {0};
-    assert(sched_setscheduler(0, SCHED_OTHER, &normal) == 0);
+    assert(syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &normal) == 0);
     assert(sem_destroy(&c.ready) == 0 && sem_destroy(&c.start) == 0);
 }
 

@@ -18,6 +18,7 @@ static TIMER_SOFTIRQ_CALLBACKS: RcuOption<Box<Vec<fn()>>> = RcuOption::new_none(
 
 pub(super) fn init() {
     SoftIrqLine::get(TIMER_SOFTIRQ_ID).enable(timer_softirq_handler);
+    register_callback(crate::vdso::refresh_on_timer_event);
 
     #[cfg(target_arch = "x86_64")]
     if ostd::boot::boot_info()
@@ -47,18 +48,20 @@ static WALL_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static WALL_REARM_QUEUED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "x86_64")]
 pub(super) fn rearm_wall_timer() {
-    let irq = disable_local();
-    // The shared wall queues have one APIC owner. Remote updates never wait
-    // for the owner: the caller may still hold its individual timer's lock.
-    if irq.current_cpu() == CpuId::bsp() {
-        rearm_on_bsp();
-    } else if !WALL_REARM_QUEUED.swap(true, Ordering::AcqRel) {
-        inter_processor_call(&CpuId::bsp().into(), || {
-            WALL_REARM_QUEUED.swap(false, Ordering::AcqRel);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let irq = disable_local();
+        // The shared wall queues have one APIC owner. Remote updates never wait
+        // for the owner: the caller may still hold its individual timer's lock.
+        if irq.current_cpu() == CpuId::bsp() {
             rearm_on_bsp();
-        });
+        } else if !WALL_REARM_QUEUED.swap(true, Ordering::AcqRel) {
+            inter_processor_call(&CpuId::bsp().into(), || {
+                WALL_REARM_QUEUED.swap(false, Ordering::AcqRel);
+                rearm_on_bsp();
+            });
+        }
     }
 }
 

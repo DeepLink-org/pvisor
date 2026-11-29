@@ -4,7 +4,7 @@ use core::{cell::Cell, time::Duration};
 
 use ostd::{
     boot::boot_info,
-    cpu::CpuId,
+    cpu::PinCurrentCpu,
     cpu_local,
     irq::{DisabledLocalIrqGuard, disable_local},
     task::Task,
@@ -35,15 +35,13 @@ cpu_local! {
 
 pub(super) fn init() {
     if ostd::cpu::num_cpus() == 1
-        && timer::event_timer_enabled()
         && boot_info()
             .kernel_cmdline
             .split_ascii_whitespace()
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "pvisor_cpu_runtime=1")
-        && !timer::enable_cpu_runtime_timer(expire)
     {
-        ostd::warn!("CPU-runtime deadlines require KVM steal time; retaining accounting tick");
+        timer::enable_cpu_runtime_timer(expire);
     }
 }
 
@@ -75,7 +73,7 @@ fn publish(task: &Task, irq: &DisabledLocalIrqGuard, mut segment: Segment) -> Se
     let stats = CpuTimeStatsManager::singleton();
     for (nanos, is_user) in [(user, true), (kernel, false)] {
         if nanos != 0 {
-            stats.add_runtime(CpuId::bsp(), is_user, nanos);
+            stats.add_runtime(irq.current_cpu(), is_user, nanos);
         }
     }
     if let Some(thread) = task.as_posix_thread() {

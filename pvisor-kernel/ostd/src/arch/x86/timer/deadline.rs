@@ -106,12 +106,11 @@ pub(crate) fn set_event_timer(delay: Option<Duration>) {
 
 pub(crate) fn enable_cpu_runtime_timer(on_event: fn()) -> bool {
     let irq = disable_local();
-    assert!(event_timer_enabled() && CPU_RUNTIME.get().is_none());
-    assert_eq!(crate::cpu::num_cpus(), 1);
-    let Some(clock) = RuntimeClock::setup() else {
+    if !event_timer_enabled() || crate::cpu::num_cpus() != 1 {
         return false;
-    };
-    CPU_RUNTIME.call_once(|| (clock, on_event));
+    }
+    assert!(CPU_RUNTIME.get().is_none());
+    CPU_RUNTIME.call_once(|| (RuntimeClock::setup(), on_event));
     Deadlines::change(&irq, |state| state.tick = None);
     true
 }
