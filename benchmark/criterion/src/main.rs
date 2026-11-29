@@ -6,6 +6,8 @@ mod memory;
 mod network;
 mod process;
 mod replay;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod shared_paths;
 #[cfg(target_os = "linux")]
 mod startup;
 #[cfg(all(target_os = "linux", feature = "storage-tls"))]
@@ -222,6 +224,18 @@ fn run() -> Result<()> {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if entry == "vm/tree-granularity.md" {
                 tree_granularity::register(&mut c)?;
+            } else if entry == "vm/shared-paths.md" {
+                ensure!(
+                    args.criterion_args.is_empty() && args.criterion_output.is_none(),
+                    "the shared-path comparison uses fixed blocks, not Criterion baselines"
+                );
+                shared_paths::measure()?;
+            } else if entry == "vm/guest-kernels.md" {
+                ensure!(
+                    args.criterion_args.is_empty() && args.criterion_output.is_none(),
+                    "the guest-kernel comparison uses fixed blocks, not Criterion baselines"
+                );
+                vm_guest::publication::measure()?;
             } else {
                 vm_guest::register(&mut c, entry == "vm/startup.md")?;
             }

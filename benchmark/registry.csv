@@ -66,3 +66,5 @@ B-NATIVE-DOCKER-ENG,engineering A/B,storage/native_runtime.json,criterion-rust,c
 B-VM-GUEST-ENG,engineering A/B,vm/guest.md,criterion-rust,criterion/src/vm_guest.rs
 B-VM-GUEST-ENG,engineering A/B,vm/tree-granularity.md,criterion-rust,criterion/src/tree_granularity.rs
 B-VM-STARTUP-ENG,engineering A/B,vm/startup.md,criterion-rust,criterion/src/vm_guest.rs
+B-GUEST-KERNEL,user-facing,vm/guest-kernels.md,criterion-rust,criterion/src/vm_guest/publication.rs
+B-FS-ENG,engineering A/B,vm/shared-paths.md,criterion-rust,criterion/src/shared_paths.rs

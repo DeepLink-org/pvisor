@@ -35,6 +35,7 @@ Docker 的存储驱动按主题记录：历史工具环境与当前镜像实验�
 | 问题 | 实测水位（采样口径见各专题） |
 |---|---|
 | [Startup](startup.md) | 2026-10-11 复测：VM 130.71 ms；Firecracker MMIO 287.13 ms；QEMU microvm 260.10 ms；QEMU 663.25 ms |
+| [Rust native guest kernel](guest-kernels.md) | 为什么做第二套内核、现在什么任务可以试用，以及与 Linux 固件和 Firecracker 的同机性能对照 |
 | [Repair completion](agent-tasks.md) | staged 0.64 s; Docker 0.81 s; VM 3.25 s; QEMU microvm 1.40 s |
 | [分层文件系统任务](filesystem.md#complete-task) | 2026-10-25，N=3，三轮发布：pVisor VM 11.675 s; pVisor VM + writeback 6.171 s; Docker 1.637 s; Firecracker (stock kernel) 5.074 s; QEMU q35 3.170 s; QEMU microvm 3.433 s |
 | [Review workflow](supervision-cost.md) | 10,000 files: stage 141 ms; Git 248 ms; reflink 343 ms |

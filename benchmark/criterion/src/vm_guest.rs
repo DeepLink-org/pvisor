@@ -21,6 +21,7 @@ use std::{
 };
 
 mod handoff;
+pub(crate) mod publication;
 
 struct Subjects {
     vm: PathBuf,
@@ -28,6 +29,33 @@ struct Subjects {
     guest: PathBuf,
     fc: PathBuf,
     kernel: PathBuf,
+}
+
+impl Subjects {
+    fn prepared(guest: PathBuf) -> Result<Self> {
+        Ok(Self {
+            vm: required("PVISOR_BENCH_BINARY")?,
+            firmware: required("PVISOR_BENCH_LINUX_FW")?,
+            guest,
+            fc: required("PVISOR_BENCH_FIRECRACKER")?,
+            kernel: required("PVISOR_BENCH_FC_KERNEL")?,
+        })
+    }
+
+    fn prepare_template(&self, batch: &Path) -> Result<()> {
+        let template = batch.join("template.ext4");
+        let seed = tempfile::tempdir_in(batch)?;
+        let root = seed.path().join("root");
+        rootfs(&root, &self.guest)?;
+        fs::File::create_new(&template)?.set_len(32 << 20)?;
+        checked(
+            Command::new("mke2fs")
+                .args(["-q", "-F", "-t", "ext4", "-d"])
+                .arg(root)
+                .arg(template),
+        )?;
+        Ok(())
+    }
 }
 
 fn rootfs(root: &Path, guest: &Path) -> Result<()> {
@@ -207,18 +235,8 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
 
 pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
     let batch = output()?;
-    let subjects = Subjects {
-        vm: required("PVISOR_BENCH_BINARY")?,
-        firmware: required("PVISOR_BENCH_LINUX_FW")?,
-        guest: required("PVISOR_BENCH_GUEST")?,
-        fc: required("PVISOR_BENCH_FIRECRACKER")?,
-        kernel: required("PVISOR_BENCH_FC_KERNEL")?,
-    };
-    let backing_fs = checked(Command::new("stat").args(["-f", "-c", "%T"]).arg(&batch))?;
-    ensure!(
-        matches!(backing_fs.trim(), "ext2/ext3" | "btrfs" | "xfs"),
-        "use disk-backed ext4, btrfs or XFS for --output, got {backing_fs}"
-    );
+    let subjects = Subjects::prepared(required("PVISOR_BENCH_GUEST")?)?;
+    let backing_fs = backing_fs(&batch)?;
     let status = fs::read_to_string("/proc/self/status")?;
     save(
         batch.join("manifest.json"),
@@ -226,7 +244,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
             "benchmark":if startup {"B-VM-STARTUP-ENG"} else {"B-VM-GUEST-ENG"},
             "vcpus":if startup {json!(4)} else {json!(vm_matrix::GUEST_VCPU_COUNTS)},
             "memory_mib":256,
-            "backing_fs":backing_fs.trim(),"host":checked(Command::new("uname").arg("-a"))?.trim(),
+            "backing_fs":backing_fs,"host":checked(Command::new("uname").arg("-a"))?.trim(),
             "affinity":status.lines().find(|s| s.starts_with("Cpus_allowed_list:")),
             "harness_sha256":sha(&std::env::current_exe()?)?,
             "vm_sha256":sha(&subjects.vm)?,"firmware_sha256":sha(&subjects.firmware)?,
@@ -244,17 +262,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
     )?;
     fs::write(batch.join("vm_guest.rs"), include_str!("vm_guest.rs"))?;
     fs::write(batch.join("vm_matrix.rs"), include_str!("vm_matrix.rs"))?;
-    let template = batch.join("template.ext4");
-    let seed = tempfile::tempdir_in(&batch)?;
-    let root = seed.path().join("root");
-    rootfs(&root, &subjects.guest)?;
-    fs::File::create_new(&template)?.set_len(32 << 20)?;
-    checked(
-        Command::new("mke2fs")
-            .args(["-q", "-F", "-t", "ext4", "-d"])
-            .arg(root)
-            .arg(&template),
-    )?;
+    subjects.prepare_template(&batch)?;
 
     let mut group = c.benchmark_group(if startup {
         vm_matrix::STARTUP_GROUP
@@ -301,6 +309,16 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
         crate::startup::startup_hits(&mut group, &batch)?;
     }
     Ok(())
+}
+
+fn backing_fs(batch: &Path) -> Result<String> {
+    let filesystem = checked(Command::new("stat").args(["-f", "-c", "%T"]).arg(batch))?;
+    let filesystem = filesystem.trim();
+    ensure!(
+        matches!(filesystem, "ext2/ext3" | "btrfs" | "xfs"),
+        "use disk-backed ext4, btrfs or XFS for --output, got {filesystem}"
+    );
+    Ok(filesystem.to_owned())
 }
 
 #[cfg(test)]

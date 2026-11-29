@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.get(3).and_then(|arg| arg.to_str()) {
         Some("rust-lower-data") => return data_workspace(&args, false),
         Some("rust-mixed-data") => return data_workspace(&args, true),
+        Some("rust-workspace-ab") => return data_workspace(&args, false),
         _ => (),
     }
     if !(3..=5).contains(&args.len()) {
@@ -417,6 +418,18 @@ fn data_workspace(
 
     let root = PathBuf::from(&args[0]).canonicalize()?;
     let fixture = PathBuf::from(args.get(4).ok_or("missing stage fixture")?).canonicalize()?;
+    let comparison = if args[3] == "rust-workspace-ab" {
+        let arm = args
+            .get(5)
+            .and_then(|arg| arg.to_str())
+            .ok_or("missing workspace arm")?;
+        if !matches!(arm, "live" | "exclusive" | "stage") {
+            return Err("expected live, exclusive, or stage".into());
+        }
+        Some(arm)
+    } else {
+        None
+    };
     if args[1] != "-"
         || root.parent().is_none()
         || root.starts_with(&fixture)
@@ -436,7 +449,7 @@ fn data_workspace(
     stage::begin(&journal, StageDurability::Checkpoint)?;
     let lower = fixture.join("lower").canonicalize()?;
     let target = fixture.join("target").canonicalize()?;
-    let mut vm = VmBuilder::new(2, 256)?;
+    let mut vm = VmBuilder::new(if comparison.is_some() { 4 } else { 2 }, 256)?;
     let mut workspace = OverlayConfig {
         lower_dirs: vec![lower.clone()],
         lower_mutability: vec![LayerMutability::Immutable],
@@ -458,7 +471,7 @@ fn data_workspace(
         workspace
             .lower_mutability
             .insert(0, LayerMutability::Mutable);
-        workspace.lower_dirs.push(target);
+        workspace.lower_dirs.push(target.clone());
         workspace.lower_mutability.push(LayerMutability::Mutable);
         workspace.baseline_lower = None;
     } else {
@@ -481,7 +494,13 @@ fn data_workspace(
             0,
         )?;
     }
-    vm.overlay("workspace", workspace, 0)?;
+    match comparison {
+        Some("live") => vm.filesystem("workspace", &target, 0)?,
+        Some("exclusive") => {
+            vm.filesystem_with_metadata_ttl("workspace", &target, 0, Duration::from_secs(1))?
+        }
+        _ => vm.overlay("workspace", workspace, 0)?,
+    }
     vm.task_stdio(0, 1, 2)?;
     vm.virtual_file(
         "/dev/root",
@@ -491,7 +510,7 @@ fn data_workspace(
         false,
     )?;
     let mut argv = vec!["/probe".to_owned()];
-    for arg in &args[5..] {
+    for arg in &args[5 + usize::from(comparison.is_some())..] {
         argv.push(arg.to_str().ok_or("non-UTF-8 guest argument")?.to_owned());
     }
     let config = pvisor_guest::api::GuestConfig {

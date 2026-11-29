@@ -51,6 +51,16 @@
     },
     {
       "locale": "zh",
+      "page": "benchmarks/guest-kernels.md",
+      "benchmark_ids": [
+        "B-GUEST-KERNEL"
+      ],
+      "role": "user-facing",
+      "tables": [],
+      "source_csv": []
+    },
+    {
+      "locale": "zh",
       "page": "benchmarks/index.md",
       "benchmark_ids": [
         "B-OVERVIEW"
@@ -314,6 +324,16 @@
         "../../../overrides/assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-ready.csv",
         "../../../overrides/assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-failures.csv"
       ]
+    },
+    {
+      "locale": "en",
+      "page": "benchmarks/guest-kernels.md",
+      "benchmark_ids": [
+        "B-GUEST-KERNEL"
+      ],
+      "role": "user-facing",
+      "tables": [],
+      "source_csv": []
     },
     {
       "locale": "en",

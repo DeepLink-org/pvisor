@@ -105,6 +105,7 @@ nav = [
     { "性能测试" = [
       { "基准概览" = "benchmarks/index.md" },
       { "启动延迟" = "benchmarks/startup.md" },
+      { "Rust native guest kernel" = "benchmarks/guest-kernels.md" },
       { "惰性镜像" = "benchmarks/lazy-image-startup.md" },
       { "内存优化" = "benchmarks/vm-memory/index.md" },
       { "文件系统" = "benchmarks/filesystem.md" },

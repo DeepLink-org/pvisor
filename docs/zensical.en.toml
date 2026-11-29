@@ -105,6 +105,7 @@ nav = [
     { "Performance tests" = [
       { "Overview" = "benchmarks/index.md" },
       { "Startup latency" = "benchmarks/startup.md" },
+      { "Rust native guest kernel" = "benchmarks/guest-kernels.md" },
       { "Lazy image" = "benchmarks/lazy-image-startup.md" },
       { "Memory optimization" = "benchmarks/vm-memory/index.md" },
       { "Filesystem" = "benchmarks/filesystem.md" },
