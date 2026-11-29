@@ -122,7 +122,13 @@ pub(super) fn seek_table(bytes: &[u8]) -> anyhow::Result<(&[u8], &[[u8; 8]])> {
 
 #[derive(Default)]
 pub(super) struct Writer {
-    pub bytes: Vec<u8>,
+    bytes: Vec<u8>,
+    layout: FrameLayout,
+}
+
+#[derive(Default)]
+pub(super) struct FrameLayout {
+    encoded: usize,
     sizes: Vec<(u32, u32)>,
 }
 
@@ -134,6 +140,23 @@ impl Writer {
 
     pub(super) fn append(
         &mut self,
+        reference: FrameRef,
+        encoded: &[u8],
+    ) -> anyhow::Result<FrameRef> {
+        let reference = self.layout.append(reference, encoded)?;
+        self.bytes.extend_from_slice(encoded);
+        Ok(reference)
+    }
+
+    pub fn finish(mut self) -> anyhow::Result<Vec<u8>> {
+        self.layout.append_seek_table(&mut self.bytes)?;
+        Ok(self.bytes)
+    }
+}
+
+impl FrameLayout {
+    pub(super) fn append(
+        &mut self,
         mut reference: FrameRef,
         encoded: &[u8],
     ) -> anyhow::Result<FrameRef> {
@@ -141,36 +164,32 @@ impl Writer {
             encoded.len() == reference.encoded as usize && digest(encoded) == reference.digest,
             "staged frame digest mismatch"
         );
-        reference.offset = self.bytes.len() as u64;
-        self.bytes.extend_from_slice(encoded);
-        self.sizes.push((reference.encoded, reference.decoded));
+        let end = self.encoded + encoded.len();
         ensure!(
-            self.bytes.len() + seek_table_bytes(self.sizes.len()) <= MAX_OBJECT,
+            end + seek_table_bytes(self.sizes.len() + 1) <= MAX_OBJECT,
             "frame object exceeds limit"
         );
+        reference.offset = self.encoded as u64;
+        self.encoded = end;
+        self.sizes.push((reference.encoded, reference.decoded));
         Ok(reference)
     }
 
-    pub fn finish(mut self) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn append_seek_table(self, bytes: &mut Vec<u8>) -> anyhow::Result<usize> {
+        let total = self.encoded + seek_table_bytes(self.sizes.len());
+        ensure!(total <= MAX_OBJECT, "seekable object exceeds limit");
         // Standard seekable zstd: independent frames and a final skippable
         // seek table. Cryptographic authentication lives in parent references.
-        self.bytes
-            .extend_from_slice(&SEEK_TABLE_MAGIC.to_le_bytes());
-        self.bytes
-            .extend_from_slice(&(self.sizes.len() as u32 * 8 + 9).to_le_bytes());
+        bytes.extend_from_slice(&SEEK_TABLE_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&(self.sizes.len() as u32 * 8 + 9).to_le_bytes());
         for (encoded, decoded) in &self.sizes {
-            self.bytes.extend_from_slice(&encoded.to_le_bytes());
-            self.bytes.extend_from_slice(&decoded.to_le_bytes());
+            bytes.extend_from_slice(&encoded.to_le_bytes());
+            bytes.extend_from_slice(&decoded.to_le_bytes());
         }
-        self.bytes
-            .extend_from_slice(&(self.sizes.len() as u32).to_le_bytes());
-        self.bytes.push(0); // no non-cryptographic per-frame checksum
-        self.bytes.extend_from_slice(&SEEKABLE_MAGIC.to_le_bytes());
-        ensure!(
-            self.bytes.len() <= MAX_OBJECT,
-            "seekable object exceeds limit"
-        );
-        Ok(self.bytes)
+        bytes.extend_from_slice(&(self.sizes.len() as u32).to_le_bytes());
+        bytes.push(0); // no non-cryptographic per-frame checksum
+        bytes.extend_from_slice(&SEEKABLE_MAGIC.to_le_bytes());
+        Ok(total)
     }
 }
 

@@ -6,6 +6,7 @@ use super::content::{
 use super::frames::{self, Digest, FrameRef};
 use super::*;
 use bincode::{Decode, Encode};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, btree_map::Entry};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -362,24 +363,41 @@ impl Planner {
         if tail.frames.is_empty() {
             return Ok(());
         }
-        let mut writer = frames::Writer::default();
-        if self.recipes {
-            writer
-                .bytes
-                .reserve_exact(tail.encoded + frames::seek_table_bytes(tail.frames.len()));
-        }
+        let mut object_hash = self.recipes.then(Sha256::new);
+        let mut layout = frames::FrameLayout::default();
+        let mut bytes = Vec::new();
         let recipe_frames = self
             .recipes
             .then(|| tail.frames.iter().map(|frame| frame.data).collect());
         let mut refs = Vec::with_capacity(tail.frames.len());
+        let mut encoded = Vec::new();
         for frame in tail.frames {
-            let encoded = self.source.frames.spool.read(frame.data)?;
-            refs.push((writer.append(frame.reference, &encoded)?, frame.placement));
+            encoded.resize(frame.data.length, 0);
+            self.source
+                .frames
+                .spool
+                .read_into(frame.data, &mut encoded)?;
+            let reference = layout.append(frame.reference, &encoded)?;
+            if let Some(hash) = &mut object_hash {
+                hash.update(&encoded);
+            } else {
+                bytes.extend_from_slice(&encoded);
+            }
+            refs.push((reference, frame.placement));
         }
-        let bytes = writer.finish()?;
+        // Recipe publication needs the complete digest here, but can replay
+        // the authenticated frame ranges later when the upload worker runs.
+        let size = layout.append_seek_table(&mut bytes)?;
+        let digest = match object_hash {
+            Some(mut hash) => {
+                hash.update(&bytes);
+                hash.finalize().into()
+            }
+            None => frames::digest(&bytes),
+        };
         let blob = Blob {
-            digest: frames::digest(&bytes),
-            bytes: bytes.len() as u64,
+            digest,
+            bytes: size as u64,
         };
         let key = blob.key();
         if !self.output.uploads.contains_key(&key) {
@@ -387,7 +405,7 @@ impl Planner {
                 Upload::Recipe {
                     blob: blob.clone(),
                     frames,
-                    seek_table: bytes[tail.encoded..].to_vec(),
+                    seek_table: bytes,
                 }
             } else {
                 let path = self
@@ -825,6 +843,56 @@ mod tests {
             }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recipe_planning_preserves_pack_bytes_and_rejects_a_changed_frame() {
+    let plan = |recipes, corrupt| -> anyhow::Result<_> {
+        let staging = tempfile::tempdir()?;
+        fs::create_dir(staging.path().join("blobs"))?;
+        let mut planner = Planner {
+            staging: staging.path().into(),
+            source: SourceChunks::open(staging.path(), false)?,
+            target: MAX_OBJECT,
+            output: Plan::default(),
+            recipes,
+        };
+        let mut tail = Tail::default();
+        let mut chunks = Vec::new();
+        for bytes in [
+            b"abc".as_slice(),
+            b"longer frame".as_slice(),
+            b"abc".as_slice(),
+        ] {
+            let size = bytes.len() as u32;
+            let placement = Placement::Large(frames::digest(bytes), size);
+            let pending = planner.stage(vec![0, size], bytes.to_vec(), placement)?;
+            tail.append(pending, &mut planner, Some(&mut chunks))?;
+        }
+        if corrupt {
+            let span = tail.frames.first().unwrap().data;
+            planner
+                .source
+                .frames
+                .spool
+                .file
+                .write_all_at(&[0], span.offset)?;
+        }
+        planner.seal(tail, Some(&mut chunks))?;
+        let (key, upload) = planner.output.uploads.into_iter().next().unwrap();
+        let bytes = upload.read(Some(&planner.source.frames.spool))?;
+        let refs = chunks
+            .into_iter()
+            .map(|chunk| chunk.frame)
+            .collect::<Vec<_>>();
+        Ok((key, bytes, refs))
+    };
+    assert_eq!(plan(true, false).unwrap(), plan(false, false).unwrap());
+    assert_eq!(
+        plan(true, true).unwrap_err().to_string(),
+        "staged frame digest mismatch"
+    );
 }
 
 #[cfg(test)]
