@@ -136,6 +136,7 @@ impl ForkState {
                     root: owner.root().to_owned(),
                     _owner: Some(owner),
                     _import_lease: None,
+                    native_lower_immutable: false,
                 })
             }
             ForkLower::Extracted { root } => {

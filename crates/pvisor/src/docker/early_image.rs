@@ -114,6 +114,68 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn import_id(image: &Image) -> anyhow::Result<Option<&str>> {
+    image
+        .cache
+        .handle
+        .strip_prefix(PREFIX)
+        .map(|id| {
+            ensure!(valid_id(id), "invalid cold import binding");
+            ensure!(
+                image.cache.repository.is_none() && image.cache.mirrors.is_empty(),
+                "foreign cold import"
+            );
+            Ok(id)
+        })
+        .transpose()
+}
+
+fn read_publication(dir: &Path, image: &Image) -> anyhow::Result<Option<CachedImage>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("published.json"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 512,
+        "invalid cold import publication receipt"
+    );
+    let handle: String = serde_json::from_reader(file.take(512))?;
+    ensure!(
+        handle.starts_with("pvisor-image-pack:v1:"),
+        "invalid cold import publication handle"
+    );
+    Ok(Some(CachedImage {
+        handle,
+        ..image.cache.clone()
+    }))
+}
+
+// The catalog lock fences publication, promotion and pool maintenance.
+pub(super) fn published_cache(store: &Store, image: &Image) -> anyhow::Result<Option<CachedImage>> {
+    match import_id(image)? {
+        Some(id) => read_publication(&imports(store).join(id), image),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn promote_next_generation(
+    store: &Store,
+    instance: &mut Instance,
+) -> anyhow::Result<()> {
+    if instance.started_ms != 0
+        && let Some(cache) = published_cache(store, &instance.image)?
+    {
+        instance.image.cache = cache;
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Binding {
     digest: String,
@@ -129,16 +191,7 @@ struct Binding {
 }
 
 pub(super) fn open(store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
-    let id = image
-        .cache
-        .handle
-        .strip_prefix(PREFIX)
-        .filter(|id| valid_id(id))
-        .context("invalid cold import binding")?;
-    ensure!(
-        image.cache.repository.is_none() && image.cache.mirrors.is_empty(),
-        "foreign cold import"
-    );
+    let id = import_id(image)?.context("invalid cold import binding")?;
     let dir = imports(store).join(id);
     ensure!(dir.canonicalize()? == dir, "cold import owner changed");
     let lease = File::open(&dir)?;
@@ -157,12 +210,8 @@ pub(super) fn open(store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
         );
         // The extracted files are only verified for this boot. Reopen the
         // exact durable revision after a host restart, even if the tag moved.
-        let handle: String = serde_json::from_reader(
-            File::open(dir.join("published.json"))
-                .context("cold image publication did not finish before reboot or view loss")?,
-        )?;
-        let mut cached = image.cache.clone();
-        cached.handle = handle;
+        let cached = read_publication(&dir, image)?
+            .context("cold image publication did not finish before reboot or view loss")?;
         store.open_cached(&cached, &image.digest, &image.platform)
     };
     if binding.boot != fs::read_to_string("/proc/sys/kernel/random/boot_id")? {
@@ -187,6 +236,7 @@ pub(super) fn open(store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
         root,
         _owner: None,
         _import_lease: Some(lease),
+        native_lower_immutable: !binding.prefix_view,
     })
 }
 
@@ -256,7 +306,7 @@ fn prepare(
     )?;
     write_error?;
     if prepared.cached.is_some() {
-        return Ok((store.publish_pull(prepared)?, None));
+        return Ok((store.publish_pull(prepared, None)?, None));
     }
     if !crate::image::cache::supports_extracted_run(
         &prepared.source,
@@ -267,7 +317,7 @@ fn prepare(
             !ephemeral,
             "image is ineligible for an ephemeral run from its extracted root"
         );
-        return Ok((store.publish_pull(prepared)?, None));
+        return Ok((store.publish_pull(prepared, None)?, None));
     }
     store
         .images
@@ -339,13 +389,8 @@ pub(super) fn worker(store: &Store) -> anyhow::Result<()> {
             let Some(prepared) = publication else {
                 return Ok(());
             };
-            let result = store.publish_pull(prepared);
-            if let Ok(published) = &result {
-                crate::util::write_private_json(
-                    &dir.join("published.json"),
-                    &published.cache.handle,
-                )?;
-            } else if let Err(e) = &result {
+            let result = store.publish_pull(prepared, Some(&dir.join("published.json")));
+            if let Err(e) = &result {
                 crate::util::write_private_json(
                     &dir.join("publication-error.json"),
                     &format!("{e:#}"),
@@ -495,7 +540,11 @@ mod tests {
         let path = dir.join("binding.json");
         crate::util::write_private_json(&path, &binding).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("ephemeral"));
-        assert!(open(&store, &image).is_ok());
+        assert!(open(&store, &image).unwrap().native_lower_immutable);
+        binding.prefix_view = true;
+        crate::util::write_private_json(&path, &binding).unwrap();
+        assert!(!open(&store, &image).unwrap().native_lower_immutable);
+        binding.prefix_view = false;
         binding.boot = "previous boot".into();
         crate::util::write_private_json(&path, &binding).unwrap();
         assert!(
