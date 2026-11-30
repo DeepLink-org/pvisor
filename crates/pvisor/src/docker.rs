@@ -1561,6 +1561,8 @@ impl Store {
         let ready = self
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
+        #[cfg(target_os = "linux")]
+        let mut watch = ready.parent().and_then(readiness::ReadyWatch::new);
         loop {
             // Completion is committed before exited state or automatic removal.
             // Capture state first so a fast completion between the observations
@@ -1618,11 +1620,17 @@ impl Store {
                 Instant::now() < deadline,
                 "container startup timed out; inspect logs before retrying"
             );
-            std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            );
+            let interval = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20));
+            #[cfg(target_os = "linux")]
+            if let Some(active) = &mut watch {
+                if active.wait(&ready, interval).is_err() {
+                    watch = None;
+                }
+                continue;
+            }
+            std::thread::sleep(interval);
         }
     }
     fn diagnostic(&self, instance: &Instance) -> anyhow::Result<File> {
