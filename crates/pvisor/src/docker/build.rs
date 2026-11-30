@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 mod cache;
+mod child_lease;
 mod dockerfile;
 mod filesystem;
+mod workspace;
 pub(super) fn export_filesystem(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
     filesystem::export(core, output)
 }
@@ -113,11 +115,11 @@ pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
             "unknown target stage {target}"
         );
     }
-    let builds = store.root.join("builds");
-    private_directory(&builds)?;
-    let work = tempfile::Builder::new()
-        .prefix("build-")
-        .tempdir_in(&builds)?;
+    // Prune may reclaim managed workspaces as soon as it owns the exclusive
+    // lease. Hold ours from before creation through cleanup and publication.
+    let cache = cache::Cache::open(store)?;
+    let lease = cache.lease(false)?;
+    let work = workspace::create(store)?;
     let snapshot = work.path().join("context");
     let specific = PathBuf::from(format!("{}.dockerignore", options.file.display()));
     let ignore_file = if specific.is_file() {
@@ -132,10 +134,6 @@ pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
     };
     filesystem::snapshot(&context, &snapshot, &filesystem::Ignore::new(&ignore)?)?;
     let private = Store::open(work.path().join("store"))?;
-    // Hold a shared lease until publication: prune cannot remove a live build's
-    // checkpoints. Per-key locks serialize identical RUNs across builders.
-    let cache = cache::Cache::open(store)?;
-    let _lease = cache.lease(false)?;
     let mut chain = String::new();
     let mut stages: Vec<(String, Built)> = Vec::new();
     let mut current: Option<Stage> = None;
@@ -276,7 +274,7 @@ pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
                         a.push(instruction.value.clone());
                         a
                     };
-                    stage.run(argv, &env, options)?;
+                    stage.run(argv, &env, options, &lease)?;
                     let name = stage.name.clone();
                     let cmd_set = stage.cmd_set;
                     let built = current.take().unwrap().finish(work.path(), args.clone())?;
@@ -580,7 +578,14 @@ fn open_build_image(store: &Store, image: &BuildImage) -> anyhow::Result<ImageRo
     }
 }
 
-pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow::Result<()> {
+pub(super) fn run_internal(
+    private: &Path,
+    id: &str,
+    generation: &str,
+    descriptor: &std::ffi::OsStr,
+) -> anyhow::Result<()> {
+    let _lease = child_lease::receive(private, descriptor)?;
+    let store = Store::open(private.to_owned())?;
     ensure!(
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid build instance ID"
@@ -592,8 +597,8 @@ pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow:
         instance.schema == 1 && instance.id == id && instance.generation == generation,
         "stale build instance"
     );
-    let lower = open_build_image(store, &instance.image)?;
-    super::run_vm(store, instance, lower)
+    let lower = open_build_image(&store, &instance.image)?;
+    super::run_vm(&store, instance, lower)
 }
 
 #[derive(Clone)]
@@ -791,6 +796,7 @@ impl Stage {
         argv: Vec<String>,
         env: &BTreeMap<String, String>,
         options: &BuildOptions,
+        lease: &File,
     ) -> anyhow::Result<()> {
         self.checkpoint = None;
         ensure!(!argv.is_empty(), "RUN has no command");
@@ -815,7 +821,7 @@ impl Stage {
                 .stderr(Stdio::inherit());
         }
         // No detached owner: closing this frontend's pipe also kills the VMM on SIGKILL.
-        let mut child = ChildGuard(command.spawn()?);
+        let mut child = ChildGuard(child_lease::spawn(command, lease)?);
         let deadline = Instant::now()
             .checked_add(options.timeout)
             .context("RUN timeout is too large")?;

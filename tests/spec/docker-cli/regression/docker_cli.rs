@@ -1310,11 +1310,19 @@ fn docker_build_native_vm_multistep_roundtrip_failure_and_timeout() {
             .id,
         old
     );
-    assert_eq!(fs::read_dir(native.home.join("builds")).unwrap().count(), 0);
     assert_eq!(
-        fs::read_dir(native.home.join("instances")).unwrap().count(),
+        fs::read_dir(native.home.join("builds/workspaces-v1"))
+            .unwrap()
+            .count(),
         0
     );
+    for entry in fs::read_dir(native.home.join("instances")).unwrap() {
+        let entry = entry.unwrap();
+        // A completed --rm can leave the empty retirement directory.
+        assert_eq!(entry.file_name(), ".retired");
+        assert!(entry.file_type().unwrap().is_dir());
+        assert!(fs::read_dir(entry.path()).unwrap().next().is_none());
+    }
 }
 
 #[test]
@@ -1350,7 +1358,7 @@ fn docker_build_frontend_death_terminates_its_vm() {
                 let pid: i32 = fields.next()?.parse().ok()?;
                 let parent: u32 = fields.next()?.parse().ok()?;
                 (parent == frontend.id()
-                    && line.contains("--pvisor-internal-docker-vm")
+                    && fields.any(|arg| arg == "--pvisor-internal-docker-build-vm")
                     && line.contains(native.home.to_str().unwrap()))
                 .then_some(pid)
             });
@@ -1367,6 +1375,12 @@ fn docker_build_frontend_death_terminates_its_vm() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    let managed = native.home.join("builds/workspaces-v1");
+    let workspaces = fs::read_dir(&managed)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(workspaces.len(), 1, "expected one active build workspace");
     // Allow the self-exec VM to install its lifetime reader, then simulate SIGKILL.
     std::thread::sleep(std::time::Duration::from_millis(500));
     frontend.kill().unwrap();
@@ -1387,6 +1401,12 @@ fn docker_build_frontend_death_terminates_its_vm() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    assert!(workspaces[0].is_dir(), "abandoned workspace disappeared");
+    native.call(&["builder", "prune", "--all", "--force"], None, 0);
+    assert!(
+        !workspaces[0].exists(),
+        "prune left the abandoned workspace"
+    );
     assert!(
         pvisor::docker::Store::open(native.home.clone())
             .unwrap()

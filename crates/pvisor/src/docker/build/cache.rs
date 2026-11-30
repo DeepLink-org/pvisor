@@ -274,39 +274,44 @@ pub struct PruneOptions {
 pub struct PruneReport {
     /// Removed RUN checkpoint records.
     pub records: usize,
-    /// Sum of removed regular-file lengths; hardlinks may delay physical freeing.
+    /// Removed abandoned build workspaces.
+    pub workspaces: usize,
+    /// Logical length of removed entries. Sparse files and hardlinks can make
+    /// the change in allocated disk space smaller.
     pub bytes: u64,
 }
 
-/// Reclaim local RUN checkpoints, waiting for active builds to finish first.
+pub(super) fn tree_size(path: &Path) -> anyhow::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut bytes = 0;
+        for child in fs::read_dir(path)? {
+            bytes += tree_size(&child?.path())?;
+        }
+        Ok(bytes)
+    } else {
+        Ok(meta.len())
+    }
+}
+
+/// Reclaim abandoned workspaces and local RUN checkpoints after live builds finish.
 ///
-/// Takes an exclusive build-cache lease and never touches images, containers,
-/// volumes or temporary build workspaces. Default protects checkpoints whose
-/// configuration IDs are still published. I/O failure returns an error; records
-/// already removed stay removed. Abandoned atomic-write staging is also reclaimed.
+/// Retention and age limits apply to reusable checkpoints. Default protects
+/// published checkpoint configurations. An I/O failure permits a later prune
+/// to continue with the remaining data.
 pub fn prune(store: &Store, options: &PruneOptions) -> anyhow::Result<PruneReport> {
     let cache = Cache::open(store)?;
     let _lease = cache.lease(true)?;
+    let mut report = PruneReport::default();
+    workspace::prune(store, &mut report)?;
     let _catalog = store.lock()?;
     let published: BTreeSet<_> = store.catalog()?.values().map(|i| i.id.clone()).collect();
-    fn size(path: &Path) -> anyhow::Result<u64> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            let mut bytes = 0;
-            for child in fs::read_dir(path)? {
-                bytes += size(&child?.path())?;
-            }
-            Ok(bytes)
-        } else {
-            Ok(meta.len())
-        }
-    }
     let mut total = 0;
     let mut candidates = Vec::new();
     let now = crate::unix_now_ms();
     for entry in fs::read_dir(cache.root.join("entries"))? {
         let path = entry?.path();
-        let bytes = size(&path)?;
+        let bytes = tree_size(&path)?;
         total += bytes;
         let used = fs::read_to_string(path.join("last-used"))
             .ok()
@@ -325,7 +330,6 @@ pub fn prune(store: &Store, options: &PruneOptions) -> anyhow::Result<PruneRepor
         }
     }
     candidates.sort();
-    let mut report = PruneReport::default();
     for (_, path, bytes) in candidates {
         if options.keep_storage.is_some_and(|keep| total <= keep) {
             break;

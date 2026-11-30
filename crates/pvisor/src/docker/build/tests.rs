@@ -353,8 +353,10 @@ fn scratch_multistage_build_exports_oci_and_publishes_local_launch_defaults() {
         .collect::<Vec<_>>();
     assert!(names.contains(&PathBuf::from("oci-layout")));
     assert!(!names.iter().any(|p| p.starts_with("rootfs")));
+    let builds = store.root.join("builds");
+    assert_eq!(fs::read_dir(&builds).unwrap().count(), 1);
     assert!(
-        fs::read_dir(store.root.join("builds"))
+        fs::read_dir(builds.join("workspaces-v1"))
             .unwrap()
             .next()
             .is_none()
@@ -383,8 +385,10 @@ fn failed_build_keeps_existing_tag_and_context_ignore_is_enforced() {
             .contains("COPY")
     );
     assert_eq!(store.images().unwrap()[0].id, first.id);
+    let builds = store.root.join("builds");
+    assert_eq!(fs::read_dir(&builds).unwrap().count(), 1);
     assert!(
-        fs::read_dir(store.root.join("builds"))
+        fs::read_dir(builds.join("workspaces-v1"))
             .unwrap()
             .next()
             .is_none()
@@ -683,4 +687,42 @@ fn copied_symlink_exports_guest_root_without_mutating_host_target() {
         assert!(filesystem::set_identity(&link, 123, 456, 0o777).is_err());
         assert_eq!(filesystem::identity(&link, &metadata).unwrap().0, 0);
     }
+}
+
+#[test]
+fn prune_reclaims_only_managed_build_workspaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("store")).unwrap();
+    let legacy = store.root.join("builds/build-legacy");
+    private_directory(&legacy).unwrap();
+    let keep = tmp.path().join("linked-file");
+    fs::write(&keep, b"kept").unwrap();
+    fs::set_permissions(&keep, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let work = workspace::create(&store).unwrap().keep();
+    let nested = work.join("context");
+    fs::create_dir(&nested).unwrap();
+    fs::hard_link(&keep, nested.join("file")).unwrap();
+    std::os::unix::fs::symlink(&legacy, nested.join("legacy-link")).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let opts = PruneOptions {
+        keep_storage: Some(u64::MAX),
+        ..PruneOptions::default()
+    };
+    let report = prune(&store, &opts).unwrap();
+    assert_eq!(report.workspaces, 1);
+    assert_eq!(report.records, 0);
+    assert_eq!(
+        report.bytes,
+        4 + legacy.as_os_str().as_encoded_bytes().len() as u64
+    );
+    assert!(!work.exists());
+    assert!(legacy.is_dir());
+    assert_eq!(fs::read(&keep).unwrap(), b"kept");
+    assert_eq!(
+        fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(prune(&store, &opts).unwrap().workspaces, 0);
 }

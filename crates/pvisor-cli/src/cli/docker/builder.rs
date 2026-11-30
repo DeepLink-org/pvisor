@@ -100,6 +100,9 @@ pub(super) fn run(args: BuilderArgs) -> anyhow::Result<i32> {
             keep_storage,
         },
     )?;
+    if report.workspaces > 0 {
+        println!("Deleted abandoned build workspaces: {}", report.workspaces);
+    }
     println!(
         "Deleted build cache records: {}\nTotal reclaimed space: {}B",
         report.records, report.bytes

@@ -591,7 +591,10 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.recursive(true).mode(0o700).create(path)?;
     }
-    let meta = fs::symlink_metadata(path)?;
+    verify_private_directory(path, &fs::symlink_metadata(path)?)
+}
+
+fn verify_private_directory(path: &Path, meta: &fs::Metadata) -> anyhow::Result<()> {
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
         "container storage must be an owned private directory: {}",
@@ -2280,16 +2283,18 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
     ) {
         return Ok(false);
     }
-    ensure!(args.len() == 5, "invalid private container invocation");
-    let store = Store::open(PathBuf::from(&args[2]))?;
     if mode == "--pvisor-internal-docker-build-vm" {
+        ensure!(args.len() == 6, "invalid private build invocation");
         build::run_internal(
-            &store,
+            Path::new(&args[2]),
             args[3].to_str().context("invalid ID")?,
             args[4].to_str().context("invalid generation")?,
+            &args[5],
         )?;
         return Ok(true);
     }
+    ensure!(args.len() == 5, "invalid private container invocation");
+    let store = Store::open(PathBuf::from(&args[2]))?;
     let instance = store.resolve(args[3].to_str().context("invalid ID")?)?;
     ensure!(
         instance.generation == args[4].to_str().context("invalid generation")?,

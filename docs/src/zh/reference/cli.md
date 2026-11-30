@@ -219,6 +219,8 @@ STOPSIGNAL。COPY 支持 JSON/glob、数字 --chown 和八进制 --chmod；支�
 前端突然死亡可能留下未发布的暂存目录。OCI 导出必须使用新文件。
 成功的 RUN 会发布本地文件系统和配置检查点。命中缓存时跳过该 RUN 的 VM 启动。
 `--no-cache` 跳过缓存读取，并刷新成功的检查点。使用 `pvisor builder prune` 清理可删除的检查点。
+该命令等待活跃构建结束，也会清理此版本创建的遗留构建工作区。
+检查点保留空间和时间选项仅影响检查点。
 
 这是 Docker build 子集：拒绝远程/stdin 上下文、ADD、ONBUILD、heredoc、RUN mount、
 secret/SSH/cache mount、名称形式 COPY 属主、外部镜像 COPY、扩展变量替换、

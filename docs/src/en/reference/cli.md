@@ -252,7 +252,9 @@ private staging and retain prior tags. Abrupt death can leave unpublished stagin
 OCI output requires a new file. Successful RUN instructions publish local
 filesystem/configuration checkpoints. Cache hits skip VM launch for that RUN.
 `--no-cache` bypasses cache reads and refreshes successful checkpoints. Use
-`pvisor builder prune` to remove eligible checkpoints.
+`pvisor builder prune` to remove eligible checkpoints. It waits for active builds
+and also removes abandoned workspaces created by this version. Checkpoint
+retention and age options apply only to checkpoints.
 
 This is a Docker build subset: remote/stdin contexts, ADD, ONBUILD, heredocs,
 RUN mounts, secrets/SSH/cache mounts, named COPY owners, external-image COPY,

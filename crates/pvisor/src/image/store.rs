@@ -55,11 +55,11 @@ fn remove_work(root: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn remove_import(root: &Path) -> std::io::Result<()> {
-    restore_import_permissions(root)?;
+    make_tree_removable(root)?;
     fs::remove_dir_all(root)
 }
 
-fn restore_import_permissions(root: &Path) -> std::io::Result<()> {
+pub(crate) fn make_tree_removable(root: &Path) -> std::io::Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         if fs::symlink_metadata(&path)?.is_dir() {
