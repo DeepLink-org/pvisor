@@ -634,6 +634,10 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `push`, `image push` | Local image, explicit `--to s3://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`, optional `--images-dir` |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--images-dir` |
 | `rmi` | Multiple references/IDs, `-f` |
+| `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
+| `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
+| `image verify` | `--json`; reads and verifies every reachable content object |
+| `image stats` | `--endpoint ENDPOINT`, `--json`; server counters or local usage |
 | `exec` | `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, command and arguments |
 | `ps` | `-a`, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
 | `start` | Multiple container names/IDs, or `-a/--attach` with exactly one inactive container |

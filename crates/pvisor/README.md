@@ -1636,8 +1636,16 @@ retain the cache contracts.
 Import extraction and intermediate build stages are temporary and are removed
 on ordinary success/failure. Abrupt process death can leave temporary directories.
 Pool data/revisions remain after `rmi` because stopped containers may reference
-them; automatic GC and disk-cache quotas are not implemented. Failed publication
-does not replace existing catalog tags, but can leave unreferenced pool objects.
+them. `pvisor image prune` reclaims unreferenced revisions, HEAD records and
+content objects, abandoned import staging and stale writable projections; it
+protects catalog tags, container-pinned revisions, lease-held active projections and
+the default 24-hour grace window. `--dry-run`, `--all`, `--until` and `--keep-storage` are explicit; a
+keep target never deletes referenced data. `pvisor image df` reports format,
+pool and projection usage, and `pvisor image verify` reads every reachable
+content object and fails on a missing or corrupt root. Background GC is not
+scheduled automatically, and the persistent encoded block cache retains its
+separate lifetime. Failed publication does not replace existing catalog tags,
+but can leave unreferenced pool objects for the next sweep.
 
 Each launch self-executes a detached owner and a separate native VMM. Embedding
 applications using `docker::Store::start` must dispatch
@@ -1827,6 +1835,10 @@ Setting a cache token or read-only override also makes discovery
 explicit; a non-Unicode token is an error rather than an ignored credential.
 TCP endpoints require a literal loopback address and `PVISOR_CACHE_TOKEN` of at
 least 16 bytes; there is no built-in TLS, so remote access uses an SSH tunnel.
+`pvisor image stats --endpoint tcp://127.0.0.1:PORT` returns that server's
+process-local counters: requests, opens with cache hits/misses, prepares, reads,
+metadata reads, bytes, errors and latency. They reset when the server restarts;
+without `--endpoint`, `image stats` reports durable local store usage instead.
 Attachment uses capabilities derived from the validated source, without
 reinterpreting address prefixes. Capability parsing starts no transport workers:
 the Linux runner creates the host-network bridge before constructing its final
