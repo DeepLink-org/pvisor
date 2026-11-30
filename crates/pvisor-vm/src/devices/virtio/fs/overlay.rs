@@ -12792,7 +12792,7 @@ mod tests {
                 assert!(page.complete && !page.records.is_empty());
                 super::super::guest_index::cancel_directory_page(&fs, ctx, &mut page);
             } else {
-                assert_eq!(page.unwrap_err().raw_os_error(), Some(libc::ENOSYS));
+                assert_eq!(page.unwrap_err().raw_os_error(), Some(bindings::LINUX_ENOSYS));
             }
             let entry = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap();
             let receipt = fs
