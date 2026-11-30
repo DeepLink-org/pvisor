@@ -490,14 +490,9 @@ impl DirEntry {
                 visitor.visit("..", parent_inode.ino, parent_inode.typ, *idx)?;
                 *idx += 1;
             }
-            // Read the normal child entries.
-            let start_idx = *idx;
-            for (offset_children, (name, child)) in self
-                .children
-                .idxes_and_items()
-                .skip_while(|(offset, _)| offset + NUM_SPECIAL_ENTRIES < start_idx)
-            {
-                let offset = offset_children + NUM_SPECIAL_ENTRIES;
+            let start_slot = *idx - NUM_SPECIAL_ENTRIES;
+            for (slot, (name, child)) in self.children.idxes_and_items_from(start_slot) {
+                let offset = slot + NUM_SPECIAL_ENTRIES;
                 visitor.visit(name.as_str().unwrap(), child.ino, child.typ, offset)?;
                 *idx = offset + 1;
             }

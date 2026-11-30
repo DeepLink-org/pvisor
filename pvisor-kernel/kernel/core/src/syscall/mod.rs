@@ -318,7 +318,6 @@ macro_rules! dispatch_fn_inner {
 }
 
 macro_rules! impl_syscall_nums_and_dispatch_fn {
-    // $args, $user_ctx, and $dispatcher_name are needed since Rust macro is hygienic
     ( $( $name: ident = $num: literal => $handler: ident $args: tt );* $(;)? ) => {
         // First, define the syscall numbers
         $(
@@ -327,16 +326,20 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
 
         // Then, define the dispatcher function
         pub(crate) fn syscall_dispatch(
-            syscall_number: u64,
-            args: [u64; 6],
             ctx: &crate::context::Context,
             user_ctx: &mut ostd::arch::cpu::context::UserContext,
         ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
+            use $crate::cpu::LinuxAbi;
+
+            let syscall_number = user_ctx.syscall_num() as u64;
+            if ostd::log_enabled!(ostd::log::Level::Info) {
+                log_syscall_entry(syscall_number, ctx);
+            }
             match syscall_number {
                 $(
                     $num => {
-                        $crate::syscall::log_syscall_entry!($name);
-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)
+                        let _args = user_ctx.syscall_args();
+                        $crate::syscall::dispatch_fn_inner!(_args, ctx, user_ctx, $handler $args)
                     }
                 )*
                 _ => {
@@ -348,6 +351,19 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
                 }
             }
         }
+
+        #[cold]
+        #[inline(never)]
+        fn log_syscall_entry(number: u64, ctx: &crate::context::Context) {
+            let name = match number {
+                $($num => stringify!($name),)*
+                _ => return,
+            };
+            ostd::info!(
+                "[pid={}][tid={}][id={}][{}]",
+                ctx.process.pid(), ctx.posix_thread.tid(), number, name
+            );
+        }
     }
 }
 
@@ -355,11 +371,6 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
 use dispatch_fn_inner;
 use impl_syscall_nums_and_dispatch_fn;
 use syscall_handler;
-
-struct SyscallArgument {
-    syscall_number: u64,
-    args: [u64; 6],
-}
 
 /// Syscall return
 #[derive(Clone, Copy, Debug)]
@@ -370,27 +381,10 @@ enum SyscallReturn {
     NoReturn,
 }
 
-impl SyscallArgument {
-    fn new_from_context(user_ctx: &UserContext) -> Self {
-        let syscall_number = user_ctx.syscall_num() as u64;
-        let args = user_ctx.syscall_args().map(|x| x as u64);
-        Self {
-            syscall_number,
-            args,
-        }
-    }
-}
-
 // Single caller on the per-syscall path.
 #[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
-    let syscall_frame = SyscallArgument::new_from_context(user_ctx);
-    let syscall_return = arch::syscall_dispatch(
-        syscall_frame.syscall_number,
-        syscall_frame.args,
-        ctx,
-        user_ctx,
-    );
+    let syscall_return = arch::syscall_dispatch(ctx, user_ctx);
 
     match syscall_return {
         Ok(return_value) => {
@@ -405,28 +399,3 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         }
     }
 }
-
-macro_rules! log_syscall_entry {
-    ($syscall_name: tt) => {
-        if ostd::log_enabled!(ostd::log::Level::Info) {
-            let syscall_name_str = stringify!($syscall_name);
-            let pid = $crate::current!().pid();
-            let tid = {
-                use $crate::process::posix_thread::AsPosixThread;
-                $crate::context::current_thread!()
-                    .as_posix_thread()
-                    .unwrap()
-                    .tid()
-            };
-            ostd::info!(
-                "[pid={}][tid={}][id={}][{}]",
-                pid,
-                tid,
-                $syscall_name,
-                syscall_name_str
-            );
-        }
-    };
-}
-
-use log_syscall_entry;

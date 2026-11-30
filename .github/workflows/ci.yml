@@ -473,7 +473,7 @@ jobs:
             --task-stdio -- /probe </dev/null)"
           test "$result" = SIGNAL_RETURN_OK
 
-      - name: Rust guest CPU affinity and timer accounting / KVM
+      - name: Rust guest CPU affinity, timer accounting and tmpfs copy/cursor / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:
           PVISOR_GUEST_KERNEL: rust-native
@@ -488,6 +488,7 @@ jobs:
           for source, cpus, args, marker in (
               ("affinity", "2", [], b"AFFINITY_INHERITANCE_OK"),
               ("cpu_runtime", "1", ["ordinary"], b"CPU_RUNTIME_OK"),
+              ("tmpfs_copy_cursor", "1", [], b"TMPFS_COPY_CURSOR_OK"),
           ):
               with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as root:
                   probe = pathlib.Path(root) / "probe"

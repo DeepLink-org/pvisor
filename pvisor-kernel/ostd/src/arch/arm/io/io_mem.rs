@@ -3,7 +3,7 @@
 //! I/O memory utilities.
 
 use crate::{
-    arch::mm::__memcpy_fallible,
+    arch::mm::__memcpy_fallible_bytes,
     io::io_mem::util::{copy_from_mmio_val, copy_to_mmio_val, for_aligned_chunks, memset_mmio_val},
     mm::PodOnce,
 };
@@ -96,7 +96,7 @@ pub(crate) unsafe fn copy_from_mmio_fallible(
     count: usize,
 ) -> usize {
     // SAFETY: The caller guarantees the source and destination are valid.
-    let failed_bytes = unsafe { __memcpy_fallible(dst_ptr, src_io_ptr, count) };
+    let failed_bytes = unsafe { __memcpy_fallible_bytes(dst_ptr, src_io_ptr, count) };
     count - failed_bytes
 }
 
@@ -112,7 +112,7 @@ pub(crate) unsafe fn copy_to_mmio_fallible(
     count: usize,
 ) -> usize {
     // SAFETY: The caller guarantees the source and destination are valid.
-    let failed_bytes = unsafe { __memcpy_fallible(dst_io_ptr, src_ptr, count) };
+    let failed_bytes = unsafe { __memcpy_fallible_bytes(dst_io_ptr, src_ptr, count) };
     count - failed_bytes
 }
 
