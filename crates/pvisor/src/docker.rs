@@ -689,6 +689,15 @@ impl Store {
     /// then that explicit Docker home's `images`, then the user data directory.
     /// Both roots must be owned private directories.
     pub fn discover() -> anyhow::Result<Self> {
+        Self::discover_with_deadline(StartupDeadline::default())
+    }
+
+    /// Discover container state within the caller's optional OCI startup budget.
+    pub fn discover_for_start() -> anyhow::Result<Self> {
+        Self::discover_with_deadline(StartupDeadline::from_env()?)
+    }
+
+    fn discover_with_deadline(deadline: StartupDeadline) -> anyhow::Result<Self> {
         let root = crate::env::os(crate::env::cache::DOCKER_HOME_ENV)
             .map(PathBuf::from)
             .unwrap_or(
@@ -697,7 +706,11 @@ impl Store {
                     .join("pvisor/docker"),
             );
         private_directory(&root)?;
-        Self::open_with_images(root, crate::image::store::LocalStore::discover(None)?)
+        Self::open_with_images(
+            root,
+            crate::image::store::LocalStore::discover(None)?,
+            deadline,
+        )
     }
     /// Open isolated storage for this UID, including images beneath `root/images`.
     /// Environment image defaults do not affect this explicit root. Symlink roots
@@ -705,12 +718,13 @@ impl Store {
     pub fn open(root: PathBuf) -> anyhow::Result<Self> {
         private_directory(&root)?;
         let images = crate::image::store::LocalStore::open(root.join("images"))?;
-        Self::open_with_images(root, images)
+        Self::open_with_images(root, images, StartupDeadline::default())
     }
 
     fn open_with_images(
         root: PathBuf,
         images: crate::image::store::LocalStore,
+        deadline: StartupDeadline,
     ) -> anyhow::Result<Self> {
         private_directory(&root)?;
         let root = root.canonicalize()?;
@@ -722,7 +736,7 @@ impl Store {
             images,
             registry_credentials: None,
         };
-        store.initialize_networks()?;
+        store.initialize_networks(deadline)?;
         Ok(store)
     }
 
@@ -1593,9 +1607,10 @@ impl Store {
     fn prepare_start(
         &self,
         resolve: &impl Fn() -> anyhow::Result<Instance>,
+        deadline: StartupDeadline,
     ) -> anyhow::Result<Option<PreparedStart>> {
         let snapshot = {
-            let _guard = self.lock()?;
+            let _guard = self.lock_for_start(deadline)?;
             let instance = resolve()?;
             if matches!(
                 instance.state.as_str(),
@@ -1648,7 +1663,7 @@ impl Store {
         let mut prepared = if attach {
             None
         } else {
-            self.prepare_start(&resolve).ok().flatten()
+            self.prepare_start(&resolve, deadline).ok().flatten()
         };
         let mut instance;
         let mut output = None;
@@ -2491,7 +2506,8 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
     if mode == "--pvisor-internal-cold-run" {
         ensure!(args.len() == 4, "invalid cold run arguments");
         let images = crate::image::store::LocalStore::open(PathBuf::from(&args[3]))?;
-        let store = Store::open_with_images(PathBuf::from(&args[2]), images)?;
+        let store =
+            Store::open_with_images(PathBuf::from(&args[2]), images, StartupDeadline::default())?;
         early_image::worker(&store)?;
         return Ok(true);
     }
@@ -3438,7 +3454,7 @@ mod tests {
         let (_directory, store, _) = fixture();
         let original = store.create(request()).unwrap();
         let prepared = store
-            .prepare_start(&|| store.resolve(&original.id))
+            .prepare_start(&|| store.resolve(&original.id), StartupDeadline::default())
             .unwrap()
             .unwrap();
 

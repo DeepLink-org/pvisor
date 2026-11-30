@@ -634,7 +634,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
                 pressure_cgroup,
                 memory_pool,
             } => {
-                let store = Store::discover()?;
+                let store = Store::discover_for_start()?;
                 let children = if pressure_cgroup.is_empty() {
                     store.fork_running_with_offload(source, names, *offload)?
                 } else {
@@ -678,7 +678,10 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         return query::kill(args);
     }
     query::validate(&command)?;
-    let store = Store::discover()?;
+    let store = match &command {
+        DockerCommand::Run(_) | DockerCommand::Start(_) => Store::discover_for_start()?,
+        _ => Store::discover()?,
+    };
     match command {
         DockerCommand::Build(_)
         | DockerCommand::Builder(_)

@@ -157,15 +157,14 @@ impl Store {
         )
     }
 
-    pub(super) fn initialize_networks(&self) -> anyhow::Result<()> {
-        // Catalog updates atomically replace the file. Reopening a valid snapshot
-        // does not need to wait for unrelated catalog transactions.
+    pub(super) fn initialize_networks(&self, deadline: StartupDeadline) -> anyhow::Result<()> {
+        // Writers atomically replace the complete catalog. A validated snapshot
+        // needs no lock; recheck failures under the lock before initializing or
+        // reporting an error.
         if self.network_catalog().is_ok() {
             return Ok(());
         }
-
-        // Recheck under the write lock before creating or reporting an error.
-        let _guard = self.lock()?;
+        let _guard = self.lock_for_start(deadline)?;
         match fs::symlink_metadata(self.root.join("networks.json")) {
             Ok(_) => {
                 self.network_catalog()?;
@@ -633,4 +632,27 @@ mod tests {
         assert_eq!(peer.gateway, "192.168.50.1".parse::<Ipv4Addr>().unwrap());
         peer.validate().unwrap();
     }
+}
+#[test]
+fn initialized_networks_do_not_wait_on_startup_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("store")).unwrap();
+    let catalog = store.root.join("networks.json");
+    let original = fs::read(&catalog).unwrap();
+    let guard = store.lock().unwrap();
+    let budget = || {
+        let deadline = crate::util::host_monotonic_ns().unwrap() + 100_000_000;
+        StartupDeadline::parse(Some(&deadline.to_string())).unwrap()
+    };
+    store.initialize_networks(budget()).unwrap();
+    assert_eq!(fs::read(&catalog).unwrap(), original);
+    fs::remove_file(&catalog).unwrap();
+    let error = store.initialize_networks(budget()).unwrap_err();
+    assert!(error.to_string().contains("OCI startup deadline expired"));
+    assert!(!catalog.exists());
+    drop(guard);
+    store
+        .initialize_networks(StartupDeadline::default())
+        .unwrap();
+    assert_eq!(store.network_catalog().unwrap().len(), 2);
 }

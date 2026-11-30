@@ -174,7 +174,10 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         }
         return Ok(0);
     }
-    let store = Store::discover()?;
+    let store = match &args.command {
+        ComposeCommand::Up { .. } | ComposeCommand::Start(_) => Store::discover_for_start()?,
+        _ => Store::discover()?,
+    };
     match args.command {
         ComposeCommand::Config { .. } => unreachable!(),
         ComposeCommand::Pull(args) => {
