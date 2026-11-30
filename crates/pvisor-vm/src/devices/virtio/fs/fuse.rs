@@ -66,6 +66,9 @@ const FOPEN_PVISOR_LOWER: u32 = 1 << 30;
 /// Skip only the backend FLUSH RPC after the negotiated guest-side barriers.
 const FOPEN_PVISOR_LOCAL_FLUSH: u32 = 1 << 29;
 
+/// The opened lower file owns its buffered mapping.
+const FOPEN_PVISOR_HANDLE_CACHE: u32 = 1 << 27;
+
 /// Isolate immutable lower data pages from the merged namespace inode.
 const FOPEN_PVISOR_DATA_OBJECT: u32 = 1 << 28;
 
@@ -87,6 +90,8 @@ bitflags! {
         /// The negotiated OPEN reply carries a stable nonzero data-object ID
         /// and fixed physical-lower size. Namespace/FH authorization is unchanged.
         const PVISOR_DATA_OBJECT = FOPEN_PVISOR_DATA_OBJECT;
+        /// Buffer reads against the bound lower FH in a separate guest mapping.
+        const PVISOR_HANDLE_CACHE = FOPEN_PVISOR_HANDLE_CACHE;
     }
 }
 
@@ -215,6 +220,9 @@ const PVISOR_WRITEBACK: u64 = 1 << 42;
 
 /// Per-open local read-only FLUSH elision after all ordinary guest barriers.
 const PVISOR_LOCAL_FLUSH: u64 = 1 << 43;
+
+/// File-handle-private buffering with the standard OPEN reply.
+const PVISOR_HANDLE_CACHE: u64 = 1 << 45;
 
 /// Connection-local immutable lower data objects; OPEN replies have 24 bytes.
 const PVISOR_DATA_OBJECT: u64 = 1 << 44;
@@ -496,6 +504,8 @@ bitflags! {
         /// Qualified descriptors use independent guest data mappings. Default
         /// off; negotiated sessions cannot be captured or restored.
         const PVISOR_DATA_OBJECT = PVISOR_DATA_OBJECT;
+        /// OPEN may select a guest-owned, per-handle data mapping.
+        const PVISOR_HANDLE_CACHE = PVISOR_HANDLE_CACHE;
     }
 }
 

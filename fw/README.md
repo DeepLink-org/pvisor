@@ -140,6 +140,24 @@ python3 pvisor-kernel/tests/stat_visibility.py --binary "$VM_API_CASE" \
   --firmware "$LIBKRUNFW" --guest "$STAT_PROBE"
 ```
 
+### Pinned overlay file handles
+
+Patch 0060 negotiates FUSE INIT bit 45 for buffered overlay sessions. A
+read-only OPEN on a regular lower file can set bit 27. Reads and fd-based
+metadata then use the opened lower file even after copy-up, rename, or
+replacement of the merged path. The guest allocates a separate mapping
+lazily. The native handle supplies its size and data. mmap and splice retain
+the same handle identity. The regular OPEN reply keeps its existing size.
+Writeback and DAX sessions use their existing protocols.
+
+The `guest_metadata_case` probe mode `pinned-lower-fd` checks read and fstat
+after copy-up, rename, and path replacement. Run the existing metadata probe
+with Linux firmware and check for its success marker:
+
+```sh
+PVISOR_GUEST_KERNEL=linux "$CASE" "$ROOTFS" "$FIRMWARE" "$METADATA_GUEST" pinned-lower-fd | grep -Fx 'GUEST_METADATA_PASS pinned-lower-fd'
+```
+
 ### FUSE cache and writeback contracts
 
 The virtio-fs directory image preserves zero-validity lookup-only entries for

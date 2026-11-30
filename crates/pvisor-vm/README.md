@@ -1358,7 +1358,9 @@ lookup 回到宿主。
 因此 `open → unlink → read(fd)` 和覆盖重命名仍读取原对象。实际绑定
 失败时取消该次修改，已经成功绑定的 fd 仍然有效；原始凭据在绑定或关闭时释放。
 绑定遵守宿主的 data-cache flags，不把可变对象强制改为 KEEP_CACHE。
-`SEEK_SET/CUR` 和有效元数据下的 `SEEK_END` 不触发 OPEN；需要刷新属性
+协商 bit 45 的 Linux 来宾在 `fstat` 和 `SEEK_END` 时可提前绑定只读句柄，
+以取得打开时那个文件的属性。普通惰性协议下，`SEEK_SET/CUR` 和有效元数据下的
+`SEEK_END` 不触发 OPEN；需要刷新属性
 时，尚未绑定的 fd 按 inode 查询，不使用不存在的 fh。稀疏文件
 `SEEK_DATA/HOLE` 仍先绑定。目录镜像不持有子 dentry 的强引用，目录可随
 正常 inode 回收释放其镜像。
@@ -1377,7 +1379,7 @@ target/debug/examples/guest_metadata_case ROOTFS FIRMWARE /tmp/metadata-guest fu
 Linux x86_64 使用 `x86_64-unknown-linux-musl`；macOS 必须给宿主探针签名，
 使用 `crates/pvisor/macos-hypervisor.entitlements`。ROOTFS 须为调用方保持
 不变的 Linux 根目录；探针写入独立临时 upper。设置 `PVISOR_FS_PROFILE=1`，
-分别运行 `baseline` 和 `warm`，可核对重复 1,000 次 open/stat/普通 seek
+在普通惰性协议下分别运行 `baseline` 和 `warm`，可核对重复 1,000 次 open/stat/普通 seek
 没有增加宿主 OPEN/GETATTR/FLUSH/RELEASE 请求；这不是性能基准。
 固定其他设置后，也可分别设置 `PVISOR_VM_GUEST_CACHE=0/1` 运行同一个
 `warm` 探针，核对关闭后 `READINDEX` 为零且普通 OPEN 等请求恢复。
@@ -1706,6 +1708,13 @@ descriptor 引用释放、guest 输入被复用和 RAM gate 关闭后，host 队
 的历史 close→unlink→syncfs ENOENT 已有独立的宿主对象生命周期修复与 SDK
 正确性证据，见下文；这不属于 host 写缓存或完整 Agent IOCP 的验收。
 DAX、并行写 worker 和更大预算不作为补齐验收线的前置优化。
+
+### Overlay 只读旧句柄
+
+带有 0060 补丁的固件可以在缓冲读会话中协商 FUSE INIT bit 45。Overlay 对实际打开的
+lower 普通文件在只读 OPEN 时标记 bit 27，来宾按已打开的句柄读取文件属性与内容。
+旧句柄跨 copy-up、rename 和恢复后继续指向打开时的文件。每个这类打开的句柄按需分配
+自己的页缓存。写回、DAX 和既有的 immutable data object 会话沿用各自的协议。
 
 ### Guest 跨文件异步回写
 

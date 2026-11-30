@@ -804,6 +804,15 @@ impl<F: FileSystem + Sync> Server<F> {
                 if data_object.is_some() {
                     opts.insert(OpenOptions::PVISOR_DATA_OBJECT);
                 }
+                if !FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed))
+                    .contains(FsOptions::PVISOR_HANDLE_CACHE)
+                    || data_object.is_some()
+                    || kill_priv
+                    || flags as i32 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY
+                    || opts.intersects(OpenOptions::DIRECT_IO | OpenOptions::NONSEEKABLE)
+                {
+                    opts.remove(OpenOptions::PVISOR_HANDLE_CACHE);
+                }
                 let out = OpenOut {
                     fh,
                     open_flags: opts.bits(),
@@ -1339,6 +1348,13 @@ impl<F: FileSystem + Sync> Server<F> {
                 {
                     enabled.remove(FsOptions::PVISOR_LOCAL_FLUSH | FsOptions::PVISOR_DATA_OBJECT);
                 }
+                if enabled.intersects(
+                    FsOptions::WRITEBACK_CACHE
+                        | FsOptions::HAS_INODE_DAX
+                        | FsOptions::MAP_ALIGNMENT,
+                ) {
+                    enabled.remove(FsOptions::PVISOR_HANDLE_CACHE);
+                }
                 let batched = enabled.contains(FsOptions::PVISOR_WRITEBACK);
                 let enabled = enabled.bits();
                 self.options.store(enabled, Ordering::Relaxed);
@@ -1376,7 +1392,11 @@ impl<F: FileSystem + Sync> Server<F> {
             .opendir(Context::from(in_header), in_header.nodeid.into(), flags)
         {
             Ok((handle, mut opts)) => {
-                opts.remove(OpenOptions::PVISOR_LOCAL_FLUSH | OpenOptions::PVISOR_DATA_OBJECT);
+                opts.remove(
+                    OpenOptions::PVISOR_LOCAL_FLUSH
+                        | OpenOptions::PVISOR_DATA_OBJECT
+                        | OpenOptions::PVISOR_HANDLE_CACHE,
+                );
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
                     open_flags: opts.bits(),
@@ -1647,7 +1667,11 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok((entry, handle, mut opts)) => {
                 // CREATE returns a writable namespace object, never a
                 // qualified descriptor from an immutable physical lower.
-                opts.remove(OpenOptions::PVISOR_LOCAL_FLUSH | OpenOptions::PVISOR_DATA_OBJECT);
+                opts.remove(
+                    OpenOptions::PVISOR_LOCAL_FLUSH
+                        | OpenOptions::PVISOR_DATA_OBJECT
+                        | OpenOptions::PVISOR_HANDLE_CACHE,
+                );
                 let entry_out = EntryOut {
                     nodeid: entry.inode,
                     generation: entry.generation,
@@ -2386,7 +2410,9 @@ mod guest_cache_tests {
         ) -> io::Result<(Option<u64>, OpenOptions)> {
             Ok((
                 Some(7),
-                OpenOptions::PVISOR_DATA_OBJECT | OpenOptions::KEEP_CACHE,
+                OpenOptions::PVISOR_DATA_OBJECT
+                    | OpenOptions::PVISOR_HANDLE_CACHE
+                    | OpenOptions::KEEP_CACHE,
             ))
         }
         fn lower_data_object(
@@ -2434,6 +2460,57 @@ mod guest_cache_tests {
         }
         fn restore_state(&self, state: &super::super::snapshot::FsSnapshot) -> io::Result<()> {
             NullFs.restore_state(state)
+        }
+    }
+
+    #[test]
+    fn private_lower_handles_require_a_buffered_read_only_open_and_compatible_session() {
+        let feature = FsOptions::PVISOR_HANDLE_CACHE;
+        for (offered, requested, enabled) in [
+            (feature, feature, true),
+            (FsOptions::empty(), feature, false),
+            (feature, FsOptions::empty(), false),
+            (
+                feature | FsOptions::WRITEBACK_CACHE,
+                feature | FsOptions::WRITEBACK_CACHE,
+                false,
+            ),
+            (
+                feature | FsOptions::HAS_INODE_DAX,
+                feature | FsOptions::HAS_INODE_DAX,
+                false,
+            ),
+        ] {
+            let server = Server::new(DataObjectFs(requested, None), false);
+            assert_eq!(negotiate(&server, offered).contains(feature), enabled);
+            for (opcode, flags, regular_reader) in [
+                (Opcode::Open, libc::O_RDONLY, true),
+                (Opcode::Open, libc::O_RDWR, false),
+                (Opcode::Open, libc::O_RDONLY | libc::O_TRUNC, false),
+                (Opcode::Opendir, libc::O_RDONLY, false),
+            ] {
+                let (header, bytes) = request(
+                    &server,
+                    opcode,
+                    OpenIn {
+                        flags: flags as u32,
+                        ..Default::default()
+                    }
+                    .as_slice(),
+                );
+                assert_eq!(header.error, 0);
+                let mut out = OpenOut::default();
+                out.as_mut_slice().copy_from_slice(&bytes);
+                assert_eq!(
+                    out.open_flags & OpenOptions::PVISOR_HANDLE_CACHE.bits() != 0,
+                    enabled && regular_reader
+                );
+                assert_eq!(out.backing_id, 0);
+            }
+            if enabled {
+                let snapshot = server.capture_state(2).unwrap();
+                Server::new(NullFs, false).restore_state(&snapshot).unwrap();
+            }
         }
     }
 
