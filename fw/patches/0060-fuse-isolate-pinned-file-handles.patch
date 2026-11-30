@@ -54,7 +54,18 @@
  	if (!(ff->open_flags & FOPEN_PVISOR_DATA_OBJECT))
  		return 0;
  	if (!fc->pvisor_data_object || fc->writeback_cache ||
-@@ -259,15 +272,20 @@
+@@ -253,21 +266,31 @@
+ 	struct file *file;
+ 	struct path path;
+ 
++	/* The caller holds user_file; only its final release drops this reference. */
++	file = smp_load_acquire(&ff->pvisor_data_file);
++	if (file)
++		goto sync_flags;
++
+ 	mutex_lock(&fi->pvisor_open_lock);
+ 	file = ff->pvisor_data_file;
+ 	if (file)
  		goto out;
  	inode = ff->pvisor_data_inode;
  	if (!inode) {
@@ -78,7 +89,7 @@
  			inode->i_mode = S_IFREG | 0444;
  			inode->i_flags |= S_NOATIME | S_NOCMTIME;
  			set_nlink(inode, 1);
-@@ -275,7 +293,8 @@
+@@ -275,7 +298,8 @@
  			fuse_init_file_inode(inode, 0);
  			inode->i_fop = &fuse_pvisor_data_fops;
  			inode->i_mapping->a_ops = &fuse_pvisor_data_aops;
@@ -88,15 +99,31 @@
  		} else if (i_size_read(inode) != ff->pvisor_data_size) {
  			iput(inode);
  			file = ERR_PTR(-EIO);
-@@ -295,7 +314,6 @@
+@@ -295,27 +319,27 @@
  				 user_file->f_cred);
  	dput(path.dentry);
  	if (!IS_ERR(file)) {
 -		file->f_mode |= FMODE_CAN_ODIRECT;
  		/* The inner file owns a ref distinct from the outer fd. */
  		file->private_data = fuse_file_get(ff);
- 		ff->pvisor_data_file = file;
-@@ -315,7 +333,7 @@
+-		ff->pvisor_data_file = file;
++		smp_store_release(&ff->pvisor_data_file, file);
+ 	}
+ out:
++	mutex_unlock(&fi->pvisor_open_lock);
++sync_flags:
+ 	if (!IS_ERR(file)) {
+ 		/* F_SETFL may change O_DIRECT after the native OPEN. */
+ 		spin_lock(&file->f_lock);
+ 		file->f_flags = (file->f_flags & ~O_DIRECT) |
+-			(user_file->f_flags & O_DIRECT);
++			(READ_ONCE(user_file->f_flags) & O_DIRECT);
+ 		file->f_iocb_flags = iocb_flags(file);
+ 		spin_unlock(&file->f_lock);
+ 	}
+-	mutex_unlock(&fi->pvisor_open_lock);
+ 	return file;
+ }
  
  static void fuse_pvisor_read_atime(struct fuse_file *ff, struct inode *inode)
  {
@@ -105,7 +132,7 @@
  		inode = ff->pvisor_namespace_inode;
  	fuse_invalidate_atime(inode);
  }
-@@ -332,15 +350,30 @@
+@@ -332,15 +356,30 @@
  /* A procfs magic link must not grant an unchecked data-object open. */
  static int fuse_pvisor_data_open(struct inode *inode, struct file *file)
  {
@@ -138,7 +165,7 @@
  	return generic_file_read_iter(iocb, to);
  }
  
-@@ -349,6 +382,11 @@
+@@ -349,6 +388,11 @@
  {
  	if (!file->private_data)
  		return -EIO;
@@ -150,7 +177,7 @@
  	return filemap_splice_read(file, ppos, pipe, len, flags);
  }
  
-@@ -356,6 +394,11 @@
+@@ -356,6 +400,11 @@
  {
  	if (!file->private_data)
  		return -EIO;
@@ -162,7 +189,7 @@
  	return generic_file_readonly_mmap(file, vma);
  }
  
-@@ -2478,7 +2521,7 @@
+@@ -2478,7 +2527,7 @@
  	if (err)
  		return err;
  
@@ -171,7 +198,7 @@
  		struct file *data = fuse_pvisor_data_file(file);
  		struct backing_file_ctx ctx = {
  			.cred = file->f_cred, .user_file = file,
-@@ -2540,7 +2583,7 @@
+@@ -2540,7 +2589,7 @@
  	if (err)
  		return err;
  
@@ -180,7 +207,7 @@
  		struct file *data = fuse_pvisor_data_file(in);
  		struct backing_file_ctx ctx = {
  			.cred = in->f_cred, .user_file = in,
-@@ -3378,7 +3421,7 @@
+@@ -3378,7 +3427,7 @@
  	if (rc)
  		return rc;
  
@@ -189,7 +216,7 @@
  		struct file *data = fuse_pvisor_data_file(file);
  		struct backing_file_ctx ctx = {
  			.cred = file->f_cred, .user_file = file,
-@@ -3662,6 +3705,16 @@
+@@ -3662,6 +3711,16 @@
  	return vfs_setpos(file, outarg.offset, inode->i_sb->s_maxbytes);
  
  fallback:
@@ -206,7 +233,7 @@
  	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)
  		return generic_file_llseek_size(file, offset, whence,
  					       inode->i_sb->s_maxbytes,
-@@ -3685,12 +3738,22 @@
+@@ -3685,12 +3744,22 @@
  		retval = generic_file_llseek(file, offset, whence);
  		break;
  	case SEEK_END:
@@ -230,7 +257,7 @@
  			if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)
  				return generic_file_llseek_size(file, offset, whence,
  					inode->i_sb->s_maxbytes, ff->pvisor_data_size);
-@@ -4223,12 +4286,12 @@
+@@ -4223,12 +4292,12 @@
  	struct file *data;
  	int err;
  
@@ -245,7 +272,7 @@
  		return generic_fadvise(file, offset, len, advice);
  	data = fuse_pvisor_data_file(file);
  	if (IS_ERR(data))
-@@ -4236,7 +4299,35 @@
+@@ -4236,7 +4305,35 @@
  	return vfs_fadvise(data, offset, len, advice);
  }
  
