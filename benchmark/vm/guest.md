@@ -20,7 +20,7 @@ Firecracker 的两个读数用来识别宿主波动，不要求 pVisor 快于它
 将 GitHub 状态检查 **`VM guest regression gate`** 设为目标分支的 required check，
 才能用这个失败状态阻止合并。PR 的 **Conversation** 中，GitHub Actions 会更新同一条
 **VM guest performance** 评论。表格按负载和 vCPU 数分 34 行，三列并排显示各后端的基线 → 候选
-中位耗时（ms/整项）和变化率；顺序比较超过阈值的 pVisor 项会标红，平衡复核确认未超阈值的项标 ✅。
+中位耗时（ms/整项）和变化率；顺序比较超过阈值的 pVisor 项会标红，平衡复核确认未超阈值的项按普通通过展示，并在表头注明复核数量。
 若本次测量未产出完整报告，评论会给出运行链接而不是显示通过。评论不改变门禁结果。
 [benchmark CI](../../.github/workflows/pvisor-benchmark.yml) 在同仓库 PR 的两项 VM 门禁结束后直接调用
 [评论工作流](../../.github/workflows/vm-guest-comment.yml)，不需要先合并 PR。运行时表与启动表由
