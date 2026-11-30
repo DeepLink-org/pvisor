@@ -7,6 +7,7 @@ mod config;
 mod direct;
 mod http;
 mod location;
+mod metrics;
 mod mirrors;
 mod network;
 mod opendal_store;
@@ -25,6 +26,7 @@ mod transport;
 
 pub use client::CacheClient;
 pub use config::{BACKEND_ENV, CacheBackend, CacheConfig, LOCATION_ENV, READ_ONLY_ENV};
+pub(crate) use metrics::{Metrics, RequestKind};
 pub use progress::ImageTotals;
 use protocol::hash;
 pub use protocol::{MAX_READ, Request, Response};
@@ -56,7 +58,10 @@ pub(crate) use direct::{
 pub(crate) use mirrors::validate_root as validate_repository_source;
 pub(crate) use network::run_internal_if_requested as run_image_access_internal;
 pub(crate) use pool::{open_local_image, publish_local_image, published_local_image};
+pub(crate) use portable::pool_contains_handle;
+pub use portable::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
 pub(crate) use portable::{export_pool, legacy_handle};
+pub(crate) use portable::{pool_usage, prune_pool, verify_pool};
 pub(crate) use repository::{
     PublicationReference, resolve_repository, validate_name as validate_registry_name,
     validate_registries,
