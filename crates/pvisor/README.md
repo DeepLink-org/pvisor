@@ -1964,7 +1964,8 @@ Mutable at handoff, preserving external-edit visibility on startup and restorati
 Authenticated prepared bases retain their explicit Immutable declarations.
 When VM networking prepends the execution-owned synthetic resolver lower, it prepends
 an immutable declaration to an explicit mutability vector as well. Existing
-declarations keep their original physical-layer association. Empty vectors stay empty.
+declarations keep their original physical-layer association. With no declarations,
+the previous lowers remain mutable and only the private resolver is immutable.
 Resolver preparation tests exercise the production preparation function and VM
 builder validation, including disabled networking and local write failure, without
 booting a guest or requiring firmware.
