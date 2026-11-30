@@ -65,6 +65,33 @@ fn prepare_queue_is_bounded_and_does_not_block_ping() {
 }
 
 #[test]
+fn stats_request_reports_process_counters() {
+    let (_tmp, store, _) = fixture();
+    let store = Arc::new(reader(&store.root).unwrap());
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let worker =
+        std::thread::spawn(move || serve_connection(Stream::Unix(server), &store, None, None));
+    write_frame(
+        &mut client,
+        &Envelope {
+            version: 2,
+            token: None,
+            request: Request::Stats,
+        },
+    )
+    .unwrap();
+    let response: Response = read_frame(&mut client).unwrap();
+    drop(client);
+    worker.join().unwrap().unwrap();
+    let Response::Stats { stats } = response else {
+        panic!("expected stats response");
+    };
+    let value: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(value["requests"], 1);
+    assert_eq!(value["errors"], 0);
+}
+
+#[test]
 fn unix_client_roundtrip_and_parallel_reads() {
     let (tmp, store, digest) = fixture();
     let cache = reader(&store.root).unwrap();
@@ -592,6 +619,7 @@ fn queued_handlers(cache: PortableCache) -> (ConnectionHandlers, Vec<std::thread
             token: Arc::new(None),
             files,
             prepare,
+            metrics: Arc::new(Metrics::new()),
         },
         workers,
     )
@@ -723,6 +751,7 @@ fn sixteen_blocked_v2_preparations_do_not_starve_ping_or_stat() {
         token: Arc::new(None),
         files,
         prepare,
+        metrics: Arc::new(Metrics::new()),
     };
     let mut clients = Vec::new();
     let mut connections = Vec::new();
@@ -808,6 +837,7 @@ fn full_queues_reply_busy_without_admitting_requests_and_preserve_ordering() {
         token: Arc::new(None),
         files,
         prepare,
+        metrics: Arc::new(Metrics::new()),
     };
     let (mut client, connection) = queued_connection(&handlers);
     for request in [
@@ -865,6 +895,7 @@ fn preparation_keeps_connection_admission_until_peer_closes() {
         token: Arc::new(None),
         files,
         prepare,
+        metrics: Arc::new(Metrics::new()),
     };
     let (mut client, connection) = queued_connection(&handlers);
     write_frame(
