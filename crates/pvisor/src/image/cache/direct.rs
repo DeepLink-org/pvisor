@@ -436,6 +436,7 @@ pub struct DirectImage {
     attachment: BackendAttachment,
     snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
     _directory: Option<tempfile::TempDir>,
+    _lease: Option<std::fs::File>,
     _network: Vec<super::network::NetworkAccess>,
 }
 
@@ -517,6 +518,7 @@ impl RetainedImage {
             snapshot_owner,
             attachment: owners._attachments.pop().unwrap(),
             _directory: None,
+            _lease: None,
             _network: owners._network,
         })
     }
@@ -528,6 +530,14 @@ impl DirectImage {
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         let root = directory.path().join("lower");
         fs::create_dir(&root)?;
+        // Held for this attachment's lifetime; projection pruning try-locks it.
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.path().join("lease"))?;
+        lease.lock_exclusive()?;
         let binding = Binding {
             version: 1,
             client: source.client.binding(),
@@ -543,6 +553,7 @@ impl DirectImage {
             attachment,
             snapshot_owner,
             _directory: Some(directory),
+            _lease: Some(lease),
             _network: Vec::new(),
         })
     }

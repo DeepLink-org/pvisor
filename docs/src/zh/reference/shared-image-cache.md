@@ -20,9 +20,11 @@ Docker 兼容命令、未选择远程后端的 spawn 和 cache server 共用一�
 └── projections/
 ```
 
-`staging` 中的下载和解包目录通常在导入结束时删除。进程崩溃后，可用 `pvisor image prune-staging` 清理带导入租约的废弃临时目录。正在进行的导入、旧版本创建的临时目录和已发布的镜像均保留。`configs` 保存按摘要校验的原始 OCI 配置。新本地镜像使用 `image-pack-v1`，已固定的预发布 V2 镜像保留原位置。Docker pull 仍查询 registry，但可复用相同 digest 的共享池内容。build 的各个标签独立提交。`rmi` 只移除 catalog 引用，不回收共享内容；活动和已停止任务保留固定 revision。
+`staging` 中的下载和解包目录通常在导入结束时删除。进程崩溃后，可用 `pvisor image prune-staging` 清理带导入租约的废弃临时目录。正在进行的导入、旧版本创建的临时目录和已发布的镜像均保留。`pvisor image prune` 对本地池做标记-清扫：catalog 标签和容器固定 revision 是根，默认 24 小时宽限内的未引用 revision/对象保留；`--all`、`--until`、`--keep-storage`、`--dry-run`、`--json` 控制清扫，并顺带回收废弃导入和过期投影；活动投影持有生命周期租约，会被跳过。`pvisor image df` 报告格式、池和投影占用；`pvisor image verify` 读取并校验所有可达内容对象，损坏时失败。keep 目标不会删除被引用数据，后台不会自动调度 GC。`configs` 保存按摘要校验的原始 OCI 配置。新本地镜像使用 `image-pack-v1`，已固定的预发布 V2 镜像保留原位置。Docker pull 仍查询 registry，但可复用相同 digest 的共享池内容。build 的各个标签独立提交。`rmi` 只移除 catalog 引用，不回收共享内容；活动和已停止任务保留固定 revision。
 
 租约无法读取或无效时，命令保留对应目录并继续检查其他目录，最终以错误状态退出并报告已清理数量和首个出错路径。
+
+本地池只由 Image Pack V1 写入；`format.json` 标识池格式，旧二进制会拒绝 V1 而不是原地改写。回滚在部署层使用旧二进制和它原来的镜像目录或池，不提供运行期 lazy 开关。切换前用 `pvisor image df --json` 确认当前格式，并用 `pvisor image verify` 读取校验所有可达内容对象；校验失败则阻止发布。
 
 Docker Hub 短名和完整名共用一个 canonical catalog 身份，pull/build 替换、create/FROM 查找和 rmi 都按这个身份处理。等价 build 标签只发布一次；不同标签和已有容器保留各自固定的 revision。包含重复 canonical 身份的 catalog 明确报错，需在新存储中重新构建。
 
@@ -100,7 +102,7 @@ s3://your-bucket/pvisor-cache/
 
 读写模式的可变 tag HEAD 在五分钟内复用；--refresh 由发布端显式更新。只读模式始终使用已发布 HEAD，无 registry 查询。每个任务固定返回的 image_handle，旧 revision 保留时仍可读取。IMAGE@sha256:… 是独立引用，需要另行发布其 meta；持有 tag 返回的 image_handle 已能固定那个版本。
 
-S3 实际流量包括控制对象、元数据页和完整数据块。cache 接口返回的逻辑文件字节不能估算计费流量。自动 GC/配额尚未实现；删除 meta 或 data 前需要停用相关任务/发布并确认读者退出，不能按对象年龄删除共享内容。
+S3 实际流量包括控制对象、元数据页和完整数据块。cache 接口返回的逻辑文件字节不能估算计费流量。远程仓库尚未实现自动 GC/配额；本地池使用 `pvisor image prune`。删除 meta 或 data 前需要停用相关任务/发布并确认读者退出，不能按对象年龄删除共享内容。
 
 ## 代码布局
 
@@ -228,7 +230,7 @@ TCP 要求至少 16 字节的令牌，且只接受字面 loopback IP 端点。�
 
 服务端读取使用与文件系统/S3 相同的有界镜像、元数据页和内容对象缓存。OCI 源目录检查及其目录缓存用于发布，不再用于处理 guest 文件请求。
 
-服务端最多接纳 64 个连接，分帧／空闲等待与 16 个文件 worker 分离；文件队列上限 16。准备任务有独立的两个 worker 与 16 项队列。饱和时返回 busy 或关闭未接纳连接。服务端空闲超时五秒，客户端池四秒过期。长准备任务可能在客户端断开后继续，关闭不会优雅取消独立 OCI 下载；自动磁盘配额与 GC 未实现。
+服务端最多接纳 64 个连接，分帧／空闲等待与 16 个文件 worker 分离；文件队列上限 16。准备任务有独立的两个 worker 与 16 项队列。饱和时返回 busy 或关闭未接纳连接。服务端空闲超时五秒，客户端池四秒过期。长准备任务可能在客户端断开后继续，关闭不会优雅取消独立 OCI 下载。`pvisor image stats --endpoint tcp://127.0.0.1:PORT` 返回进程内请求、open 命中/未命中、字节、错误和延迟计数，重启后清零。GC 与配额通过 `pvisor image prune` 显式执行；服务端不运行后台调度器。
 
 不存在 vCPU 暂停／恢复消息。VM 文件服务在隔离 runner 中处理请求，本地文件与 Unix socket 缓存直接访问。Linux TCP/S3 经私有 Unix socket 委托宿主访问进程，只允许绑定镜像的 stat/list/read 及白名单 metadata，禁止 prepare、open 与其他镜像。凭据留在隐藏 owner，进程随 VM teardown 终止。host FUSE 在宿主取内容。
 

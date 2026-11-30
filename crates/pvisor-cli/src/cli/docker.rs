@@ -14,6 +14,7 @@ use std::time::Duration;
 mod build;
 mod builder;
 mod compose;
+mod maintenance;
 mod network;
 mod progress;
 mod query;
@@ -148,6 +149,14 @@ pub(super) enum ImageCommand {
     Rm(RemoveImages),
     /// Reclaim temporary work left by interrupted local image imports.
     PruneStaging,
+    /// Reclaim unreferenced local pool revisions and content objects.
+    Prune(maintenance::PruneImages),
+    /// Report local image pool usage.
+    Df(maintenance::DfImages),
+    /// Verify local image metadata and content objects.
+    Verify(maintenance::VerifyImages),
+    /// Report local store usage or a cache server's request counters.
+    Stats(maintenance::StatsImages),
     Inspect(Inspect),
 }
 
@@ -179,9 +188,12 @@ impl DockerCommand {
                 ImageCommand::Push(args) => Self::Push(args),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
-                command @ (ImageCommand::Inspect(_) | ImageCommand::PruneStaging) => {
-                    Self::Image { command }
-                }
+                command @ (ImageCommand::Inspect(_)
+                | ImageCommand::PruneStaging
+                | ImageCommand::Prune(_)
+                | ImageCommand::Df(_)
+                | ImageCommand::Verify(_)
+                | ImageCommand::Stats(_)) => Self::Image { command },
             },
             command => command,
         }
@@ -659,6 +671,30 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
             }
             _ => {}
         }
+    }
+    if let DockerCommand::Image {
+        command: ImageCommand::Prune(args),
+    } = command
+    {
+        return maintenance::prune(args);
+    }
+    if let DockerCommand::Image {
+        command: ImageCommand::Df(args),
+    } = command
+    {
+        return maintenance::df(args);
+    }
+    if let DockerCommand::Image {
+        command: ImageCommand::Verify(args),
+    } = command
+    {
+        return maintenance::verify(args);
+    }
+    if let DockerCommand::Image {
+        command: ImageCommand::Stats(args),
+    } = command
+    {
+        return maintenance::stats(args);
     }
     if let DockerCommand::Image {
         command: ImageCommand::PruneStaging,

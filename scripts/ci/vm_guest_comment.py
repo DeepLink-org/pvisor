@@ -49,12 +49,7 @@ def render(report, *, startup=False):
         if min(base, candidate) <= 0:
             raise ValueError("nonpositive median")
         cell = f"{base / 1e6:.3f} → {candidate / 1e6:.3f} ({change:+.2f}%)"
-        if failed:
-            cells[backend] = f"**{cell} ❌**"
-        elif paired:
-            cells[backend] = f"{cell} ✅"
-        else:
-            cells[backend] = cell
+        cells[backend] = f"**{cell} ❌**" if failed else cell
         failures += failed
         confirmed += paired
     if startup:

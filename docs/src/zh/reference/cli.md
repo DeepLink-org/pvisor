@@ -234,6 +234,15 @@ Linux/KVM 需要单独进行运行时验收。
 `--refresh` 才能替换已有本地名称。使用 `--images-dir DIR` 直接访问 daemon 的预制模板目录。
 操作示例见[共享镜像缓存指南](shared-image-cache.md)。
 
+### 维护本地镜像池 {#image-maintenance}
+
+`pvisor image df --json` 报告池格式、revision、对象、字节和可写投影占用。
+`pvisor image prune` 回收未引用 revision、内容对象、废弃导入和过期投影，同时保护
+catalog 标签和容器固定 revision；默认宽限 24 小时，`--all`、`--until`、
+`--keep-storage` 和 `--dry-run` 显式控制范围。`pvisor image verify` 读取并校验所有
+可达对象，损坏时失败。`pvisor image stats --endpoint tcp://127.0.0.1:PORT` 读取
+进程内缓存服务计数；不带 `--endpoint` 时报告本地存储占用。
+
 ## Session owner 与持久操作 {#host-agentctl}
 
 `pvisor spawn` 启动前端和私有 Session owner。活 status、kill、VM 控制与执行捕获
@@ -366,6 +375,11 @@ Commands:
   pull        下载 OCI 镜像
   images      列出本地镜像
   rmi         删除镜像引用
+  prune-staging 清理中断的本地导入
+  prune       回收未引用的本地池数据
+  df          查看本地镜像池占用
+  verify      校验本地镜像内容对象
+  stats       查看本地占用或缓存服务计数
   exec        在容器 VM 中执行命令
   ps          列出容器
   start       启动已停止的容器

@@ -156,6 +156,97 @@ impl LocalStore {
     pub(crate) fn projections(&self) -> PathBuf {
         self.root.join("projections")
     }
+    pub(crate) fn pool_usage(
+        &self,
+        roots: usize,
+    ) -> anyhow::Result<crate::image::cache::PoolUsage> {
+        crate::image::cache::pool_usage(&self.pool(), roots)
+    }
+    pub(crate) fn prune_pool(
+        &self,
+        roots: &[String],
+        options: &crate::image::cache::PoolPruneOptions,
+    ) -> anyhow::Result<crate::image::cache::PoolPruneReport> {
+        let _lock = self.lock_file("pool-gc-v1.lock")?;
+        crate::image::cache::prune_pool(&self.pool(), roots, options)
+    }
+    pub(crate) fn verify_pool(
+        &self,
+        roots: &[String],
+    ) -> anyhow::Result<crate::image::cache::PoolVerifyReport> {
+        crate::image::cache::verify_pool(&self.pool(), roots)
+    }
+    pub(crate) fn projection_usage(&self) -> anyhow::Result<(usize, u64)> {
+        fn walk(path: &Path, count: &mut usize, bytes: &mut u64) -> io::Result<()> {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if metadata.is_dir() {
+                    walk(&entry.path(), count, bytes)?;
+                } else if metadata.is_file() {
+                    *count += 1;
+                    *bytes = bytes.saturating_add(metadata.len());
+                }
+            }
+            Ok(())
+        }
+        let root = self.projections();
+        if !root.try_exists()? {
+            return Ok((0, 0));
+        }
+        let mut count = 0;
+        let mut bytes = 0;
+        walk(&root, &mut count, &mut bytes)?;
+        Ok((count, bytes))
+    }
+    pub(crate) fn prune_projections(
+        &self,
+        all: bool,
+        until: std::time::Duration,
+    ) -> anyhow::Result<usize> {
+        let root = self.projections();
+        if !root.try_exists()? {
+            return Ok(0);
+        }
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(until)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let mut removed = 0;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_dir() {
+                continue;
+            }
+            let old = metadata.modified().is_ok_and(|modified| modified <= cutoff);
+            if !all && !old {
+                continue;
+            }
+            let lease = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path.join("lease"))
+            {
+                Ok(lease) => Some(lease),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(lease) = &lease {
+                match lease.try_lock_exclusive() {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            restore_import_permissions(&path)?;
+            fs::remove_dir_all(&path)?;
+            drop(lease);
+            removed += 1;
+        }
+        Ok(removed)
+    }
     pub(crate) fn staging(&self) -> anyhow::Result<ImportDirectory> {
         let _admission = self.lock_file(STAGING_ADMISSION_LOCK)?;
         let temporary = tempfile::Builder::new()

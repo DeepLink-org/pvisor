@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use crate::image::cache::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
 pub use crate::image::oci::PullProgress;
 pub use crate::image::oci::RegistryCredentials;
 
@@ -36,6 +37,7 @@ mod file_bind;
 /// Owner-supervised, generation-scoped container health checks.
 pub mod health;
 mod images;
+mod images_gc;
 mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;

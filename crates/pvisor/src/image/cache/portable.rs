@@ -15,6 +15,7 @@ mod binary;
 mod content;
 mod format;
 mod frames;
+mod gc;
 #[cfg(test)]
 mod measurement;
 mod publish;
@@ -24,6 +25,9 @@ pub(crate) use publish::supports_extracted_run;
 mod tests;
 use binary::LoadedImage;
 pub(super) use binary::name_order;
+pub(crate) use gc::contains_handle as pool_contains_handle;
+pub use gc::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
+pub(crate) use gc::{prune as prune_pool, usage as pool_usage, verify as verify_pool};
 #[cfg(test)]
 pub(super) fn root_offset_for_test(bytes: &[u8]) -> usize {
     frames::decode::<binary::Record>(bytes)
@@ -384,6 +388,7 @@ impl PortableCache {
     }
     pub(super) fn request(&self, request: Request) -> anyhow::Result<(Response, Vec<u8>)> {
         match request {
+            Request::Stats => bail!("cache statistics require a running cache server"),
             Request::Open {
                 handle,
                 architecture,
@@ -652,6 +657,10 @@ impl PortableCache {
             );
         }
         Ok(object)
+    }
+    pub(super) fn is_cached(&self, handle: &str) -> bool {
+        Handle::parse(handle)
+            .is_ok_and(|handle| self.images.lock().unwrap().peek(&handle.encode()).is_some())
     }
     fn load(&self, handle: &Handle) -> anyhow::Result<Arc<LoadedImage>> {
         let key = handle.encode();
