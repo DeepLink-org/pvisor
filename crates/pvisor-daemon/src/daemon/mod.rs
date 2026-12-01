@@ -924,6 +924,15 @@ impl DaemonService for Daemon {
     fn router(self: Arc<Self>) -> axum::Router {
         http::router(self)
     }
+    fn start_image_maintenance(
+        self: &Arc<Self>,
+        images_dir: std::path::PathBuf,
+        max_bytes: Option<u64>,
+        cache_endpoint: Option<String>,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        crate::image_maintenance::start_image_maintenance(images_dir, max_bytes, cache_endpoint)
+    }
+
     fn start_maintenance(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {

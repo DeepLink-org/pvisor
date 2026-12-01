@@ -245,7 +245,7 @@ async fn run(maintenance: Arc<ImageMaintenance>) {
 /// exceeds it the GC reports `over_quota` but does not delete references.
 /// `cache_endpoint` enables optional cache-worker counters in the metrics
 /// snapshot. The task runs immediately and then every six hours.
-pub fn start_image_maintenance(
+pub(crate) fn start_image_maintenance(
     images_dir: PathBuf,
     max_bytes: Option<u64>,
     cache_endpoint: Option<String>,

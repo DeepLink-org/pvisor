@@ -385,8 +385,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 None
             };
             let cache_endpoint = cache.as_ref().map(|cache| cache.endpoint().to_owned());
-            let image_maintenance = if let Some(images_dir) = image_maintenance_images {
-                Some(pvisor_daemon::start_image_maintenance(
+            let image_maintenance = if let (Some((daemon, _)), Some(images_dir)) =
+                (sandbox_service.as_ref(), image_maintenance_images)
+            {
+                Some(daemon.start_image_maintenance(
                     images_dir,
                     images_max_bytes,
                     cache_endpoint,
