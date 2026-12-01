@@ -1694,6 +1694,10 @@ impl FileSystem for PassthroughFs {
     type Inode = Inode;
     type Handle = Handle;
 
+    fn pvisor_sync_killpriv(&self) -> bool {
+        self.cfg.no_flush && !self.cfg.writeback
+    }
+
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
@@ -3206,6 +3210,26 @@ mod tests {
         assert_eq!(attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
         assert_eq!(attr.st_rdev, 0);
         fs.forget(ctx, entry.inode, 1);
+    }
+
+    #[test]
+    fn sync_killpriv_eligibility_requires_exclusive_root_without_writeback() {
+        let root = tempfile::tempdir().unwrap();
+        for no_flush in [false, true] {
+            for writeback in [false, true] {
+                let fs = PassthroughFs::new(
+                    Config {
+                        root_dir: root.path().to_string_lossy().into_owned(),
+                        no_flush,
+                        writeback,
+                        ..Default::default()
+                    },
+                    Arc::new(InodeAllocator::new()),
+                )
+                .unwrap();
+                assert_eq!(fs.pvisor_sync_killpriv(), no_flush && !writeback);
+            }
+        }
     }
 
     #[test]

@@ -170,7 +170,10 @@ rounded up; default 2 vCPU / 512 MiB). Invalid annotation values fail the
 task instead of silently resizing the guest. The task rootfs is attached
 with one-second entry/attribute validity because the shim owns it for the VM
 lifetime; shared volumes keep the default zero validity so cross-container
-updates remain immediately visible. Kill signals the VM runner (destroying the VM); the guest exit
+updates remain immediately visible. The same exclusive root also negotiates
+synchronous killpriv: the guest omits its per-write security.capability query,
+the backing write removes file capabilities, and suid/sgid handling stays in
+the guest. Kill signals the VM runner (destroying the VM); the guest exit
 code propagates through the task exit status. The shim configures a vsock
 proxy for the guest control protocol (see below); this is not a network isolation claim.
 

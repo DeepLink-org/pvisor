@@ -148,6 +148,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         self.inner.diagnostic_profiles()
     }
 
+    fn pvisor_sync_killpriv(&self) -> bool {
+        self.inner.pvisor_sync_killpriv()
+    }
+
     fn capture_state(&self) -> io::Result<super::snapshot::FsSnapshot> {
         use sha2::{Digest, Sha256};
         let names = self
