@@ -1427,6 +1427,11 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
 images with `pvisor push --to`.
 
+Sandbox serving automatically reclaims its prepared image store at startup and
+every six hours. `--images-max-bytes N` sets a soft target; prepared templates
+are always roots. `GET /v1/image-metrics` with the lifecycle API key returns
+pool, GC and optional cache-worker counters for controllers.
+
 VM image runs automatically probe the default socket; when the service is
 available they attach the remote image directly to the virtio-fs service as a
 read-only lower without an intermediate host FUSE mount, fetch 1 MiB blocks on

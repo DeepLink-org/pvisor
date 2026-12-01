@@ -1210,6 +1210,10 @@ staging 数据，但保留紧凑的 Run/Overlay 元数据、apply ledger 和 cap
 Rust 缓存客户端可通过 `PVISOR_CACHE_SERVER` 连接，并对分段读取进行 SHA-256 校验。
 可移植镜像通过 `pvisor push --to` 发布。
 
+sandbox 服务在启动时和之后每六小时自动回收 prepared 镜像存储。`--images-max-bytes N`
+设置软目标；prepared 模板始终是根。controller 可带生命周期 API key 请求
+`GET /v1/image-metrics`，获取池、GC 和可选 cache worker 计数。
+
 VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像作为只读 lower 直接接入 virtio-fs 文件服务，不创建中间宿主 FUSE 挂载，
 以 1 MiB 数据块按需读取并持久缓存。默认 socket 不存在或已失效时走本地 OCI 准备。
 显式指定服务端后连接失败会报错；`PVISOR_CACHE_SERVER=off` 强制本地准备。
