@@ -60,6 +60,7 @@ workload-aware-memory-offloading = true
 | Option | Default / meaning |
 | --- | --- |
 | `--images-dir PATH` | Required: trusted directory of local `<key>.json` manifests |
+| `--images-max-bytes N` | Optional soft target for the prepared image store; automatic GC reclaims unreferenced data and never deletes referenced templates |
 | `--cgroup-root PATH` | Required: writable delegated cgroup v2 with CPU/memory/PID enabled and `cgroup.kill` |
 | `--listen ADDRESS` | `127.0.0.1:8080` |
 | `--public-endpoint HOST:PORT` | Externally routed authority without scheme/path; required behind a proxy and for wildcard/port-zero listeners |

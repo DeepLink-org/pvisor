@@ -10,6 +10,7 @@ pub(super) struct RunningCache {
     child: Child,
     // Child::wait closes its own stdin; keep the owner lease outside Child.
     _owner: ChildStdin,
+    endpoint: String,
 }
 
 pub(super) fn worker(listen: String, image_store: Option<PathBuf>) -> anyhow::Result<()> {
@@ -73,7 +74,14 @@ pub(super) async fn start(
     Ok(RunningCache {
         child,
         _owner: owner,
+        endpoint: config.location,
     })
+}
+
+impl RunningCache {
+    pub(super) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 pub(super) async fn wait(child: &mut Option<RunningCache>) -> anyhow::Result<()> {

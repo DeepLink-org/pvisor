@@ -355,6 +355,34 @@ selected, startup fails. Cache-specific options require `--cache`. Cache and san
 retain separate endpoints, storage and authentication; the sandbox API key does not
 authorize cache requests.
 
+## Automatic image maintenance
+
+Sandbox serving owns the prepared image store under `<images-dir>/store`. It runs
+reclamation immediately after startup and every six hours; no timer, cron, or CLI
+call is required. Every `<images-dir>/<name>.json` manifest handle is a GC root, so
+published templates are never deleted as unreferenced data. Unreferenced revisions,
+content objects, abandoned imports, and stale projections are reclaimed. A malformed
+manifest pauses that sweep without deleting anything.
+
+`--images-max-bytes` is a soft target for this store. Reclamation stops at the target
+when possible; referenced data is never deleted to satisfy it, and the metrics
+snapshot reports `over_quota` when the target cannot be met. Without the option the
+store is unbounded but still reclaims unreferenced data.
+
+The authenticated host endpoint `GET /v1/image-metrics` returns the current snapshot:
+
+```sh
+curl --fail-with-body -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \
+  http://127.0.0.1:8080/v1/image-metrics
+```
+
+It reports `pool` (format, revisions, objects, bytes, projection usage), `gc` (run
+counts, failures, duration, reclaimed bytes, removed objects/revisions, quota
+state), and, when `--cache` is enabled, `cache` counters from the cache worker.
+The endpoint is authenticated by the same lifecycle key; metrics never include
+credentials. Cache-only serving has no sandbox HTTP listener; use
+`pvisor image stats --endpoint ...` for its counters.
+
 The daemon prepares sandbox resources first, then waits up to ten seconds for the
 cache worker's post-bind readiness acknowledgement before serving sandbox requests.
 A cache startup failure aborts startup; an unexpected component exit fails the

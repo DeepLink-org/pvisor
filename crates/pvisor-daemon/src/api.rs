@@ -378,6 +378,17 @@ pub trait DaemonService: Sized {
     /// shutdown; dropping it does not stop the task. Idle work holds a weak owner;
     /// accepted work can retain the state lock even after the loop is stopped.
     fn start_maintenance(self: &Arc<Self>) -> tokio::task::JoinHandle<()>;
+    /// Start prepared-template reclamation immediately and every six hours.
+    /// `images_dir` is the daemon template root; its manifests are roots.
+    /// `max_bytes` is a soft target for the prepared store. `cache_endpoint`
+    /// enables cache-worker counters in the metrics snapshot. Returns a task
+    /// handle that the caller aborts and awaits during shutdown.
+    fn start_image_maintenance(
+        self: &Arc<Self>,
+        images_dir: std::path::PathBuf,
+        max_bytes: Option<u64>,
+        cache_endpoint: Option<String>,
+    ) -> Result<tokio::task::JoinHandle<()>>;
 }
 
 /// Native VM owner; construction errors explicitly on hosts other than Linux x86-64.
