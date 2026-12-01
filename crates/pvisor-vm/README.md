@@ -1309,9 +1309,10 @@ PVISOR_VM_GUEST_CACHE=1 pvisor spawn --executor vm --safe -- YOUR_COMMAND
 
 协商 `FUSE_PVISOR_META`（init flag bit 41）后，guest 可以把宿主合并后的目录
 页缓存在 virtio-fs 内部。Overlay 的全部物理 lower 必须显式声明为
-`Immutable`，且 upper 的命名空间修改只通过该 VM 的文件系统连接进行；
+`Immutable`，或由已启用的逻辑目录缓存为每个非物理不可变层取得固定命名空间租约；
+upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 独立 `immutable_filesystem` share 和虚拟-only 文件系统也支持目录镜像。
-任一 lower 可变或未声明、普通 passthrough 或仅只读的挂载都在枚举前对
+任一 lower 缺少物理声明和逻辑租约、普通 passthrough 或仅只读的挂载都在枚举前对
 `READINDEX` 返回 `ENOSYS`，guest 在连接上记住拒绝，后续目录不再重试，
 并保留普通 FUSE lookup/readdir 和原有元数据期限，避免永久隐藏宿主新增文件。
 惰性只读 open 独立于此资格，目录镜像被拒绝时仍可使用。
@@ -1319,8 +1320,9 @@ PVISOR_VM_GUEST_CACHE=1 pvisor spawn --executor vm --safe -- YOUR_COMMAND
 [Rust native kernel](../../pvisor-kernel/README.md#experimental-selection) 只移植正项
 `READINDEX`，对符合条件的挂载默认开启；`PVISOR_VM_FS_RNGK_READINDEX=0` 单独关闭。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
-pVisor 协议。当前只向物理 lower 全部声明为 `Immutable`、无 DAX 共享区和宿主写回的
-OverlayFS 提供该设备能力。下面的完整目录、负项、`readdir` 和惰性 `OPEN`
+pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
+逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
+下面的完整目录、负项、`readdir` 和惰性 `OPEN`
 行为仍是 Linux FW 的能力。
 
 已导入且完整的目录上，lookup、getattr 所依赖的

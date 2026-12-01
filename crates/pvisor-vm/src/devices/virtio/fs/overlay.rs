@@ -12780,6 +12780,20 @@ mod tests {
             let negotiated = fs.init(FsOptions::PVISOR_DATA_OBJECT).unwrap();
             assert_eq!(negotiated.contains(FsOptions::PVISOR_DATA_OBJECT), data_contract);
             let ctx = root_context();
+            let page = super::super::guest_index::read_directory_page(
+                &fs,
+                ctx,
+                fuse::ROOT_ID,
+                0,
+                4096,
+            );
+            if stable && !per_layer {
+                let mut page = page.unwrap();
+                assert!(page.complete && !page.records.is_empty());
+                super::super::guest_index::cancel_directory_page(&fs, ctx, &mut page);
+            } else {
+                assert_eq!(page.unwrap_err().raw_os_error(), Some(bindings::LINUX_ENOSYS));
+            }
             let entry = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap();
             let receipt = fs
                 .open_for_reply(ctx, entry.inode, false, libc::O_RDONLY as u32, true)
