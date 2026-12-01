@@ -64,11 +64,33 @@ impl Store {
     /// `options.all` requires that no pull, build or import is writing the
     /// pool; the default grace period protects an in-flight publication.
     pub fn prune_images(&self, options: &PoolPruneOptions) -> anyhow::Result<PoolPruneReport> {
+        self.prune_images_with_roots(&[], options)
+    }
+
+    /// Reclaim the pool while treating additional immutable handles as roots.
+    ///
+    /// Owners such as the daemon's prepared-template catalog can pass handles
+    /// that are not in the Docker catalog. Handles without a local revision are
+    /// ignored because they have no local objects to protect.
+    pub fn prune_images_with_roots(
+        &self,
+        extra_roots: &[String],
+        options: &PoolPruneOptions,
+    ) -> anyhow::Result<PoolPruneReport> {
         let _guard = self.lock()?;
         self.ensure_no_retired_instances()?;
         let catalog = self.catalog()?;
         let instances = self.all()?;
-        let roots = self.local_pool_roots(&catalog, &instances)?;
+        let mut roots: BTreeSet<_> = self
+            .local_pool_roots(&catalog, &instances)?
+            .into_iter()
+            .collect();
+        for handle in extra_roots {
+            if crate::image::cache::pool_contains_handle(&self.images.pool(), handle)? {
+                roots.insert(handle.clone());
+            }
+        }
+        let roots: Vec<_> = roots.into_iter().collect();
         let mut report = self.images.prune_pool(&roots, options)?;
         if !options.dry_run {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -175,6 +197,30 @@ mod tests {
         assert_eq!(store.pool_usage().unwrap().revisions, 1);
         assert_eq!(store.pool_usage().unwrap().roots, 1);
         store.verify_images().unwrap();
+    }
+
+    #[test]
+    fn external_roots_protect_prepared_templates_without_a_catalog_entry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = Store::open(temporary.path().join("docker")).unwrap();
+        let source = ImageStore::new(Some(temporary.path().join("source"))).unwrap();
+        let keep = publish(&store, &source, "prepared:keep", b'c', b"keep");
+        let _stale = publish(&store, &source, "prepared:stale", b'd', b"stale");
+        let roots = [keep.cache.handle.clone()];
+        let report = store
+            .prune_images_with_roots(
+                &roots,
+                &PoolPruneOptions {
+                    all: true,
+                    ..PoolPruneOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.removed_revisions, 1);
+        assert!(store.images.pool_usage(0).unwrap().format.is_some());
+        // The kept handle remains addressable through the pool.
+        let pool = store.images.pool();
+        assert!(crate::image::cache::pool_contains_handle(&pool, &roots[0]).unwrap());
     }
 
     #[test]
