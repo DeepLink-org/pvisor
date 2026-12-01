@@ -505,6 +505,14 @@ pub struct Config {
     /// The default value for this option is `false`.
     pub writeback: bool,
 
+    /// Report close-time FLUSH as unsupported. The guest still waits for dirty
+    /// pages and checks mapping errors, but skips the backend FLUSH round trip
+    /// because synchronous writes surface errors on WRITE. Only valid when the
+    /// caller owns the tree exclusively and writeback caching is disabled.
+    ///
+    /// The default value for this option is `false`.
+    pub no_flush: bool,
+
     /// The path of the root directory.
     ///
     /// The default is `/`.
@@ -544,6 +552,7 @@ impl Default for Config {
             attr_timeout: Duration::from_secs(5),
             cache_policy: Default::default(),
             writeback: false,
+            no_flush: false,
             root_dir: String::from("/"),
             xattr: true,
             proc_sfd_rawfd: None,
@@ -2668,6 +2677,12 @@ impl FileSystem for PassthroughFs {
         handle: Handle,
         _lock_owner: u64,
     ) -> io::Result<()> {
+        // The guest retries no FLUSH after ENOSYS and still performs its
+        // writeback wait and mapping-error check before this request. Guest
+        // writeback needs FLUSH to drain, so keep it whenever negotiated.
+        if self.cfg.no_flush && !self.writeback.load(Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
         let lease = self.lease_handle(inode, handle)?;
         self.flush_leased(&lease)
     }
@@ -3191,6 +3206,57 @@ mod tests {
         assert_eq!(attr.st_mode & libc::S_IFMT, libc::S_IFCHR);
         assert_eq!(attr.st_rdev, 0);
         fs.forget(ctx, entry.inode, 1);
+    }
+
+    #[test]
+    fn exclusive_root_flush_reports_unsupported_without_a_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                no_flush: true,
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let error = fs.flush(root_context(), 1, 0, 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
+    }
+
+    #[test]
+    fn negotiated_guest_writeback_keeps_flush_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                no_flush: true,
+                writeback: true,
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        fs.init(FsOptions::WRITEBACK_CACHE).unwrap();
+        let error = fs.flush(root_context(), 1, 0, 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn default_flush_still_requires_a_live_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let error = fs.flush(root_context(), 1, 0, 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]

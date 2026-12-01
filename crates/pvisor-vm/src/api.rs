@@ -293,7 +293,10 @@ pub trait VmConfiguration: Sized {
     /// caller keeps the directory private to this VM for the attachment lifetime:
     /// no other mount, VM or host writer may change its contents, metadata or
     /// namespace. Data retains close-to-open caching and mmap support; already-open
-    /// mappings across VMs still require caller synchronization. Use `filesystem`
+    /// mappings across VMs still require caller synchronization. On Linux, a
+    /// writable attachment with nonzero validity also reports close-time FLUSH
+    /// as unsupported; writes remain synchronous and explicit fsync still
+    /// synchronizes. Use `filesystem`
     /// for shared trees and `immutable_filesystem` for the supported read-only DAX
     /// contract. Windows/WHP returns Unsupported.
     fn filesystem_with_metadata_ttl(
