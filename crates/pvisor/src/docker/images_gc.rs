@@ -15,6 +15,11 @@ impl Store {
             .values()
             .chain(instances.iter().map(|instance| &instance.image))
         {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(published) = super::early_image::published_cache(self, image)? {
+                roots.insert(published.handle);
+                continue;
+            }
             let handle = &image.cache.handle;
             if !handle.starts_with("pvisor-image-pack:v1:") && !handle.starts_with("pvisor-v2:") {
                 continue;
@@ -55,9 +60,9 @@ impl Store {
     /// Reclaim unreferenced local pool revisions and content objects.
     ///
     /// Catalog tags and containers pin their immutable revisions. Interrupted
-    /// import staging is reclaimed first. `options.all` requires that no pull,
-    /// build or import is writing the pool; the default grace period protects
-    /// an in-flight publication from a concurrent sweep.
+    /// import staging and unreferenced cold imports are also reclaimed.
+    /// `options.all` requires that no pull, build or import is writing the
+    /// pool; the default grace period protects an in-flight publication.
     pub fn prune_images(&self, options: &PoolPruneOptions) -> anyhow::Result<PoolPruneReport> {
         let _guard = self.lock()?;
         self.ensure_no_retired_instances()?;
@@ -66,6 +71,8 @@ impl Store {
         let roots = self.local_pool_roots(&catalog, &instances)?;
         let mut report = self.images.prune_pool(&roots, options)?;
         if !options.dry_run {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            super::early_image::collect(self)?;
             report.removed_staging = self.images.prune_staging()?;
             let until = options
                 .until
