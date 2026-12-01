@@ -265,6 +265,28 @@ they change the offsets and cookies of the unfinished directory snapshot.
 The triggering lookup validates inode IDs and attributes before consuming its
 imported reference, matching the ordinary lookup path.
 
+### Synchronous killpriv capability
+
+`patches/0060-fuse-sync-killpriv.patch` adds the pVisor-specific
+`FUSE_PVISOR_SYNC_KILLPRIV` init capability (bit 46). The host offers it only
+for a writable passthrough attachment that has the exclusive metadata-TTL /
+FLUSH-elision contract and no guest writeback; overlay, managed, shared, DAX
+and writeback attachments keep the ordinary path. With
+`FUSE_HANDLE_KILLPRIV_V2` negotiated, the guest skips only
+`security_inode_need_killpriv()`'s `security.capability` query before a write.
+Suid/sgid selection and local mode handling remain in `file_remove_privs()`,
+so an unprivileged writer still clears those bits locally and through the
+backing write. The server must remove file capabilities synchronously on every
+backing write; the passthrough `pwrite` path does. An old guest does not
+advertise the bit and keeps the query. The guest advertises it only when
+`CONFIG_SECURITY` is disabled, so another `inode_killpriv` LSM never loses its
+check; the current product configuration leaves it disabled. A restored
+snapshot carrying the bit is
+accepted only while the current server still satisfies the same requirement.
+`fw/tests/test_sync_killpriv_contract.py` compiles the actual patched guard with
+observable stubs; guest capability, suid, xattr and backing-write behavior
+remain integration coverage.
+
 With negotiated `FUSE_PVISOR_WRITEBACK` (bit 42) and WRITEBACK_CACHE, ordinary
 cached writes and closes retain inode/handle leases in a connection-local queue.
 The queue uses ordinary FUSE WRITE requests and a bounded 10 ms submission

@@ -953,7 +953,7 @@ ENOENT; they do not disable caching for unrelated rootfs misses. Prefix comparis
 uses path components, so an excluded `tmp/private` does not protect `tmp/private2`.
 Existing COMPLETE directory-image negatives remain separate guest-side behavior.
 
-No new kernel protocol or capability bit is added. Profiles emit explicit
+This negative-entry experiment adds no new kernel protocol or capability bit. Profiles emit explicit
 `negative_entry_cache_requested`/`negative_entry_cache_enabled` units 0/1 for
 each Overlay owner. Enabled describes configured ownership/qualification;
 `negative_entry_cache_replies` counts returned cacheable negative Entries,
@@ -1151,7 +1151,10 @@ guest 属性与 entry TTL 保持原值；本实验不修改内核、KEEP_CACHE�
 共享目录、卷、只读目录和 managed share 仍为零。该显式选择要求调用方保证
 目录在 attachment 生命周期内不被其他挂载、VM 或宿主写入改变。数据保留
 close-to-open 策略与 mmap 支持；这不提供跨 VM 已打开映射的一致性协议，
-并发写与映射仍由调用方同步。Overlay 的缓存策略不受此影响。
+并发写与映射仍由调用方同步。该独占 root 还会协商同步 killpriv：guest
+省略每次写前的 `security.capability` 查询，backing write 同步清除 file
+capabilities，suid/sgid 仍由 guest 的 `file_remove_privs` 处理；共享目录、
+managed share、overlay 和 writeback 不启用。Overlay 的缓存策略不受此影响。
 
 `VmConfiguration::read_only_filesystem(tag, path)` 在宿主适配器拒绝所有
 文件系统修改请求，供容器只读 bind mount 使用。所有平台使用同一声明；

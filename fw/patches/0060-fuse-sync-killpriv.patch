@@ -1,0 +1,363 @@
+Subject: [PATCH] fuse: skip the client capability query when the server removes caps
+
+With FUSE_HANDLE_KILLPRIV_V2 the server owns suid/sgid and file-capability handling for writes. The client still calls security_inode_need_killpriv(), which issues a getxattr("security.capability") round trip for every written file. A pVisor-specific init capability lets the client skip only that query when the backing write synchronously removes capabilities; suid/sgid and local mode handling stay in file_remove_privs().
+
+--- a/include/uapi/linux/fuse.h
++++ b/include/uapi/linux/fuse.h
+@@ -460,60 +460,62 @@
+ #define FUSE_MAX_PAGES		(1 << 22)
+ #define FUSE_CACHE_SYMLINKS	(1 << 23)
+ #define FUSE_NO_OPENDIR_SUPPORT (1 << 24)
+ #define FUSE_EXPLICIT_INVAL_DATA (1 << 25)
+ #define FUSE_MAP_ALIGNMENT	(1 << 26)
+ #define FUSE_SUBMOUNTS		(1 << 27)
+ #define FUSE_HANDLE_KILLPRIV_V2	(1 << 28)
+ #define FUSE_SETXATTR_EXT	(1 << 29)
+ #define FUSE_INIT_EXT		(1 << 30)
+ #define FUSE_INIT_RESERVED	(1 << 31)
+ /* bits 32..63 get shifted down 32 bits into the flags2 field */
+ #define FUSE_SECURITY_CTX	(1ULL << 32)
+ #define FUSE_HAS_INODE_DAX	(1ULL << 33)
+ #define FUSE_CREATE_SUPP_GROUP	(1ULL << 34)
+ #define FUSE_HAS_EXPIRE_ONLY	(1ULL << 35)
+ #define FUSE_DIRECT_IO_ALLOW_MMAP (1ULL << 36)
+ #define FUSE_PASSTHROUGH	(1ULL << 37)
+ #define FUSE_NO_EXPORT_SUPPORT	(1ULL << 38)
+ #define FUSE_HAS_RESEND		(1ULL << 39)
+ 
+ /* Obsolete alias for FUSE_DIRECT_IO_ALLOW_MMAP */
+ #define FUSE_DIRECT_IO_RELAX	FUSE_DIRECT_IO_ALLOW_MMAP
+ #define FUSE_ALLOW_IDMAP	(1ULL << 40)
+ #define FUSE_PVISOR_META	(1ULL << 41)
+ /* Guest-owned asynchronous, cross-file writeback. */
+ #define FUSE_PVISOR_WRITEBACK	(1ULL << 42)
+ /* Read-only lower close: preserve guest checks, omit only backend FLUSH. */
+ #define FUSE_PVISOR_LOCAL_FLUSH	(1ULL << 43)
+ /* FUSE_OPEN replies append a fixed u64 size, including unmarked opens. */
+ #define FUSE_PVISOR_DATA_OBJECT	(1ULL << 44)
++/* Writes synchronously remove file capabilities on the backing file. */
++#define FUSE_PVISOR_SYNC_KILLPRIV	(1ULL << 46)
+ 
+ /**
+  * CUSE INIT request/reply flags
+  *
+  * CUSE_UNRESTRICTED_IOCTL:  use unrestricted ioctl
+  */
+ #define CUSE_UNRESTRICTED_IOCTL	(1 << 0)
+ 
+ /**
+  * Release flags
+  */
+ #define FUSE_RELEASE_FLUSH	(1 << 0)
+ #define FUSE_RELEASE_FLOCK_UNLOCK	(1 << 1)
+ 
+ /**
+  * Getattr flags
+  */
+ #define FUSE_GETATTR_FH		(1 << 0)
+ 
+ /**
+  * Lock flags
+  */
+ #define FUSE_LK_FLOCK		(1 << 0)
+ 
+ /**
+  * WRITE flags
+  *
+  * FUSE_WRITE_CACHE: delayed write from page cache, file handle is guessed
+  * FUSE_WRITE_LOCKOWNER: lock_owner field is valid
+  * FUSE_WRITE_KILL_SUIDGID: kill suid and sgid bits
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1254,60 +1254,61 @@
+ #endif
+ 
+ /*
+  *	Umount options
+  */
+ 
+ #define MNT_FORCE	0x00000001	/* Attempt to forcibily umount */
+ #define MNT_DETACH	0x00000002	/* Just detach from the tree */
+ #define MNT_EXPIRE	0x00000004	/* Mark for expiry */
+ #define UMOUNT_NOFOLLOW	0x00000008	/* Don't follow symlink on umount */
+ #define UMOUNT_UNUSED	0x80000000	/* Flag guaranteed to be unused */
+ 
+ /* sb->s_iflags */
+ #define SB_I_CGROUPWB	0x00000001	/* cgroup-aware writeback enabled */
+ #define SB_I_NOEXEC	0x00000002	/* Ignore executables on this fs */
+ #define SB_I_NODEV	0x00000004	/* Ignore devices on this fs */
+ #define SB_I_STABLE_WRITES 0x00000008	/* don't modify blks until WB is done */
+ 
+ /* sb->s_iflags to limit user namespace mounts */
+ #define SB_I_USERNS_VISIBLE		0x00000010 /* fstype already mounted */
+ #define SB_I_IMA_UNVERIFIABLE_SIGNATURE	0x00000020
+ #define SB_I_UNTRUSTED_MOUNTER		0x00000040
+ #define SB_I_EVM_HMAC_UNSUPPORTED	0x00000080
+ 
+ #define SB_I_SKIP_SYNC	0x00000100	/* Skip superblock at global sync */
+ #define SB_I_PERSB_BDI	0x00000200	/* has a per-sb bdi */
+ #define SB_I_TS_EXPIRY_WARNED 0x00000400 /* warned about timestamp range expiry */
+ #define SB_I_RETIRED	0x00000800	/* superblock shouldn't be reused */
+ #define SB_I_NOUMASK	0x00001000	/* VFS does not apply umask */
+ #define SB_I_NOIDMAP	0x00002000	/* No idmapped mounts on this superblock */
++#define SB_I_PVISOR_SYNC_KILLPRIV 0x00004000 /* Backing write removes file caps */
+ 
+ /* Possible states of 'frozen' field */
+ enum {
+ 	SB_UNFROZEN = 0,		/* FS is unfrozen */
+ 	SB_FREEZE_WRITE	= 1,		/* Writes, dir ops, ioctls frozen */
+ 	SB_FREEZE_PAGEFAULT = 2,	/* Page faults stopped as well */
+ 	SB_FREEZE_FS = 3,		/* For internal FS use (e.g. to stop
+ 					 * internal threads if needed) */
+ 	SB_FREEZE_COMPLETE = 4,		/* ->freeze_fs finished successfully */
+ };
+ 
+ #define SB_FREEZE_LEVELS (SB_FREEZE_COMPLETE - 1)
+ 
+ struct sb_writers {
+ 	unsigned short			frozen;		/* Is sb frozen? */
+ 	int				freeze_kcount;	/* How many kernel freeze requests? */
+ 	int				freeze_ucount;	/* How many userspace freeze requests? */
+ 	struct percpu_rw_semaphore	rw_sem[SB_FREEZE_LEVELS];
+ };
+ 
+ struct super_block {
+ 	struct list_head	s_list;		/* Keep this first */
+ 	dev_t			s_dev;		/* search index; _not_ kdev_t */
+ 	unsigned char		s_blocksize_bits;
+ 	unsigned long		s_blocksize;
+ 	loff_t			s_maxbytes;	/* Max file size */
+ 	struct file_system_type	*s_type;
+ 	const struct super_operations	*s_op;
+ 	const struct dquot_operations	*dq_op;
+ 	const struct quotactl_ops	*s_qcop;
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -2105,81 +2105,88 @@
+ 
+ void touch_atime(const struct path *path)
+ {
+ 	struct vfsmount *mnt = path->mnt;
+ 	struct inode *inode = d_inode(path->dentry);
+ 
+ 	if (!atime_needs_update(path, inode))
+ 		return;
+ 
+ 	if (!sb_start_write_trylock(inode->i_sb))
+ 		return;
+ 
+ 	if (mnt_get_write_access(mnt) != 0)
+ 		goto skip_update;
+ 	/*
+ 	 * File systems can error out when updating inodes if they need to
+ 	 * allocate new space to modify an inode (such is the case for
+ 	 * Btrfs), but since we touch atime while walking down the path we
+ 	 * really don't care if we failed to update the atime of the file,
+ 	 * so just ignore the return value.
+ 	 * We may also fail on filesystems that have the ability to make parts
+ 	 * of the fs read only, e.g. subvolumes in Btrfs.
+ 	 */
+ 	inode_update_time(inode, S_ATIME);
+ 	mnt_put_write_access(mnt);
+ skip_update:
+ 	sb_end_write(inode->i_sb);
+ }
+ EXPORT_SYMBOL(touch_atime);
+ 
++static bool pvisor_sync_killpriv(const struct inode *inode)
++{
++	return inode->i_sb->s_iflags & SB_I_PVISOR_SYNC_KILLPRIV;
++}
++
+ /*
+  * Return mask of changes for notify_change() that need to be done as a
+  * response to write or truncate. Return 0 if nothing has to be changed.
+  * Negative value on error (change should be denied).
+  */
+ int dentry_needs_remove_privs(struct mnt_idmap *idmap,
+ 			      struct dentry *dentry)
+ {
+ 	struct inode *inode = d_inode(dentry);
+ 	int mask = 0;
+ 	int ret;
+ 
+ 	if (IS_NOSEC(inode))
+ 		return 0;
+ 
+ 	mask = setattr_should_drop_suidgid(idmap, inode);
+-	ret = security_inode_need_killpriv(dentry);
+-	if (ret < 0)
+-		return ret;
+-	if (ret)
+-		mask |= ATTR_KILL_PRIV;
++	if (!pvisor_sync_killpriv(inode)) {
++		ret = security_inode_need_killpriv(dentry);
++		if (ret < 0)
++			return ret;
++		if (ret)
++			mask |= ATTR_KILL_PRIV;
++	}
+ 	return mask;
+ }
+ 
+ static int __remove_privs(struct mnt_idmap *idmap,
+ 			  struct dentry *dentry, int kill)
+ {
+ 	struct iattr newattrs;
+ 
+ 	newattrs.ia_valid = ATTR_FORCE | kill;
+ 	/*
+ 	 * Note we call this on write, so notify_change will not
+ 	 * encounter any conflicting delegations:
+ 	 */
+ 	return notify_change(idmap, dentry, &newattrs, NULL);
+ }
+ 
+ int file_remove_privs_flags(struct file *file, unsigned int flags)
+ {
+ 	struct dentry *dentry = file_dentry(file);
+ 	struct inode *inode = file_inode(file);
+ 	int error = 0;
+ 	int kill;
+ 
+ 	if (IS_NOSEC(inode) || !S_ISREG(inode->i_mode))
+ 		return 0;
+ 
+ 	kill = dentry_needs_remove_privs(file_mnt_idmap(file), dentry);
+ 	if (kill < 0)
+ 		return kill;
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1368,60 +1368,68 @@
+ 			    (flags & FUSE_PASSTHROUGH) &&
+ 			    arg->max_stack_depth > 0 &&
+ 			    arg->max_stack_depth <= FILESYSTEM_MAX_STACK_DEPTH &&
+ 			    !(flags & FUSE_WRITEBACK_CACHE))  {
+ 				fc->passthrough = 1;
+ 				fc->max_stack_depth = arg->max_stack_depth;
+ 				fm->sb->s_stack_depth = arg->max_stack_depth;
+ 			}
+ 			if (flags & FUSE_NO_EXPORT_SUPPORT)
+ 				fm->sb->s_export_op = &fuse_export_fid_operations;
+ 			if (flags & FUSE_ALLOW_IDMAP) {
+ 				if (fc->default_permissions)
+ 					fm->sb->s_iflags &= ~SB_I_NOIDMAP;
+ 				else
+ 					ok = false;
+ 			}
+ 			if (flags & FUSE_PVISOR_LOCAL_FLUSH) {
+ 				if (fc->writeback_cache || !fc->no_lock || !fc->no_flock)
+ 					ok = false;
+ 				else
+ 					fc->pvisor_local_flush = 1;
+ 			}
+ 			if (flags & FUSE_PVISOR_DATA_OBJECT) {
+ 				if (fc->writeback_cache || !fc->no_lock || !fc->no_flock ||
+ 				    (flags & (FUSE_PASSTHROUGH | FUSE_HAS_INODE_DAX |
+ 					      FUSE_MAP_ALIGNMENT)))
+ 					ok = false;
+ 				else
+ 					fc->pvisor_data_object = 1;
+ 			}
++			if (flags & FUSE_PVISOR_SYNC_KILLPRIV) {
++				if (!fc->handle_killpriv_v2 || fc->writeback_cache ||
++				    (flags & FUSE_PVISOR_WRITEBACK) ||
++				    IS_ENABLED(CONFIG_SECURITY))
++					ok = false;
++				else
++					fm->sb->s_iflags |= SB_I_PVISOR_SYNC_KILLPRIV;
++			}
+ 			if (flags & FUSE_PVISOR_META)
+ 				fc->pvisor_meta = 1;
+ 			if ((flags & FUSE_PVISOR_WRITEBACK) && fc->writeback_cache &&
+ 			    fc->no_lock && fc->no_flock &&
+ 			    fuse_pvisor_wb_enable(fm))
+ 				ok = false;
+ 		} else {
+ 			ra_pages = fc->max_read / PAGE_SIZE;
+ 			fc->no_lock = 1;
+ 			fc->no_flock = 1;
+ 		}
+ 
+ 		fm->sb->s_bdi->ra_pages =
+ 				min(fm->sb->s_bdi->ra_pages, ra_pages);
+ 		/*
+ 		 * Sequential reads use the whole window the server granted.
+ 		 * The block-layer default is 128 KiB; fc->max_pages is up to 1 MiB.
+ 		 */
+ 		if (fc->max_pages > fm->sb->s_bdi->ra_pages)
+ 			fm->sb->s_bdi->ra_pages = fc->max_pages;
+ 		fc->minor = arg->minor;
+ 		fc->max_write = arg->minor < 5 ? 4096 : arg->max_write;
+ 		fc->max_write = max_t(unsigned, 4096, fc->max_write);
+ 		fc->conn_init = 1;
+ 	}
+ 	kfree(ia);
+ 
+ 	if (!ok) {
+ 		fc->conn_init = 0;
+ 		fc->conn_error = 1;
+@@ -1430,60 +1438,62 @@
+ 	fuse_set_initialized(fc);
+ 	wake_up_all(&fc->blocked_waitq);
+ }
+ 
+ void fuse_send_init(struct fuse_mount *fm)
+ {
+ 	struct fuse_init_args *ia;
+ 	u64 flags;
+ 
+ 	ia = kzalloc(sizeof(*ia), GFP_KERNEL | __GFP_NOFAIL);
+ 
+ 	ia->in.major = FUSE_KERNEL_VERSION;
+ 	ia->in.minor = FUSE_KERNEL_MINOR_VERSION;
+ 	ia->in.max_readahead = fm->sb->s_bdi->ra_pages * PAGE_SIZE;
+ 	flags =
+ 		FUSE_ASYNC_READ | FUSE_POSIX_LOCKS | FUSE_ATOMIC_O_TRUNC |
+ 		FUSE_EXPORT_SUPPORT | FUSE_BIG_WRITES | FUSE_DONT_MASK |
+ 		FUSE_SPLICE_WRITE | FUSE_SPLICE_MOVE | FUSE_SPLICE_READ |
+ 		FUSE_FLOCK_LOCKS | FUSE_HAS_IOCTL_DIR | FUSE_AUTO_INVAL_DATA |
+ 		FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO | FUSE_ASYNC_DIO |
+ 		FUSE_WRITEBACK_CACHE | FUSE_NO_OPEN_SUPPORT |
+ 		FUSE_PARALLEL_DIROPS | FUSE_HANDLE_KILLPRIV | FUSE_POSIX_ACL |
+ 		FUSE_ABORT_ERROR | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS |
+ 		FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA |
+ 		FUSE_HANDLE_KILLPRIV_V2 | FUSE_SETXATTR_EXT | FUSE_INIT_EXT |
+ 		FUSE_SECURITY_CTX | FUSE_CREATE_SUPP_GROUP |
+ 		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
+ 		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
+ 		FUSE_PVISOR_META | FUSE_PVISOR_WRITEBACK |
+ 		FUSE_PVISOR_LOCAL_FLUSH | FUSE_PVISOR_DATA_OBJECT;
++	if (!IS_ENABLED(CONFIG_SECURITY))
++		flags |= FUSE_PVISOR_SYNC_KILLPRIV;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;
+ 	if (fuse_is_inode_dax_mode(fm->fc->dax_mode))
+ 		flags |= FUSE_HAS_INODE_DAX;
+ #endif
+ 	if (fm->fc->auto_submounts)
+ 		flags |= FUSE_SUBMOUNTS;
+ 	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
+ 		flags |= FUSE_PASSTHROUGH;
+ 
+ 	ia->in.flags = flags;
+ 	ia->in.flags2 = flags >> 32;
+ 
+ 	ia->args.opcode = FUSE_INIT;
+ 	ia->args.in_numargs = 1;
+ 	ia->args.in_args[0].size = sizeof(ia->in);
+ 	ia->args.in_args[0].value = &ia->in;
+ 	ia->args.out_numargs = 1;
+ 	/* Variable length argument used for backward compatibility
+ 	   with interface version < 7.5.  Rest of init_out is zeroed
+ 	   by do_get_request(), so a short reply is not a problem */
+ 	ia->args.out_argvar = true;
+ 	ia->args.out_args[0].size = sizeof(ia->out);
+ 	ia->args.out_args[0].value = &ia->out;
+ 	ia->args.force = true;
+ 	ia->args.nocreds = true;
+ 	ia->args.end = process_init_reply;
+ 
+ 	if (fuse_simple_background(fm, &ia->args, GFP_KERNEL) != 0)

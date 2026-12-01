@@ -410,6 +410,13 @@ pub trait FileSystem {
         Vec::new()
     }
 
+    /// The server synchronously removes file capabilities on every write.
+    /// Guests may then skip their own capability query; suid/sgid handling
+    /// remains local.
+    fn pvisor_sync_killpriv(&self) -> bool {
+        false
+    }
+
     fn capture_state(&self) -> io::Result<super::snapshot::FsSnapshot> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

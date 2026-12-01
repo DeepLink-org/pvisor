@@ -183,6 +183,10 @@ impl Fs {
                 semantics: device_config.semantics,
                 attr_timeout: metadata_timeout,
                 entry_timeout: metadata_timeout,
+                // A nonzero TTL is the caller's exclusive-ownership promise;
+                // synchronous writes then need no close-time FLUSH round trip.
+                #[cfg(target_os = "linux")]
+                no_flush: !metadata_timeout.is_zero(),
                 ..Default::default()
             });
 
@@ -631,6 +635,8 @@ mod tests {
             let cfg = fs.passthrough_cfg.unwrap();
             assert_eq!(cfg.attr_timeout, Duration::from_secs(1));
             assert_eq!(cfg.entry_timeout, Duration::from_secs(1));
+            #[cfg(target_os = "linux")]
+            assert!(cfg.no_flush);
             assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
         }
     }
@@ -655,6 +661,8 @@ mod tests {
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
+                #[cfg(target_os = "linux")]
+                assert!(!cfg.no_flush);
                 assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
             }
         }
@@ -682,6 +690,8 @@ mod tests {
         let cfg = fs.passthrough_cfg.unwrap();
         assert_eq!(cfg.attr_timeout, Duration::ZERO);
         assert_eq!(cfg.entry_timeout, Duration::ZERO);
+        #[cfg(target_os = "linux")]
+        assert!(!cfg.no_flush);
     }
 
     #[test]
@@ -704,6 +714,8 @@ mod tests {
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
+                #[cfg(target_os = "linux")]
+                assert!(!cfg.no_flush);
                 assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
             }
         }
