@@ -822,6 +822,49 @@ jobs:
           path: ${{ runner.temp }}/podman-contracts/
           if-no-files-found: error
 
+  trajectory-replay:
+    name: Terminal-Bench tool-call replay / Linux KVM / shard ${{ matrix.shard }}
+    needs: linux-product
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: podman-runtime
+          path: ${{ runner.temp }}/trajectory-runtime
+      - name: Prepare pVisor and KVM
+        run: |
+          tar -xzf "$RUNNER_TEMP/trajectory-runtime/podman-runtime.tgz" -C "$RUNNER_TEMP/trajectory-runtime"
+          test -x "$RUNNER_TEMP/trajectory-runtime/pvisor"
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+      - name: Replay every trajectory in the shard
+        env:
+          PVISOR_BIN: ${{ runner.temp }}/trajectory-runtime/pvisor
+          PVISOR_GUEST_KERNEL: linux
+          WORK_ROOT: ${{ runner.temp }}/trajectory-replay
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          mkdir -p "$WORK_ROOT"
+          python3 examples/pvisor/09-trajectory-replay/corpus.py --shard "$SHARD" 2>&1 | tee "$WORK_ROOT/runner.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: terminal-bench-trajectory-replay-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/trajectory-replay/**/*.log
+            ${{ runner.temp }}/trajectory-replay/**/summary.json
+            ${{ runner.temp }}/trajectory-replay/**/replay.json
+            ${{ runner.temp }}/trajectory-replay/**/bundle.json
+          if-no-files-found: error
+
   gateway-features:
     name: Gateway-enabled runtime and CLI / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -956,7 +999,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [agent-plugins, checks, python, firmware, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
+    needs: [agent-plugins, checks, python, firmware, native-components, rust-test, linux-product, cli-test, podman-contracts, trajectory-replay, gateway-features, pvisor-isolation-regression, examples, spec-fixtures, windows, feature-inventory, feature-cases, feature-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
