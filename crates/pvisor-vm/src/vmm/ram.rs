@@ -9,6 +9,52 @@ use vm_memory::{FileOffset, GuestAddress, GuestMemory, GuestMemoryMmap, GuestMem
 
 pub use crate::api::RamReclaim;
 
+const DIRECT_RING_GPA: GuestAddress = GuestAddress(1 << 32);
+const DIRECT_RING_SIZE: usize = 4096 + 2 * 1024 * 1024;
+
+pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+
+        let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
+        )?;
+        let file = File::options().read(true).write(true).open(path)?;
+        let required = SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL;
+        if file.metadata()?.len() != DIRECT_RING_SIZE as u64
+            || !SealFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GET_SEALS)?).contains(required)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "direct ring needs a fixed-size sealed memfd",
+            ));
+        }
+        Ok(Arc::new(file))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn map_direct_ring(
+    memory: GuestMemoryMmap,
+    file: Arc<File>,
+) -> std::io::Result<GuestMemoryMmap> {
+    use vm_memory::{mmap::MmapRegionBuilder, GuestRegionMmap};
+
+    let region = MmapRegionBuilder::new(DIRECT_RING_SIZE)
+        .with_file_offset(FileOffset::from_arc(file, 0))
+        .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+        .with_mmap_flags(libc::MAP_SHARED)
+        .build()
+        .map_err(std::io::Error::other)?;
+    let region = GuestRegionMmap::new(region, DIRECT_RING_GPA)
+        .ok_or_else(|| std::io::Error::other("invalid direct ring address"))?;
+    memory
+        .insert_region(Arc::new(region))
+        .map_err(std::io::Error::other)
+}
+
 // Diagnostics only: keep syscall ordering and errno handling unchanged.
 struct ReclaimPhase {
     stage: &'static str,

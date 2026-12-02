@@ -38,6 +38,11 @@ pub enum MuxerRx {
         local_port: u32,
         peer_port: u32,
     },
+    ShutdownWrite {
+        local_port: u32,
+        peer_port: u32,
+        fwd_cnt: u32,
+    },
     GetnameResponse {
         local_port: u32,
         peer_port: u32,
@@ -901,7 +906,9 @@ impl VsockMuxer {
         let mut proxy_map = self.proxy_map.write().unwrap();
 
         if let Some(proxy) = proxy_map.get(&id) {
-            if let Some(update) = proxy.lock().unwrap().confirm_connect(pkt) {
+            let update = proxy.lock().unwrap().confirm_connect(pkt);
+            drop(proxy_map);
+            if let Some(update) = update {
                 self.process_proxy_update(id, update);
             }
         } else if let Some(ref mut ipc_map) = &mut self.unix_ipc_port_map {
@@ -919,7 +926,7 @@ impl VsockMuxer {
                 }
                 let rxq = self.rxq.clone();
 
-                let mut unix = UnixProxy::new(
+                let Ok(mut unix) = UnixProxy::new(
                     id,
                     pkt.dst_port(),
                     pkt.src_port(),
@@ -930,17 +937,38 @@ impl VsockMuxer {
                         rxq,
                     },
                     path.to_path_buf(),
-                )
-                .unwrap();
+                ) else {
+                    let rx = MuxerRx::Reset {
+                        local_port: pkt.dst_port(),
+                        peer_port: pkt.src_port(),
+                    };
+                    push_packet(self.cid, rx, &self.rxq, queue, mem);
+                    return;
+                };
                 let tsi = TsiConnectReq {
                     peer_port: 0,
                     addr: SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0).into(),
                 };
                 let update = unix.connect(pkt, tsi);
-                unix.confirm_connect(pkt);
+                let update = unix.confirm_connect(pkt).unwrap_or(update);
                 proxy_map.insert(id, Mutex::new(Box::new(unix)));
+                drop(proxy_map);
                 self.process_proxy_update(id, update);
+                return;
             }
+        }
+        if pkt.dst_port() == defs::DIRECT_INET_PORT {
+            let rx = MuxerRx::Reset {
+                local_port: pkt.dst_port(),
+                peer_port: pkt.src_port(),
+            };
+            push_packet(
+                self.cid,
+                rx,
+                &self.rxq,
+                self.queue.as_ref().unwrap(),
+                self.mem.as_ref().unwrap(),
+            );
         }
     }
 
@@ -952,7 +980,14 @@ impl VsockMuxer {
             .read()
             .unwrap()
             .get(&id)
-            .map(|proxy| proxy.lock().unwrap().process_op_response(pkt));
+            .map(|proxy| {
+                let mut proxy = proxy.lock().unwrap();
+                let mut update = proxy.process_op_response(pkt);
+                if let Some((id, fd, events)) = update.polling.take() {
+                    self.update_polling(id, fd, events);
+                }
+                update
+            });
         update
             .as_ref()
             .and_then(|u| u.push_accept)
@@ -1001,14 +1036,15 @@ impl VsockMuxer {
     fn process_stream_rw(&self, pkt: &VsockPacket) {
         debug!("OP_RW");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
-            debug!(
-                "allowing OP_RW: src={} dst={}",
-                pkt.src_port(),
-                pkt.dst_port()
-            );
+        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy_lock| {
             let mut proxy = proxy_lock.lock().unwrap();
-            let update = proxy.sendmsg(pkt);
+            let mut update = proxy.sendmsg(pkt);
+            if let Some((id, fd, events)) = update.polling.take() {
+                self.update_polling(id, fd, events);
+            }
+            update
+        });
+        if let Some(update) = update {
             self.process_proxy_update(id, update);
         } else {
             debug!("invalid OP_RW for {}, sending reset", pkt.src_port());

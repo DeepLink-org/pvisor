@@ -28,6 +28,7 @@ use crate::{
         },
     },
     prelude::*,
+    process::signal::Pollee,
 };
 
 pub(super) struct InitStream {
@@ -105,6 +106,10 @@ impl InitStream {
 
     pub(super) fn bound_port(&self) -> Option<&BoundTcpPort> {
         self.bound_port.as_ref()
+    }
+
+    pub(super) fn into_bound_port(self) -> Option<BoundTcpPort> {
+        self.bound_port
     }
 
     pub(super) fn connect(
@@ -220,6 +225,7 @@ impl InitStream {
         backlog: usize,
         option: &RawTcpOption,
         observer: StreamObserver,
+        pollee: &Pollee,
     ) -> Result<ListenStream, (Error, Self)> {
         if !self.is_connect_done {
             // See the comments of `is_connect_done`.
@@ -243,7 +249,7 @@ impl InitStream {
             ));
         };
 
-        match ListenStream::new(bound_port, backlog, option, observer) {
+        match ListenStream::new(bound_port, backlog, option, observer, pollee) {
             Ok(listen_stream) => Ok(listen_stream),
             Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),
         }

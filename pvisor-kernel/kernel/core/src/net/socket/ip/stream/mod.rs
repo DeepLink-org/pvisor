@@ -7,6 +7,8 @@ use aster_bigtcp::{
 };
 use connected::{ConnectedStream, close_and_linger};
 use connecting::{ConnResult, ConnectingStream};
+use core::sync::atomic::{AtomicBool, Ordering};
+use direct::{DirectStream, Route};
 use init::InitStream;
 use listen::ListenStream;
 use observer::StreamObserver;
@@ -27,7 +29,7 @@ use crate::{
     events::IoEvents,
     fs::file::{FileCommon, FileLike},
     net::{
-        iface::Iface,
+        iface::{BoundTcpPort, Iface},
         socket::{
             Socket, new_socket_common,
             options::{
@@ -41,6 +43,7 @@ use crate::{
                     GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
                 },
             },
+            vsock::{self, DirectConnectResult, DirectConnection},
         },
     },
     prelude::*,
@@ -50,12 +53,15 @@ use crate::{
 
 mod connected;
 mod connecting;
+mod direct;
 mod init;
 mod listen;
 pub(super) mod observer;
 pub(crate) mod options;
+mod ring;
 mod util;
 
+pub(in crate::net) use ring::init as init_direct_ring;
 pub(crate) struct StreamSocket {
     // Lock order: `state` first, `options` second
     // FIXME: We perform userspace reads/writes when holding the spin locks (e.g., this state lock
@@ -78,6 +84,8 @@ enum State {
     Connected(ConnectedStream),
     // Final State 2
     Listen(ListenStream),
+    ConnectingDirect(Route, BoundTcpPort, DirectConnection),
+    Direct(Arc<DirectStream>),
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +185,7 @@ impl StreamSocket {
             let state = self.state.read();
             match state.as_ref() {
                 State::Connecting(connecting_stream) if connecting_stream.has_result() => (),
+                State::ConnectingDirect(_, _, conn) if conn.has_connect_result() => (),
                 _ => return state,
             };
             drop(state);
@@ -199,10 +208,33 @@ impl StreamSocket {
 
         match state.as_ref() {
             State::Connecting(connection_stream) if connection_stream.has_result() => (),
+            State::ConnectingDirect(_, _, conn) if conn.has_connect_result() => (),
             _ => return state,
         }
 
         state.borrow(|owned_state| {
+            if let State::ConnectingDirect(route, bound, conn) = owned_state {
+                return match conn.finish_connect() {
+                    DirectConnectResult::Connecting(conn) => {
+                        State::ConnectingDirect(route, bound, conn)
+                    }
+                    DirectConnectResult::Connected(conn) => {
+                        match ring::SharedRing::claim(false, &conn) {
+                            Ok(ring) => State::Direct(Arc::new(DirectStream {
+                                route,
+                                connection: Mutex::new(conn),
+                                bound_port: Some(bound),
+                                fresh: AtomicBool::new(true),
+                                ring,
+                            })),
+                            Err(_) => State::Init(InitStream::new_refused(bound)),
+                        }
+                    }
+                    DirectConnectResult::Failed(_, _) => {
+                        State::Init(InitStream::new_refused(bound))
+                    }
+                };
+            }
             let State::Connecting(connecting_stream) = owned_state else {
                 unreachable!("`State::Connecting` is checked before calling `borrow_result`");
             };
@@ -230,7 +262,7 @@ impl StreamSocket {
         let (result_or_block, iface_to_poll) = state.borrow_result(|mut owned_state| {
             let mut init_stream = match owned_state {
                 State::Init(init_stream) => init_stream,
-                State::Connecting(_) if is_nonblocking => {
+                State::Connecting(_) | State::ConnectingDirect(..) if is_nonblocking => {
                     return (
                         owned_state,
                         (
@@ -242,7 +274,13 @@ impl StreamSocket {
                         ),
                     );
                 }
-                State::Connecting(_) => return (owned_state, (None, None)),
+                State::Connecting(_) | State::ConnectingDirect(..) => {
+                    return (owned_state, (None, None));
+                }
+                State::Direct(ref stream) => {
+                    let result = Self::finish_direct_connect(stream);
+                    return (owned_state, (Some(result), None));
+                }
                 State::Connected(ref mut connected_stream) => {
                     let err = connected_stream.finish_last_connect();
                     return (owned_state, (Some(err), None));
@@ -263,6 +301,43 @@ impl StreamSocket {
 
             if let Err(err) = init_stream.finish_last_connect() {
                 return (State::Init(init_stream), (Some(Err(err)), None));
+            }
+
+            if self.family == IpAddressFamily::IPv4
+                && let Some(route) = Route::configured()
+                    .filter(|route| !route.server && route.remote == *remote_endpoint)
+            {
+                if init_stream.bound_port().is_none()
+                    && let Err(err) = init_stream.bind(&route.local, self.family, false)
+                {
+                    return (State::Init(init_stream), (Some(Err(err)), None));
+                }
+                if init_stream.local_endpoint() != Some(route.local) {
+                    let err = Error::with_message(
+                        Errno::EADDRNOTAVAIL,
+                        "direct peer source address does not match",
+                    );
+                    return (State::Init(init_stream), (Some(Err(err)), None));
+                }
+                return match vsock::direct_connect(&self.pollee) {
+                    Ok(conn) => (
+                        State::ConnectingDirect(
+                            route,
+                            init_stream.into_bound_port().unwrap(),
+                            conn,
+                        ),
+                        (
+                            is_nonblocking.then(|| {
+                                Err(Error::with_message(
+                                    Errno::EINPROGRESS,
+                                    "the socket is connecting",
+                                ))
+                            }),
+                            None,
+                        ),
+                    ),
+                    Err(err) => (State::Init(init_stream), (Some(Err(err)), None)),
+                };
             }
 
             let (target_state, iface_to_poll) = match init_stream.connect(
@@ -313,13 +388,22 @@ impl StreamSocket {
 
         match state.as_mut() {
             State::Init(init_stream) => init_stream.finish_last_connect(),
-            State::Connecting(_) => {
+            State::Connecting(_) | State::ConnectingDirect(..) => {
                 return_errno_with_message!(Errno::EAGAIN, "the connection is pending")
             }
             State::Connected(connected_stream) => connected_stream.finish_last_connect(),
+            State::Direct(stream) => Self::finish_direct_connect(stream),
             State::Listen(_) => {
                 return_errno_with_message!(Errno::EISCONN, "the socket is listening")
             }
+        }
+    }
+
+    fn finish_direct_connect(stream: &DirectStream) -> Result<()> {
+        if stream.fresh.swap(false, Ordering::Relaxed) {
+            Ok(())
+        } else {
+            return_errno!(Errno::EISCONN);
         }
     }
 
@@ -330,6 +414,25 @@ impl StreamSocket {
             return_errno_with_message!(Errno::EINVAL, "the socket is not listening");
         };
 
+        if let Some((route, conn)) = listen_stream.try_accept_direct()? {
+            let ring = ring::SharedRing::claim(true, &conn)?;
+            let socket = Arc::new(Self {
+                pollee: conn.pollee().clone(),
+                state: RwLock::new(Takeable::new(State::Direct(Arc::new(DirectStream {
+                    route,
+                    connection: Mutex::new(conn),
+                    bound_port: None,
+                    fresh: AtomicBool::new(false),
+                    ring,
+                })))),
+                family: self.family,
+                options: RwLock::new(self.options.read().clone()),
+                timeouts: self.timeouts.clone(),
+                common: new_socket_common(is_nonblocking),
+            });
+            self.pollee.invalidate();
+            return Ok((socket, route.remote.into()));
+        }
         let accepted = listen_stream.try_accept().map(|connected_stream| {
             let remote_endpoint = connected_stream.remote_endpoint();
             let listener_options = self.options.read();
@@ -368,8 +471,14 @@ impl StreamSocket {
             State::Listen(_) => {
                 return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected")
             }
-            State::Connecting(_) => {
+            State::Connecting(_) | State::ConnectingDirect(..) => {
                 return_errno_with_message!(Errno::EAGAIN, "the socket is connecting")
+            }
+            State::Direct(stream) => {
+                let stream = stream.clone();
+                drop(state);
+                let count = stream.try_recv(writer, flags)?;
+                return Ok((count, stream.route.remote.into()));
             }
         };
 
@@ -401,10 +510,15 @@ impl StreamSocket {
             State::Listen(_) => {
                 return_errno_with_message!(Errno::EPIPE, "the socket is not connected");
             }
-            State::Connecting(_) => {
+            State::Connecting(_) | State::ConnectingDirect(..) => {
                 // FIXME: Linux indeed allows data to be buffered at this point. Can we do
                 // something similar?
                 return_errno_with_message!(Errno::EAGAIN, "the socket is connecting")
+            }
+            State::Direct(stream) => {
+                let stream = stream.clone();
+                drop(state);
+                return stream.try_send(reader, flags);
             }
         };
 
@@ -430,6 +544,12 @@ impl StreamSocket {
             State::Connecting(connecting_stream) => connecting_stream.check_io_events(),
             State::Listen(listen_stream) => listen_stream.check_io_events(),
             State::Connected(connected_stream) => connected_stream.check_io_events(),
+            State::ConnectingDirect(..) => IoEvents::empty(),
+            State::Direct(stream) => {
+                let stream = stream.clone();
+                drop(state);
+                stream.check_io_events()
+            }
         }
     }
 
@@ -439,7 +559,12 @@ impl StreamSocket {
         let error = match state.as_ref() {
             State::Init(init_stream) => init_stream.test_and_clear_error(),
             State::Connected(connected_stream) => connected_stream.test_and_clear_error(),
-            State::Connecting(_) | State::Listen(_) => None,
+            State::Connecting(_) | State::Listen(_) | State::ConnectingDirect(..) => None,
+            State::Direct(stream) => {
+                let stream = stream.clone();
+                drop(state);
+                return stream.connection.lock().test_and_clear_error().err();
+            }
         };
         self.pollee.invalidate();
         error
@@ -514,7 +639,10 @@ impl Socket for StreamSocket {
                 State::Listen(listen_stream) => {
                     return (State::Listen(listen_stream), Ok(()));
                 }
-                State::Connecting(_) | State::Connected(_) => {
+                State::Connecting(_)
+                | State::Connected(_)
+                | State::ConnectingDirect(..)
+                | State::Direct(_) => {
                     return (
                         owned_state,
                         Err(Error::with_message(
@@ -529,6 +657,7 @@ impl Socket for StreamSocket {
                 backlog,
                 &raw_option,
                 StreamObserver::new(self.pollee.clone()),
+                &self.pollee,
             ) {
                 Ok(listen_stream) => listen_stream,
                 Err((err, init_stream)) => {
@@ -555,6 +684,11 @@ impl Socket for StreamSocket {
                 connected_stream.shutdown(cmd, &self.pollee),
                 connected_stream.iface().clone(),
             ),
+            State::Direct(stream) => {
+                let stream = stream.clone();
+                drop(state);
+                return stream.shutdown(cmd);
+            }
             // TODO: shutdown listening stream
             _ => return_errno_with_message!(Errno::EINVAL, "cannot shutdown"),
         };
@@ -576,6 +710,8 @@ impl Socket for StreamSocket {
             State::Connecting(connecting_stream) => connecting_stream.local_endpoint(),
             State::Listen(listen_stream) => listen_stream.local_endpoint(),
             State::Connected(connected_stream) => connected_stream.local_endpoint(),
+            State::ConnectingDirect(route, ..) => route.local,
+            State::Direct(stream) => stream.route.local,
         };
         Ok(local_endpoint.into())
     }
@@ -587,6 +723,8 @@ impl Socket for StreamSocket {
                 return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected")
             }
             State::Connecting(connecting_stream) => connecting_stream.remote_endpoint(),
+            State::ConnectingDirect(route, ..) => route.remote,
+            State::Direct(stream) => stream.route.remote,
             State::Connected(connected_stream) => {
                 // `getpeername()` fails on a closed connection.
                 // Reference: <https://elixir.bootlin.com/linux/v7.1/source/net/ipv4/af_inet.c#L820>.
@@ -920,7 +1058,7 @@ impl State {
     /// not updated for connections in the backlog queue.
     fn set_raw_option<R>(&self, set_option: impl FnOnce(&dyn RawTcpSetOption) -> R) -> Option<R> {
         match self {
-            State::Init(_) => None,
+            State::Init(_) | State::ConnectingDirect(..) | State::Direct(_) => None,
             State::Connecting(connecting_stream) => {
                 Some(connecting_stream.set_raw_option(set_option))
             }
@@ -931,7 +1069,7 @@ impl State {
 
     fn iface(&self) -> Option<&Arc<Iface>> {
         match self {
-            State::Init(_) => None,
+            State::Init(_) | State::ConnectingDirect(..) | State::Direct(_) => None,
             State::Connecting(connecting_stream) => Some(connecting_stream.iface()),
             State::Connected(connected_stream) => Some(connected_stream.iface()),
             State::Listen(listen_stream) => Some(listen_stream.iface()),
@@ -949,6 +1087,13 @@ impl State {
             }
             State::Connecting(connecting_stream) => connecting_stream.bound_port(),
             State::Connected(connected_stream) => connected_stream.bound_port(),
+            State::ConnectingDirect(_, bound, _) => bound,
+            State::Direct(stream) => {
+                let Some(bound) = &stream.bound_port else {
+                    return;
+                };
+                bound
+            }
             // Setting a listening address as reusable has no effect,
             // since no other sockets can bind to a listening port.
             State::Listen(_) => return,
@@ -1009,7 +1154,7 @@ impl Drop for StreamSocket {
         let state = self.state.get_mut().take();
 
         let conn = match state {
-            State::Init(_) => return,
+            State::Init(_) | State::ConnectingDirect(..) | State::Direct(_) => return,
             State::Connecting(connecting_stream) => connecting_stream.into_connection(),
             State::Connected(connected_stream) => connected_stream.into_connection(),
             State::Listen(listen_stream) => {

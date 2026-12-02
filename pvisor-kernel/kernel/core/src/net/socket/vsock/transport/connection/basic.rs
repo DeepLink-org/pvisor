@@ -32,13 +32,13 @@ impl Connection {
     }
 
     /// Returns and clears the pending transport error, if any.
-    pub(in vsock) fn test_and_clear_error(&self) -> Result<()> {
+    pub(in crate::net::socket) fn test_and_clear_error(&self) -> Result<()> {
         let mut state = self.inner.state.lock();
         state.test_and_clear_error(&self.inner)
     }
 
     /// Returns the currently observable I/O readiness for the connection.
-    pub(in vsock) fn check_io_events(&self) -> IoEvents {
+    pub(in crate::net::socket) fn check_io_events(&self) -> IoEvents {
         // The socket layer handles the `Connecting` and `ConnectFailed` phases. The `Closing`
         // phase indicates that the socket file has been closed. None of them will reach this
         // method.
@@ -90,7 +90,7 @@ impl Connection {
     }
 
     /// Returns the `Pollee` used to I/O notification.
-    pub(in vsock) fn pollee(&self) -> &Pollee {
+    pub(in crate::net::socket) fn pollee(&self) -> &Pollee {
         &self.inner.pollee
     }
 }

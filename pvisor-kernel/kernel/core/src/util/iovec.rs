@@ -208,6 +208,11 @@ pub(crate) fn read_segments(
 
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
+    /// Visits the remaining readers in order, counting bytes consumed by `copy`.
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmReader) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)>;
     /// Reads the exact number of bytes required to exhaust `self` or fill `writer`,
     /// accumulating total bytes read.
     ///
@@ -236,6 +241,11 @@ pub(crate) trait MultiRead: ReadCString {
 
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
+    /// Visits the remaining writers in order, counting bytes produced by `copy`.
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmWriter) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)>;
     /// Writes the exact number of bytes required to exhaust `writer` or fill `self`,
     /// accumulating total bytes read.
     ///
@@ -264,6 +274,22 @@ pub(crate) trait MultiWrite {
 }
 
 impl MultiRead for VmReaderArray<'_> {
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmReader) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)> {
+        let mut total = 0;
+        for reader in &mut self.0 {
+            let available = reader.remain();
+            let n = copy(reader).map_err(|(err, n)| (err, total + n))?;
+            total += n;
+            if n < available {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         let mut total_len = 0;
 
@@ -297,6 +323,13 @@ impl MultiRead for VmReaderArray<'_> {
 }
 
 impl MultiRead for VmReader<'_> {
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmReader) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)> {
+        copy(self)
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         self.read_fallible(writer)
     }
@@ -325,6 +358,22 @@ impl dyn MultiRead + '_ {
 }
 
 impl MultiWrite for VmWriterArray<'_> {
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmWriter) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)> {
+        let mut total = 0;
+        for writer in &mut self.0 {
+            let available = writer.avail();
+            let n = copy(writer).map_err(|(err, n)| (err, total + n))?;
+            total += n;
+            if n < available {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,
@@ -361,6 +410,13 @@ impl MultiWrite for VmWriterArray<'_> {
 }
 
 impl MultiWrite for VmWriter<'_> {
+    fn copy_with(
+        &mut self,
+        copy: &mut dyn FnMut(&mut VmWriter) -> Result<usize, (OstdError, usize)>,
+    ) -> Result<usize, (OstdError, usize)> {
+        copy(self)
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,

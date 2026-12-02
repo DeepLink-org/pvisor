@@ -21,7 +21,7 @@ use crate::{
 // TODO: Currently, the port table operates globally and checks whether a port is occupied without
 // taking the CID into account. This only works correctly if there is one vsock device.
 #[derive(Debug)]
-pub(in vsock) struct BoundPort {
+pub(in crate::net::socket) struct BoundPort {
     port: u32,
 }
 
@@ -46,6 +46,9 @@ impl PortTable {
         } else {
             port + 1
         };
+        if next_port == super::super::DIRECT_INET_PORT {
+            next_port += 1;
+        }
         if next_port < Self::EPHEMERAL_PORT_START || next_port == VMADDR_PORT_ANY {
             next_port = Self::EPHEMERAL_PORT_START;
         }

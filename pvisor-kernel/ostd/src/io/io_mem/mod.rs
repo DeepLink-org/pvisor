@@ -241,7 +241,17 @@ impl IoMem<Insensitive> {
         offset: usize,
         writer: &mut VmWriter,
     ) -> Result<usize, (Error, usize)> {
-        let len = writer.avail();
+        self.read_prefix_fallible(offset, writer, writer.avail())
+    }
+
+    /// Copies at most `limit` bytes into `writer`, preserving progress on fault.
+    pub fn read_prefix_fallible(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        limit: usize,
+    ) -> Result<usize, (Error, usize)> {
+        let len = writer.avail().min(limit);
         self.check_range(offset, len).map_err(|err| (err, 0))?;
 
         let src = (self.base() + offset) as *const u8;
@@ -266,7 +276,17 @@ impl IoMem<Insensitive> {
         offset: usize,
         reader: &mut VmReader,
     ) -> Result<usize, (Error, usize)> {
-        let len = reader.remain();
+        self.write_prefix_fallible(offset, reader, reader.remain())
+    }
+
+    /// Copies at most `limit` bytes from `reader`, preserving progress on fault.
+    pub fn write_prefix_fallible(
+        &self,
+        offset: usize,
+        reader: &mut VmReader,
+        limit: usize,
+    ) -> Result<usize, (Error, usize)> {
+        let len = reader.remain().min(limit);
         self.check_range(offset, len).map_err(|err| (err, 0))?;
 
         let dst = (self.base() + offset) as *mut u8;

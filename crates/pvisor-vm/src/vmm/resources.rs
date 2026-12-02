@@ -132,6 +132,9 @@ pub struct VmResources {
     pub machine_restore: Option<Arc<crate::vmm::snapshot::MachineRestore>>,
     /// Live MAP_SHARED RAM backing, supplied by the owning supervisor.
     pub ram_backing: Option<Arc<File>>,
+    pub(crate) direct_ring: Option<Arc<File>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) direct_ring_bells: Option<super::direct_ring_bells::DirectRingBells>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) branch_delta: Option<Arc<File>>,
     /// Host-private, read-only boot kernel baselines; never writable guest data.
@@ -391,6 +394,9 @@ mod tests {
             rust_native_kernel: false,
             shared_kernel_base: None,
             ram_backing: None,
+            direct_ring: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            direct_ring_bells: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             branch_delta: None,
             vm_config: VmConfig::default(),

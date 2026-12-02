@@ -146,6 +146,16 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 connections or provide real queue and timer statistics.
 Do not treat this as Linux syscall or workload compatibility.
 
+The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
+exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
+the application socket family and addresses unchanged and does not enable
+direct routing for ordinary workloads.
+
+The virtio stream driver notifies the device once per ready send burst and
+once after replenishing a receive burst. It does not wait for additional
+payload to fill a burst. Standalone control submissions still notify
+immediately, subject to the device's notification suppression flag.
+
 ### Single-vCPU idle handoff
 
 On Linux x86_64/KVM, opt in through `VmConfiguration::guest_idle_handoff`.

@@ -42,7 +42,7 @@ use crate::{
 };
 
 /// A uniquely owned vsock connection handle; dropping it will close the connection.
-pub(in vsock) struct Connection {
+pub(in crate::net::socket) struct Connection {
     inner: Takeable<Arc<ConnectionInner>>,
 }
 

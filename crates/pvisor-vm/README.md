@@ -2128,6 +2128,112 @@ still retains the socket until terminal release, so pending responses can drain.
 High request churn therefore does not retain one open fd per completed request
 for the tombstone interval; process descriptor limits are unchanged.
 
+Connected Unix proxies keep the host socket nonblocking. Unwritten bytes stay
+in one ordered queue per connection, bounded by its existing advertised 8 MiB
+credit window. Only writes accepted by the host socket advance the credit
+counter. Writability drains the queue without waiting on the peer, and a guest
+write shutdown is forwarded after the queue drains.
+
+### Two Rust native guests over vsock
+
+On Linux x86_64/KVM, the ignored `native_vsock_peer` hardware test wires two
+independent VMM processes to the same private Unix stream path using
+`VmConfiguration::vsock_port`: the server publishes a listener and the client
+connects to it. Both applications use `AF_VSOCK`; neither VM has virtio-net.
+The host path is outside both guest roots and no userspace relay is needed.
+The test holds the first connection unread while a second connection completes
+a 256-byte echo and transfers 1 MiB in each direction. It then drains and
+verifies the first connection's 4 MiB payload. This is not an `AF_INET` fast
+path, a routable peer network, or a performance test.
+
+From the repository root, build the native kernel with `mise run kernel build`,
+then use the absolute bundle path it prints:
+
+```sh
+mkdir -p target
+cc -O2 -Wall -Wextra -Werror -static pvisor-kernel/tests/vsock_peer.c -o target/vsock-peer-guest
+PVISOR_CASE_VSOCK_PEER_GUEST="$PWD/target/vsock-peer-guest" \
+PVISOR_BUILD_NATIVE_KERNEL_BUNDLE=/absolute/path/to/bundle \
+  mise run test -- pvisor-vm -- --test native_vsock_peer --run-ignored only --nocapture
+```
+
+### Experimental direct IPv4 stream
+
+The Linux x86_64/KVM Rust native hardware probe can connect a single
+preconfigured IPv4 tuple across two VM processes. Applications at both ends use
+ordinary `AF_INET` stream sockets. A matching client uses the existing IPv4 port
+allocator to reserve the configured source port; a matching server uses its
+ordinary `AF_INET` listener for both packet and direct connections. The direct
+connection is established over the internal virtio stream before `connect()`
+reports success. It carries neither a TCP handshake nor TCP payload frames.
+Routes absent from the diagnostic configuration continue to use TCP.
+
+The launcher opts in with `PVISOR_DIAG_NATIVE_DIRECT_INET=listen,<local>,<peer>`
+or `connect,<local>,<peer>`, using private `IPv4:port` endpoints on both sides.
+It must explicitly pair VMMs at reserved virtio stream port `0x50564950` using
+one fresh host Unix socket path per pair, outside both guest roots and in a
+private directory. The Rust kernel keeps this port private to the transport;
+applications cannot open it as an `AF_VSOCK` endpoint. The caller must use
+mirrored IPv4 tuples and avoid reusing the Unix socket path across instance
+generations. This is a diagnostic, not an OverlayNet policy or discovery
+integration: one active connection, exact bind address only, and no claim of
+TCP-specific option fidelity. A matching route never falls back to TCP when
+the peer is unavailable.
+
+Build the updated native kernel, then run the probes using the bundle path:
+
+```sh
+mkdir -p target
+cc -O2 -Wall -Wextra -Werror -static pvisor-kernel/tests/inet_peer.c -o target/inet-peer-guest
+PVISOR_CASE_INET_PEER_GUEST="$PWD/target/inet-peer-guest" \
+PVISOR_BUILD_NATIVE_KERNEL_BUNDLE=/absolute/path/to/bundle \
+  mise run test -- pvisor-vm -- --test native_vsock_peer --run-ignored only -E 'test(native_inet_peer)'
+```
+
+The probes check address reporting, nonblocking connect with `epoll` and
+`SO_ERROR`, a request followed by write-half-close and a reply, listener
+refusal, and zero emitted bytes on either virtio-net device.
+
+#### Shared-ring data path
+
+On Linux x86_64/KVM, set `PVISOR_DIAG_NATIVE_DIRECT_RING` in both paired VMMs
+to the same caller-owned, new zero-filled `memfd` (an absolute `/proc/<pid>/fd/<n>`
+path works). The fd must be writable, exactly 2 MiB plus one 4 KiB page, and
+sealed against growing, shrinking, and adding seals. The VMM maps a dedicated
+KVM memory slot at 4 GiB outside guest RAM. A conflicting RAM or device mapping
+rejects startup. The launcher must keep both the Unix path and the memfd private
+to the pair and allocate fresh ones for any new pair or VM generation.
+
+One `AF_INET` connection uses two 1 MiB rings, one in each direction. Guest
+kernels copy payload through the rings; the existing internal virtio stream
+carries only connection setup and disconnect events.
+The VMM rejects guest payload submissions on that control stream. Both
+applications use `AF_INET` regardless of workload. The guest kernel copies
+between the application buffer and the ring without a staging buffer.
+This diagnostic shares the ring pages with both guests: enable it only for a
+trusted pair. The ring is single-use per boot; it is not a multi-tenant,
+restartable, or snapshot-capable peer fabric.
+
+Use the `inet_peer.c` build above and run:
+
+```sh
+PVISOR_CASE_INET_PEER_GUEST="$PWD/target/inet-peer-guest" \
+PVISOR_BUILD_NATIVE_KERNEL_BUNDLE=/absolute/path/to/bundle \
+  mise run test -- pvisor-vm -- --test native_vsock_peer --run-ignored only -E 'test(native_inet_shared_ring)'
+```
+
+The test forces `EAGAIN` at 1 MiB while the peer is not reading, then verifies
+more than 3 MiB in each direction with vectored I/O, ring wraparound,
+`MSG_PEEK`, write-half-close, and both the cursors and payload in the shared
+backing file.
+
+The VMMs automatically pair the doorbells by the shared memfd's device and
+inode, over a one-shot same-UID Unix rendezvous. The launcher does not pass
+eventfds. KVM routes each guest's doorbell write directly to the other guest's
+interrupt. The client waits up to five seconds for the listener's offer;
+missing or already paired offers fail startup without a notification fallback.
+Shared ring requires the in-kernel irqchip and no DAX/device memory windows.
+
 ### Framed virtio-net transport
 
 The connected stream is configured with `O_NONBLOCK` before the backend is

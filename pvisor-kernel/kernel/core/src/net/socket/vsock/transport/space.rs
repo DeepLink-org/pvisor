@@ -181,9 +181,9 @@ impl VsockSpace {
         let mut rx = self.device.lock_rx();
         let mut sockets = self.sockets.lock();
 
-        while let Some(packet) = rx.recv() {
+        rx.drain(|packet| {
             self.process_rx_packet(&mut sockets, packet);
-        }
+        });
     }
 
     fn process_rx_packet(&self, sockets: &mut SocketTable, packet: RxPacket) {

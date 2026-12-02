@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// An outcome of a connect attempt.
-pub(in vsock) enum ConnectResult {
+pub(in crate::net::socket) enum ConnectResult {
     /// Indicates that the handshake is still in progress.
     Connecting(Connection),
     /// Indicates that the handshake has completed successfully.
@@ -19,7 +19,7 @@ pub(in vsock) enum ConnectResult {
 
 impl Connection {
     /// Returns whether the connect attempt has finished with a result.
-    pub(in vsock) fn has_connect_result(&self) -> bool {
+    pub(in crate::net::socket) fn has_connect_result(&self) -> bool {
         let state = self.inner.state.lock();
         match state.phase {
             Phase::ConnectFailed => Arc::strong_count(&self.inner) == 1,
@@ -29,7 +29,7 @@ impl Connection {
     }
 
     /// Consumes the connection and returns the result of the connect attempt.
-    pub(in vsock) fn finish_connect(mut self) -> ConnectResult {
+    pub(in crate::net::socket) fn finish_connect(mut self) -> ConnectResult {
         let mut state = self.inner.state.lock();
         match state.phase {
             Phase::ConnectFailed if Arc::strong_count(&self.inner) == 1 => {

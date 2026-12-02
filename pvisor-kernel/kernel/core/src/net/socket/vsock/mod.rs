@@ -21,6 +21,43 @@ mod transport;
 
 pub(crate) use addr::VsockSocketAddr;
 pub(crate) use stream::VsockStreamSocket;
+pub(super) use transport::{
+    ConnectResult as DirectConnectResult, Connection as DirectConnection,
+    Listener as DirectListener,
+};
+
+use crate::{prelude::*, process::signal::Pollee};
+
+const DIRECT_INET_PORT: u32 = 0x5056_4950;
+
+pub(super) fn direct_ring_enabled() -> bool {
+    ostd::boot::boot_info()
+        .kernel_cmdline
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "pvisor_direct_ring=1")
+}
+
+pub(super) fn direct_connect(pollee: &Pollee) -> Result<DirectConnection> {
+    transport::BoundPort::new_ephemeral()?
+        .connect(
+            VsockSocketAddr {
+                cid: addr::VMADDR_CID_HOST,
+                port: DIRECT_INET_PORT,
+            },
+            pollee,
+        )
+        .map_err(|(error, _)| error)
+}
+
+pub(super) fn direct_listen(backlog: usize, pollee: &Pollee) -> Result<DirectListener> {
+    transport::BoundPort::new_exclusive(VsockSocketAddr {
+        cid: addr::VMADDR_CID_ANY,
+        port: DIRECT_INET_PORT,
+    })?
+    .listen(backlog, pollee)
+    .map_err(|(error, _)| error)
+}
 
 pub(in crate::net) fn init() {
     transport::init();

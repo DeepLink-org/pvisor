@@ -6,6 +6,7 @@ mod datagram;
 mod ioctl;
 pub(crate) mod options;
 mod stream;
+pub(in crate::net) use stream::init_direct_ring;
 
 pub(crate) use addr::IpAddressFamily;
 pub(crate) use datagram::DatagramSocket;
