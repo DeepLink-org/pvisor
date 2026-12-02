@@ -838,10 +838,18 @@ jobs:
         with:
           name: podman-runtime
           path: ${{ runner.temp }}/trajectory-runtime
-      - name: Prepare pVisor and KVM
+      - name: Prepare rootless pVisor and KVM
+        shell: bash
         run: |
           tar -xzf "$RUNNER_TEMP/trajectory-runtime/podman-runtime.tgz" -C "$RUNNER_TEMP/trajectory-runtime"
           test -x "$RUNNER_TEMP/trajectory-runtime/pvisor"
+          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount --net /bin/true
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
       - name: Replay every trajectory in the shard
