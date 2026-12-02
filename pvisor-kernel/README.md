@@ -55,6 +55,8 @@ tools for OSDK and its child processes; a stable Cargo from mise or `PATH`
 cannot select the kernel compiler.
 
 Inputs are snapshotted into a fresh content-addressed build directory.
+Retrying an interrupted build with the same inputs and toolchain creates a
+fresh source snapshot but reuses that build's Cargo artifacts.
 The command prints a bundle directory containing `kernel.bin`, `kernel.json`
 and `pvisor-kernel.SOURCE`. The receipt includes source, toolchain, dependency
 lock and artifact hashes. Compilation is independent of the main Rust workspace.
