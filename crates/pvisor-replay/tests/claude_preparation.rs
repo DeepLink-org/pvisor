@@ -268,9 +268,9 @@ fn stale_tool_events(tool: &str, arguments: Value, observation: Value) -> Vec<Va
 
 #[cfg(unix)]
 fn fake_claude_bridge_entrypoint(root: &Path) -> PathBuf {
-    let path = root.join("fake-claude-bridge.py");
+    let script = root.join("fake-claude-bridge.py");
     fs::write(
-        &path,
+        &script,
         r#"#!/usr/bin/env python3
 import glob, http.client, json, os, sys, urllib.parse, uuid
 
@@ -387,6 +387,21 @@ with open(path, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(event) + "\n")
 raise SystemExit(0)
 "#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+
+    let path = root.join("fake-claude-bridge");
+    fs::write(
+        &path,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           echo \"2.1.299 (Claude Code)\"\n\
+           exit 0\n\
+         fi\n\
+         exec python3 \"$(dirname \"$0\")/fake-claude-bridge.py\" \"$@\"\n",
     )
     .unwrap();
     let mut permissions = fs::metadata(&path).unwrap().permissions();
