@@ -3,7 +3,7 @@ use super::portable::PortableCache;
 use super::protocol::{Envelope, read_frame, write_frame};
 use super::storage::Storage;
 use super::transport::{Endpoint, Stream, TIMEOUT, endpoint};
-use super::{Request, Response};
+use super::{Metrics, Request, RequestKind, Response};
 use crate::env::cache::TOKEN_ENV;
 use crate::image::store::LocalStore;
 use anyhow::{Context, bail, ensure};
@@ -16,7 +16,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +115,7 @@ struct ConnectionHandlers {
     token: Arc<Option<String>>,
     files: mpsc::SyncSender<PrepareTask>,
     prepare: mpsc::SyncSender<PrepareTask>,
+    metrics: Arc<Metrics>,
 }
 impl ConnectionHandlers {
     fn dispatch(&self, stream: Stream) -> anyhow::Result<std::thread::JoinHandle<()>> {
@@ -125,6 +126,7 @@ impl ConnectionHandlers {
         let token = self.token.clone();
         let files = self.files.clone();
         let prepare = self.prepare.clone();
+        let metrics = self.metrics.clone();
         Ok(std::thread::Builder::new()
             .name("cache-connection".into())
             .spawn(move || {
@@ -134,6 +136,7 @@ impl ConnectionHandlers {
                     token.as_deref(),
                     Some(&prepare),
                     Some(&files),
+                    &metrics,
                     Some(permit),
                 ) {
                     eprintln!("cache connection: {error}");
@@ -176,7 +179,8 @@ fn serve_connection(
     token: Option<&str>,
     prepare: Option<&mpsc::SyncSender<PrepareTask>>,
 ) -> anyhow::Result<()> {
-    serve_connection_queued(stream, store, token, prepare, None, None)
+    let metrics = Metrics::new();
+    serve_connection_queued(stream, store, token, prepare, None, &metrics, None)
 }
 
 fn serve_connection_queued(
@@ -185,6 +189,7 @@ fn serve_connection_queued(
     token: Option<&str>,
     prepare: Option<&mpsc::SyncSender<PrepareTask>>,
     files: Option<&mpsc::SyncSender<PrepareTask>>,
+    metrics: &Metrics,
     _permit: Option<ConnectionPermit>,
 ) -> anyhow::Result<()> {
     stream.nodelay()?;
@@ -234,7 +239,32 @@ fn serve_connection_queued(
             return Ok(());
         }
         let request = envelope.request;
-        let result = if matches!(request, Request::Prepare { .. })
+        let started = Instant::now();
+        let kind = RequestKind::of(&request);
+        let open_hit = match &request {
+            Request::Open { handle, .. } => Some(store.is_cached(handle)),
+            _ => None,
+        };
+        let result = if matches!(&request, Request::Stats) {
+            // Count the Stats request itself without timing this readout.
+            metrics.observe(
+                kind,
+                open_hit,
+                &Ok((
+                    Response::Stats {
+                        stats: String::new(),
+                    },
+                    Vec::new(),
+                )),
+                Duration::ZERO,
+            );
+            Ok((
+                Response::Stats {
+                    stats: metrics.snapshot(),
+                },
+                Vec::new(),
+            ))
+        } else if matches!(request, Request::Prepare { .. })
             && let Some(queue) = prepare
         {
             let (send, receive) = mpsc::sync_channel(1);
@@ -258,6 +288,9 @@ fn serve_connection_queued(
         } else {
             store.request(request)
         };
+        if !matches!(kind, RequestKind::Stats) {
+            metrics.observe(kind, open_hit, &result, started.elapsed());
+        }
         write_result(&mut stream, result)?;
     }
 }
@@ -360,6 +393,7 @@ pub(super) fn serve(
         token,
         files,
         prepare,
+        metrics: Arc::new(Metrics::new()),
     };
     ready()?;
     eprintln!("pVisor cache component listening on {address}");

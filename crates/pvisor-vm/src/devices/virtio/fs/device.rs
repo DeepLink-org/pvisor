@@ -183,6 +183,10 @@ impl Fs {
                 semantics: device_config.semantics,
                 attr_timeout: metadata_timeout,
                 entry_timeout: metadata_timeout,
+                // A nonzero TTL is the caller's exclusive-ownership promise;
+                // synchronous writes then need no close-time FLUSH round trip.
+                #[cfg(target_os = "linux")]
+                no_flush: !metadata_timeout.is_zero(),
                 ..Default::default()
             });
 
@@ -392,18 +396,22 @@ impl VirtioDevice for Fs {
                 .passthrough_cfg
                 .as_ref()
                 .is_some_and(|cfg| !cfg.managed);
-        // FUSE bit 41 also means io_uring outside the pVisor protocol.
+        // FUSE bit 41 also means io_uring. This bit advertises the protocol;
+        // the server checks directory eligibility before serving READINDEX.
         let read_index = self.profile.rngk_readindex
             && self.profile.guest_cache
             && !self.profile.host_writeback
-            && matches!(
-                &self.overlay_cfg,
-                Some(OverlaySource::Config(cfg))
-                    if !cfg.lower_mutability.is_empty()
-                        && cfg.lower_mutability.iter().all(|m| {
-                            *m == pvisor_overlay_core::LayerMutability::Immutable
-                        })
-            )
+            && self.overlay_cfg.as_ref().is_some_and(|overlay| {
+                self.profile.logical_directory_cache
+                    || matches!(
+                        overlay,
+                        OverlaySource::Config(cfg)
+                            if !cfg.lower_mutability.is_empty()
+                                && cfg.lower_mutability.iter().all(|m| {
+                                    *m == pvisor_overlay_core::LayerMutability::Immutable
+                                })
+                    )
+            })
             && self.shm_region.is_none();
         // This advertises the OPEN wire format, not stability of the merged namespace.
         // OverlayFs qualifies the selected layer, descriptor and session separately.
@@ -547,6 +555,60 @@ impl VirtioDevice for Fs {
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case::physical(Some(true), &[], true)]
+    #[case::mutable_without_opt_in(Some(false), &[], false)]
+    #[case::logical(Some(false), &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], true)]
+    #[case::passthrough(None, &[(crate::env::fs::LOGICAL_DIRECTORY_CACHE, "1")], false)]
+    #[case::guest_cache_off(Some(true), &[(crate::env::fs::GUEST_CACHE, "0")], false)]
+    #[case::readindex_off(Some(true), &[(crate::env::fs::RNGK_READINDEX, "0")], false)]
+    #[case::host_writeback(Some(true), &[(crate::env::fs::HOST_WRITEBACK, "1")], false)]
+    fn readindex_feature_offer(
+        #[case] overlay: Option<bool>,
+        #[case] settings: &[(&str, &str)],
+        #[case] offered: bool,
+    ) {
+        use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
+        let profile = crate::env::fs::FsProfile::parse(|key| {
+            settings
+                .iter()
+                .find_map(|(name, value)| (*name == key).then(|| (*value).into()))
+        })
+        .unwrap();
+        let semantics = PermissionSemantics::LinuxComplete;
+        let fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "/dev/root".into(),
+                semantics,
+                shared_dir: overlay.is_none().then(|| "/shared".into()),
+                shm_size: None,
+                read_only: false,
+                managed: false,
+                metadata_ttl: Duration::ZERO,
+                virtual_entries: vec![],
+                overlay: overlay.map(|immutable| {
+                    OverlaySource::Config(Box::new(OverlayConfig {
+                        lower_dirs: vec!["/lower".into()],
+                        lower_mutability: vec![if immutable { Immutable } else { Mutable }],
+                        upper_dir: "/upper".into(),
+                        work_dir: None,
+                        preimage_dir: None,
+                        apply_target: None,
+                        baseline_lower: None,
+                        baseline_content_index: None,
+                        excluded_paths: vec![],
+                        access_policy: Default::default(),
+                        semantics,
+                    }))
+                }),
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        assert_eq!(fs.avail_features() & READ_INDEX_FEATURE != 0, offered);
+    }
+
     #[test]
     fn caller_declared_metadata_ttl_applies_to_passthrough() {
         for semantics in [
@@ -573,6 +635,8 @@ mod tests {
             let cfg = fs.passthrough_cfg.unwrap();
             assert_eq!(cfg.attr_timeout, Duration::from_secs(1));
             assert_eq!(cfg.entry_timeout, Duration::from_secs(1));
+            #[cfg(target_os = "linux")]
+            assert!(cfg.no_flush);
             assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
         }
     }
@@ -597,6 +661,8 @@ mod tests {
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
+                #[cfg(target_os = "linux")]
+                assert!(!cfg.no_flush);
                 assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
             }
         }
@@ -624,6 +690,8 @@ mod tests {
         let cfg = fs.passthrough_cfg.unwrap();
         assert_eq!(cfg.attr_timeout, Duration::ZERO);
         assert_eq!(cfg.entry_timeout, Duration::ZERO);
+        #[cfg(target_os = "linux")]
+        assert!(!cfg.no_flush);
     }
 
     #[test]
@@ -646,6 +714,8 @@ mod tests {
                 let cfg = fs.passthrough_cfg.unwrap();
                 assert_eq!(cfg.attr_timeout, Duration::ZERO);
                 assert_eq!(cfg.entry_timeout, Duration::ZERO);
+                #[cfg(target_os = "linux")]
+                assert!(!cfg.no_flush);
                 assert_eq!(cfg.cache_policy, passthrough::CachePolicy::Auto);
             }
         }

@@ -163,6 +163,8 @@ pub(super) fn supervise(store: &Store, instance: &mut Instance) -> anyhow::Resul
             store.save(instance)?;
             return Ok(());
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        super::early_image::promote_next_generation(store, instance)?;
         instance.generation = uuid();
         instance.started_ms = crate::unix_now_ms();
         instance.exit_code = None;

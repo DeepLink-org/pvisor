@@ -142,11 +142,14 @@ python3 pvisor-kernel/tests/stat_visibility.py --binary "$VM_API_CASE" \
 
 ### Pinned overlay file handles
 
-Patch 0060 negotiates FUSE INIT bit 45 for buffered overlay sessions. A
+Patch 0061 negotiates FUSE INIT bit 45 for buffered overlay sessions. A
 read-only OPEN on a regular lower file can set bit 27. Reads and fd-based
 metadata then use the opened lower file even after copy-up, rename, or
-replacement of the merged path. The guest allocates a separate mapping
-lazily. The native handle supplies its size and data. mmap and splice retain
+replacement of the merged path. An fd metadata lookup or end-relative seek
+does not bind a pending open in a handle-cache-only session. If binding races
+the lookup, the guest checks the published handle. Once
+bound, a marked fd allocates its separate mapping on demand. The native handle
+supplies its size and data. mmap and splice retain
 the same handle identity. The regular OPEN reply keeps its existing size.
 Writeback and DAX sessions use their existing protocols.
 
@@ -282,6 +285,28 @@ namespace changes invalidate partial images and fall back to the host, because
 they change the offsets and cookies of the unfinished directory snapshot.
 The triggering lookup validates inode IDs and attributes before consuming its
 imported reference, matching the ordinary lookup path.
+
+### Synchronous killpriv capability
+
+`patches/0060-fuse-sync-killpriv.patch` adds the pVisor-specific
+`FUSE_PVISOR_SYNC_KILLPRIV` init capability (bit 46). The host offers it only
+for a writable passthrough attachment that has the exclusive metadata-TTL /
+FLUSH-elision contract and no guest writeback; overlay, managed, shared, DAX
+and writeback attachments keep the ordinary path. With
+`FUSE_HANDLE_KILLPRIV_V2` negotiated, the guest skips only
+`security_inode_need_killpriv()`'s `security.capability` query before a write.
+Suid/sgid selection and local mode handling remain in `file_remove_privs()`,
+so an unprivileged writer still clears those bits locally and through the
+backing write. The server must remove file capabilities synchronously on every
+backing write; the passthrough `pwrite` path does. An old guest does not
+advertise the bit and keeps the query. The guest advertises it only when
+`CONFIG_SECURITY` is disabled, so another `inode_killpriv` LSM never loses its
+check; the current product configuration leaves it disabled. A restored
+snapshot carrying the bit is
+accepted only while the current server still satisfies the same requirement.
+`fw/tests/test_sync_killpriv_contract.py` compiles the actual patched guard with
+observable stubs; guest capability, suid, xattr and backing-write behavior
+remain integration coverage.
 
 With negotiated `FUSE_PVISOR_WRITEBACK` (bit 42) and WRITEBACK_CACHE, ordinary
 cached writes and closes retain inode/handle leases in a connection-local queue.

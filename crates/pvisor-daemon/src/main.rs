@@ -106,6 +106,10 @@ enum Command {
         /// Image repository; defaults to .pvisor/images, as in prepare-image.
         #[arg(long, requires = "sandbox")]
         images_dir: Option<PathBuf>,
+        /// Soft target for the prepared image store; unreferenced data is
+        /// reclaimed automatically and referenced data is never removed.
+        #[arg(long, requires = "sandbox")]
+        images_max_bytes: Option<u64>,
         /// Existing delegated cgroup v2 subtree for per-sandbox process-tree limits.
         #[arg(long, requires = "sandbox")]
         cgroup_root: Option<PathBuf>,
@@ -255,6 +259,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             public_endpoint,
             state,
             images_dir,
+            images_max_bytes,
             cgroup_root,
             max_sandboxes,
             cpu_millis,
@@ -300,6 +305,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 None
             };
             // Prepare sandbox resources before starting optional components.
+            let mut image_maintenance_images = None;
             let sandbox_service = if sandbox {
                 validate_listen(listen, allow_insecure_listen)?;
                 anyhow::ensure!(
@@ -317,6 +323,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 let images_dir = images_dir
                     .unwrap_or_else(|| DEFAULT_IMAGES.into())
                     .canonicalize()?;
+                image_maintenance_images = Some(images_dir.clone());
                 let cgroup_root = cgroup_root
                     .ok_or_else(|| anyhow::anyhow!("sandbox requires --cgroup-root"))?
                     .canonicalize()?;
@@ -377,6 +384,18 @@ async fn run(command: Command) -> anyhow::Result<()> {
             } else {
                 None
             };
+            let cache_endpoint = cache.as_ref().map(|cache| cache.endpoint().to_owned());
+            let image_maintenance = if let (Some((daemon, _)), Some(images_dir)) =
+                (sandbox_service.as_ref(), image_maintenance_images)
+            {
+                Some(daemon.start_image_maintenance(
+                    images_dir,
+                    images_max_bytes,
+                    cache_endpoint,
+                )?)
+            } else {
+                None
+            };
             let mut maintenance = sandbox_service
                 .as_ref()
                 .map(|(daemon, _)| daemon.start_maintenance());
@@ -422,6 +441,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 Ok(())
             };
             if let Some(task) = maintenance {
+                task.abort();
+                let _ = task.await;
+            }
+            if let Some(task) = image_maintenance {
                 task.abort();
                 let _ = task.await;
             }
@@ -772,6 +795,28 @@ mod tests {
                 "/groups"
             ])
             .is_ok()
+        );
+        assert!(
+            Args::try_parse_from([
+                "pvisor-daemon",
+                "serve",
+                "--sandbox",
+                "--cgroup-root",
+                "/groups",
+                "--images-max-bytes",
+                "1048576"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Args::try_parse_from([
+                "pvisor-daemon",
+                "serve",
+                "--cache",
+                "--images-max-bytes",
+                "1048576"
+            ])
+            .is_err()
         );
     }
 

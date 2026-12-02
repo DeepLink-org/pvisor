@@ -953,7 +953,7 @@ ENOENT; they do not disable caching for unrelated rootfs misses. Prefix comparis
 uses path components, so an excluded `tmp/private` does not protect `tmp/private2`.
 Existing COMPLETE directory-image negatives remain separate guest-side behavior.
 
-No new kernel protocol or capability bit is added. Profiles emit explicit
+This negative-entry experiment adds no new kernel protocol or capability bit. Profiles emit explicit
 `negative_entry_cache_requested`/`negative_entry_cache_enabled` units 0/1 for
 each Overlay owner. Enabled describes configured ownership/qualification;
 `negative_entry_cache_replies` counts returned cacheable negative Entries,
@@ -1151,7 +1151,10 @@ guest 属性与 entry TTL 保持原值；本实验不修改内核、KEEP_CACHE�
 共享目录、卷、只读目录和 managed share 仍为零。该显式选择要求调用方保证
 目录在 attachment 生命周期内不被其他挂载、VM 或宿主写入改变。数据保留
 close-to-open 策略与 mmap 支持；这不提供跨 VM 已打开映射的一致性协议，
-并发写与映射仍由调用方同步。Overlay 的缓存策略不受此影响。
+并发写与映射仍由调用方同步。该独占 root 还会协商同步 killpriv：guest
+省略每次写前的 `security.capability` 查询，backing write 同步清除 file
+capabilities，suid/sgid 仍由 guest 的 `file_remove_privs` 处理；共享目录、
+managed share、overlay 和 writeback 不启用。Overlay 的缓存策略不受此影响。
 
 `VmConfiguration::read_only_filesystem(tag, path)` 在宿主适配器拒绝所有
 文件系统修改请求，供容器只读 bind mount 使用。所有平台使用同一声明；
@@ -1309,9 +1312,10 @@ PVISOR_VM_GUEST_CACHE=1 pvisor spawn --executor vm --safe -- YOUR_COMMAND
 
 协商 `FUSE_PVISOR_META`（init flag bit 41）后，guest 可以把宿主合并后的目录
 页缓存在 virtio-fs 内部。Overlay 的全部物理 lower 必须显式声明为
-`Immutable`，且 upper 的命名空间修改只通过该 VM 的文件系统连接进行；
+`Immutable`，或由已启用的逻辑目录缓存为每个非物理不可变层取得固定命名空间租约；
+upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 独立 `immutable_filesystem` share 和虚拟-only 文件系统也支持目录镜像。
-任一 lower 可变或未声明、普通 passthrough 或仅只读的挂载都在枚举前对
+任一 lower 缺少物理声明和逻辑租约、普通 passthrough 或仅只读的挂载都在枚举前对
 `READINDEX` 返回 `ENOSYS`，guest 在连接上记住拒绝，后续目录不再重试，
 并保留普通 FUSE lookup/readdir 和原有元数据期限，避免永久隐藏宿主新增文件。
 惰性只读 open 独立于此资格，目录镜像被拒绝时仍可使用。
@@ -1319,8 +1323,9 @@ PVISOR_VM_GUEST_CACHE=1 pvisor spawn --executor vm --safe -- YOUR_COMMAND
 [Rust native kernel](../../pvisor-kernel/README.md#experimental-selection) 只移植正项
 `READINDEX`，对符合条件的挂载默认开启；`PVISOR_VM_FS_RNGK_READINDEX=0` 单独关闭。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
-pVisor 协议。当前只向物理 lower 全部声明为 `Immutable`、无 DAX 共享区和宿主写回的
-OverlayFS 提供该设备能力。下面的完整目录、负项、`readdir` 和惰性 `OPEN`
+pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
+逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
+下面的完整目录、负项、`readdir` 和惰性 `OPEN`
 行为仍是 Linux FW 的能力。
 
 已导入且完整的目录上，lookup、getattr 所依赖的
@@ -1358,10 +1363,10 @@ lookup 回到宿主。
 因此 `open → unlink → read(fd)` 和覆盖重命名仍读取原对象。实际绑定
 失败时取消该次修改，已经成功绑定的 fd 仍然有效；原始凭据在绑定或关闭时释放。
 绑定遵守宿主的 data-cache flags，不把可变对象强制改为 KEEP_CACHE。
-协商 bit 45 的 Linux 来宾在 `fstat` 和 `SEEK_END` 时可提前绑定只读句柄，
-以取得打开时那个文件的属性。普通惰性协议下，`SEEK_SET/CUR` 和有效元数据下的
-`SEEK_END` 不触发 OPEN；需要刷新属性
-时，尚未绑定的 fd 按 inode 查询，不使用不存在的 fh。稀疏文件
+协商 bit 45 的会话中，`fstat` 和 `SEEK_END` 不主动绑定未使用的句柄：
+未绑定时使用命名空间属性，若查询期间绑定则重新检查并对标记为 lower 的句柄查询原文件。
+已协商 immutable data object 的会话仍可由 `SEEK_END` 触发绑定。
+`SEEK_SET/CUR` 保持本地操作。稀疏文件
 `SEEK_DATA/HOLE` 仍先绑定。目录镜像不持有子 dentry 的强引用，目录可随
 正常 inode 回收释放其镜像。
 
@@ -1379,7 +1384,7 @@ target/debug/examples/guest_metadata_case ROOTFS FIRMWARE /tmp/metadata-guest fu
 Linux x86_64 使用 `x86_64-unknown-linux-musl`；macOS 必须给宿主探针签名，
 使用 `crates/pvisor/macos-hypervisor.entitlements`。ROOTFS 须为调用方保持
 不变的 Linux 根目录；探针写入独立临时 upper。设置 `PVISOR_FS_PROFILE=1`，
-在普通惰性协议下分别运行 `baseline` 和 `warm`，可核对重复 1,000 次 open/stat/普通 seek
+分别运行 `baseline` 和 `warm`，可核对重复 1,000 次 open/stat/普通 seek
 没有增加宿主 OPEN/GETATTR/FLUSH/RELEASE 请求；这不是性能基准。
 固定其他设置后，也可分别设置 `PVISOR_VM_GUEST_CACHE=0/1` 运行同一个
 `warm` 探针，核对关闭后 `READINDEX` 为零且普通 OPEN 等请求恢复。
@@ -1711,7 +1716,7 @@ DAX、并行写 worker 和更大预算不作为补齐验收线的前置优化。
 
 ### Overlay 只读旧句柄
 
-带有 0060 补丁的固件可以在缓冲读会话中协商 FUSE INIT bit 45。Overlay 对实际打开的
+带有 0061 补丁的固件可以在缓冲读会话中协商 FUSE INIT bit 45。Overlay 对实际打开的
 lower 普通文件在只读 OPEN 时标记 bit 27，来宾按已打开的句柄读取文件属性与内容。
 旧句柄跨 copy-up、rename 和恢复后继续指向打开时的文件。每个这类打开的句柄按需分配
 自己的页缓存。写回、DAX 和既有的 immutable data object 会话沿用各自的协议。

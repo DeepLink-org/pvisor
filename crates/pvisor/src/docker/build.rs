@@ -575,6 +575,7 @@ fn open_build_image(store: &Store, image: &BuildImage) -> anyhow::Result<ImageRo
                 root,
                 _owner: None,
                 _import_lease: None,
+                native_lower_immutable: false,
             })
         }
     }

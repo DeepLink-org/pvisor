@@ -2158,6 +2158,9 @@ fn check_rust_readindex(seed: Option<u64>) {
 fn check_pinned_lower_handle() {
     let path = "/copyup-source";
     let lower = File::open(path).unwrap();
+    let mut pending = File::open(path).unwrap();
+    assert_eq!(pending.metadata().unwrap().len(), 8);
+    assert_eq!(pending.seek(SeekFrom::End(0)).unwrap(), 8);
     assert_eq!(lower.metadata().unwrap().len(), 8);
     let mut original = [0; 8];
     lower.read_exact_at(&mut original, 0).unwrap();
@@ -2167,6 +2170,12 @@ fn check_pinned_lower_handle() {
     let upper = File::open(path).unwrap();
     fs::rename(path, "/copyup-moved").unwrap();
     fs::write(path, b"replacement").unwrap();
+
+    assert_eq!(pending.metadata().unwrap().len(), 8);
+    assert_eq!(pending.seek(SeekFrom::End(0)).unwrap(), 8);
+    let mut pending_bytes = [0; 8];
+    pending.read_exact_at(&mut pending_bytes, 0).unwrap();
+    assert_eq!(&pending_bytes, b"original");
 
     for _ in 0..2 {
         let mut copy = [0; 8];

@@ -1431,12 +1431,26 @@ On Linux x86-64, losing the Docker CLI frontend during cold image preparation
 terminates its worker and releases the pull lock. Once the image is ready, the
 worker detaches before writing the instance record and rolls back admission if
 the new instance ID cannot be sent to the frontend. A successful `run -d` can
-exit while the worker publishes the image. Instance records pin the private
-import under `cold-imports` in the Docker home. Readers and the publisher hold shared locks;
-instance removal and subsequent runs reclaim unreferenced imports. After a host
-reboot a surviving instance requires its recorded durable revision. A publication
-error is recorded in the import's `publication-error.json`; an explicit pull can
-retry publication.
+exit while the worker publishes the image. The first launch pins the private
+extracted OCI root under `cold-imports` in the Docker home. Once publication
+finishes, the next explicit start or automatic restart uses the exact recorded
+Image Pack revision with the same upper, not the current registry tag. Before
+publication, a restart can still use the extracted root on the same boot. Running
+VMs and snapshot restores are not switched in place. Pool maintenance retains
+the recorded revision even if the catalog tag is removed. Readers and the
+publisher hold shared locks; removal of a cold-bound instance, subsequent runs
+and pool prune reclaim unreferenced imports. After a host reboot a surviving
+instance requires its recorded durable revision. A publication error is recorded
+in the import's `publication-error.json`; an explicit pull can retry publication
+for future instances.
+
+For ordinary Docker VMs without writable host mounts, OverlayFS declares the
+leased, fully extracted OCI root and the private per-launch DNS resolver layer
+physically immutable. This permits lower-only metadata caching and, on eligible
+Rust guests, immutable-file page reuse and the positive directory read index.
+The merged root and upper remain writable. Prefix FUSE views, temporary build
+trees and ordinary Image Pack projections are not treated as physically immutable.
+Keep the private Docker store out of out-of-band writers for the VM lifetime.
 
 By default, each OCI start waits up to 30 seconds for its generation to become
 ready. For a same-host rollout, set `PVISOR_OCI_START_DEADLINE_NS` to an
@@ -1488,6 +1502,10 @@ consumers call `Store::open_image`, retain the returned
 That path is a temporary metadata/sparse-file projection: native host reads must
 not bypass the filesystem backend. Ordinary VM reads fetch only needed content
 blocks, with bounded decoded memory caches and no persistent raw block mirror.
+The Rust guest can reuse pages for eligible immutable Image Pack files through
+the [immutable-data OPEN protocol](../pvisor-vm/README.md#independent-immutable-lower-data-objects).
+Cold faults still fetch decoded data over virtio-fs; the compressed pack is not
+directly mapped into guest memory.
 Copy-up may materialize a whole file in the projection before copying into upper;
 normal projection teardown removes it. Old directory records, missing platform
 fields and retired raw/paged V1 storage are rejected. Pinned prerelease radix V2
@@ -1636,8 +1654,16 @@ retain the cache contracts.
 Import extraction and intermediate build stages are temporary and are removed
 on ordinary success/failure. Abrupt process death can leave temporary directories.
 Pool data/revisions remain after `rmi` because stopped containers may reference
-them; automatic GC and disk-cache quotas are not implemented. Failed publication
-does not replace existing catalog tags, but can leave unreferenced pool objects.
+them. `pvisor image prune` reclaims unreferenced revisions, HEAD records and
+content objects, abandoned import staging and stale writable projections; it
+protects catalog tags, container-pinned revisions, lease-held active projections and
+the default 24-hour grace window. `--dry-run`, `--all`, `--until` and `--keep-storage` are explicit; a
+keep target never deletes referenced data. `pvisor image df` reports format,
+pool and projection usage, and `pvisor image verify` reads every reachable
+content object and fails on a missing or corrupt root. Background GC is not
+scheduled automatically, and the persistent encoded block cache retains its
+separate lifetime. Failed publication does not replace existing catalog tags,
+but can leave unreferenced pool objects for the next sweep.
 
 Each launch self-executes a detached owner and a separate native VMM. Embedding
 applications using `docker::Store::start` must dispatch
@@ -1827,6 +1853,10 @@ Setting a cache token or read-only override also makes discovery
 explicit; a non-Unicode token is an error rather than an ignored credential.
 TCP endpoints require a literal loopback address and `PVISOR_CACHE_TOKEN` of at
 least 16 bytes; there is no built-in TLS, so remote access uses an SSH tunnel.
+`pvisor image stats --endpoint tcp://127.0.0.1:PORT` returns that server's
+process-local counters: requests, opens with cache hits/misses, prepares, reads,
+metadata reads, bytes, errors and latency. They reset when the server restarts;
+without `--endpoint`, `image stats` reports durable local store usage instead.
 Attachment uses capabilities derived from the validated source, without
 reinterpreting address prefixes. Capability parsing starts no transport workers:
 the Linux runner creates the host-network bridge before constructing its final
@@ -1952,7 +1982,8 @@ Mutable at handoff, preserving external-edit visibility on startup and restorati
 Authenticated prepared bases retain their explicit Immutable declarations.
 When VM networking prepends the execution-owned synthetic resolver lower, it prepends
 an immutable declaration to an explicit mutability vector as well. Existing
-declarations keep their original physical-layer association. Empty vectors stay empty.
+declarations keep their original physical-layer association. With no declarations,
+the previous lowers remain mutable and only the private resolver is immutable.
 Resolver preparation tests exercise the production preparation function and VM
 builder validation, including disabled networking and local write failure, without
 booting a guest or requiring firmware.

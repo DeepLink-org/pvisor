@@ -160,6 +160,32 @@ Non-loopback listeners are rejected by default. Prefer TLS termination at a trus
 
 Add `--cache` for a separate cache endpoint, configured with `--cache-listen` and `--cache-image-store`, or run `pvisor-daemon serve --cache` alone. The daemon supervises its worker; unexpected worker exit fails the daemon, and daemon shutdown/crash stops the worker. Failed in-flight requests require reconciliation. HTTP shutdown waits at most ten seconds.
 
+## Automatic image maintenance {#image-maintenance}
+
+Sandbox serving reclaims its prepared image store immediately after startup and
+every six hours. Prepared `<images-dir>/<name>.json` templates are GC roots, so
+they are not removed as unreferenced data; only unreferenced revisions, content
+objects, abandoned imports and stale projections are reclaimed. A malformed
+manifest pauses that sweep without deleting anything.
+
+`--images-max-bytes N` sets a soft target for the prepared store. Reclamation
+stops at the target when possible, never deletes referenced data, and reports
+`over_quota` when referenced data alone exceeds it.
+
+Controllers can poll the authenticated host endpoint:
+
+```bash
+curl --fail-with-body \
+  -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \
+  http://127.0.0.1:8080/v1/image-metrics
+```
+
+The JSON snapshot contains `pool` usage, `gc` run/reclaim/quota state, and
+`cache` worker counters when `--cache` is enabled. The lifecycle key
+authenticates the request; the snapshot contains no credentials. Cache-only
+serving has no sandbox HTTP listener; use `pvisor image stats --endpoint ...`
+for its counters.
+
 Add `--memory-pool` to the `serve` command to connect new sandboxes to the daemon-held physical shared-page pool; it is off by default. The runtime scans resident 4 KiB pages, preferring cross-instance duplicate content, and the daemon retains one physical page. VM reads stay shared; writes get private pages through kernel COW. This Linux path needs no userfaultfd and does not compress unique pages. Actual occupancy depends on duplication, scanning and writes; see the [memory benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle).
 
 The pool component is independent of the API process and retains pages across API restarts. After a disconnect, mapping references are released only once a pidfd confirms the VM process exited. Losing the pool process fails dependent VMs and does not replace the live pool automatically. Default limits are 512 MiB of page data, 32,768 objects, 32 connections and 32,768 references per connection. The 4 KiB object cap bounds the default pool to 128 MiB of distinct pages and each VM to 128 MiB of references. Indexes, mappings, threads and the allocator add overhead; the pool sits outside per-sandbox cgroups and admission quotas, so reserve host headroom. When upgrading an old compressed pool, drain old VMs first and use a new state directory.

@@ -3325,15 +3325,14 @@ fn prepare_network_resolver(
         &resolver,
         format!("nameserver {router}\noptions timeout:2 executions:2\n"),
     )?;
-    overlay.lowers.insert(0, network_lower);
-    // An explicit promise belongs to its original physical lower. The private
-    // resolver generation is fully written before VM entry and its execution owner
-    // keeps it unchanged until guest exit; empty vectors retain their legacy default.
-    if !overlay.lower_mutability.is_empty() {
-        overlay
-            .lower_mutability
-            .insert(0, pvisor_overlay_core::LayerMutability::Immutable);
+    if overlay.lower_mutability.is_empty() {
+        overlay.lower_mutability =
+            vec![pvisor_overlay_core::LayerMutability::Mutable; overlay.lowers.len()];
     }
+    overlay.lowers.insert(0, network_lower);
+    overlay
+        .lower_mutability
+        .insert(0, pvisor_overlay_core::LayerMutability::Immutable);
     Ok(())
 }
 
@@ -3782,10 +3781,19 @@ mod tests {
             assert_eq!(result.is_ok(), valid, "builder handoff: {result:?}");
             assert_eq!(&overlay.lowers[usize::from(enabled)..], lowers.as_slice());
             let mut expected = declarations;
-            if enabled && !expected.is_empty() {
+            if enabled {
+                if expected.is_empty() {
+                    expected = vec![Mutable; count];
+                }
                 expected.insert(0, Immutable);
             }
             assert_eq!(overlay.lower_mutability, expected);
+            if enabled {
+                assert_eq!(
+                    super::super::vm_overlay_config(&overlay, None).lower_mutability,
+                    expected
+                );
+            }
             let resolver_lower = temp.path().join("network-lower");
             if enabled {
                 assert_eq!(overlay.lowers[0], resolver_lower);
@@ -3807,8 +3815,8 @@ mod tests {
             check_preparation(true, vec![Immutable, Mutable], 2, true);
         }
         #[test]
-        fn legacy_empty_declarations_remain_empty() {
-            check_preparation(true, vec![], 1, true);
+        fn legacy_lowers_remain_mutable_but_private_resolver_is_immutable() {
+            check_preparation(true, vec![], 2, true);
         }
         #[test]
         fn disabled_network_keeps_the_original_overlay() {

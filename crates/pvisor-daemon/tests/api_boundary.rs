@@ -215,6 +215,7 @@ fn public_behavior_has_one_canonical_surface() {
                 "stop_warm_pool",
                 "router",
                 "start_maintenance",
+                "start_image_maintenance",
             ],
         ),
         (

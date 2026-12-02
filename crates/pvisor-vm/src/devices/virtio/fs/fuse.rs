@@ -227,6 +227,11 @@ const PVISOR_HANDLE_CACHE: u64 = 1 << 45;
 /// Connection-local immutable lower data objects; OPEN replies have 24 bytes.
 const PVISOR_DATA_OBJECT: u64 = 1 << 44;
 
+/// The server removes file capabilities synchronously on every write. The
+/// guest keeps suid/sgid and mapping-error handling but may omit its
+/// `security.capability` query before writing.
+const PVISOR_SYNC_KILLPRIV: u64 = 1 << 46;
+
 /// `ReadIndexOut.flags`: no further directory pages exist.
 pub const READINDEX_COMPLETE: u32 = 1;
 
@@ -506,6 +511,10 @@ bitflags! {
         const PVISOR_DATA_OBJECT = PVISOR_DATA_OBJECT;
         /// OPEN may select a guest-owned, per-handle data mapping.
         const PVISOR_HANDLE_CACHE = PVISOR_HANDLE_CACHE;
+        /// The backing write removes file capabilities synchronously, so the
+        /// guest may skip its own `security.capability` query. Only granted
+        /// with HANDLE_KILLPRIV_V2 and without writeback.
+        const PVISOR_SYNC_KILLPRIV = PVISOR_SYNC_KILLPRIV;
     }
 }
 

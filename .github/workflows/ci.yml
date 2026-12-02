@@ -590,6 +590,18 @@ jobs:
           path: ${{ runner.temp }}/native-fs-metadata/
           if-no-files-found: ignore
 
+      - name: Pinned overlay read-only handles / Linux guest / KVM
+        if: runner.os == 'Linux' && matrix.shard == 'pvisor'
+        shell: bash
+        run: |
+          set -euo pipefail
+          firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+          root="$(mktemp -d "$RUNNER_TEMP/pinned-overlay.XXXXXX")"
+          mkdir -p "$root"/{dev,proc,sys,tmp,work}
+          PVISOR_GUEST_KERNEL=linux timeout 30 target/debug/examples/guest_metadata_case \
+            "$root" "$firmware" "$RUNNER_TEMP/native-metadata" pinned-lower-fd </dev/null \
+            | grep -Fx 'GUEST_METADATA_PASS pinned-lower-fd'
+
       - name: Ready barrier and failed-start ownership / Linux and Rust guests / KVM
         if: runner.os == 'Linux' && matrix.shard == 'pvisor'
         env:

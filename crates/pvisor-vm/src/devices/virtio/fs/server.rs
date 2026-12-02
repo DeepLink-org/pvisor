@@ -234,6 +234,14 @@ impl<F: FileSystem + Sync> Server<F> {
                 "restoring a negotiated experimental flush/data-object session is unsupported",
             ));
         }
+        if state.options & FsOptions::PVISOR_SYNC_KILLPRIV.bits() != 0
+            && !self.fs.pvisor_sync_killpriv()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "restored session requires synchronous server-side capability removal",
+            ));
+        }
         state.fs.validate_writeback(
             FsOptions::from_bits_truncate(state.options).contains(FsOptions::WRITEBACK_CACHE),
         )?;
@@ -762,8 +770,8 @@ impl<F: FileSystem + Sync> Server<F> {
     ) -> io::Result<(OpenOut, Option<[u8; 8]>)> {
         let OpenIn { flags, open_flags } = arg;
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
-        let data_cap = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed))
-            .contains(FsOptions::PVISOR_DATA_OBJECT);
+        let features = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
+        let data_cap = features.contains(FsOptions::PVISOR_DATA_OBJECT);
         // The single request/capability admission point. Actual returned OPEN
         // options are checked by OpenReply for both legacy and shared evidence.
         #[cfg(target_os = "linux")]
@@ -789,14 +797,10 @@ impl<F: FileSystem + Sync> Server<F> {
                     .flatten()
                     .filter(|object| object.id != 0);
                 let mut opts = reply.options;
-                if !FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed))
-                    .contains(FsOptions::PVISOR_WRITEBACK)
-                {
+                if !features.contains(FsOptions::PVISOR_WRITEBACK) {
                     opts.remove(OpenOptions::PVISOR_LOWER);
                 }
-                if !FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed))
-                    .contains(FsOptions::PVISOR_LOCAL_FLUSH)
-                {
+                if !features.contains(FsOptions::PVISOR_LOCAL_FLUSH) {
                     opts.remove(OpenOptions::PVISOR_LOCAL_FLUSH);
                 }
                 let fh = reply.handle.unwrap_or(0);
@@ -804,12 +808,12 @@ impl<F: FileSystem + Sync> Server<F> {
                 if data_object.is_some() {
                     opts.insert(OpenOptions::PVISOR_DATA_OBJECT);
                 }
-                if !FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed))
-                    .contains(FsOptions::PVISOR_HANDLE_CACHE)
-                    || data_object.is_some()
-                    || kill_priv
-                    || flags as i32 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY
-                    || opts.intersects(OpenOptions::DIRECT_IO | OpenOptions::NONSEEKABLE)
+                if opts.contains(OpenOptions::PVISOR_HANDLE_CACHE)
+                    && (!features.contains(FsOptions::PVISOR_HANDLE_CACHE)
+                        || data_object.is_some()
+                        || kill_priv
+                        || flags as i32 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY
+                        || opts.intersects(OpenOptions::DIRECT_IO | OpenOptions::NONSEEKABLE))
                 {
                     opts.remove(OpenOptions::PVISOR_HANDLE_CACHE);
                 }
@@ -1298,6 +1302,10 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::INIT_EXT
             | FsOptions::PVISOR_META;
 
+        if self.fs.pvisor_sync_killpriv() {
+            supported |= FsOptions::PVISOR_SYNC_KILLPRIV;
+        }
+
         if allow_idmap {
             supported |= FsOptions::ALLOW_IDMAP;
         }
@@ -1308,6 +1316,9 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
         let mut capable = FsOptions::from_bits_truncate(flags_64);
+        if !capable.contains(FsOptions::HANDLE_KILLPRIV_V2) {
+            supported.remove(FsOptions::PVISOR_SYNC_KILLPRIV);
+        }
         if !self.guest_cache {
             capable.remove(
                 FsOptions::PVISOR_META
@@ -1334,6 +1345,11 @@ impl<F: FileSystem + Sync> Server<F> {
                     self.profile.add(label, 0);
                 }
                 let mut enabled = capable & (want | supported);
+                if enabled.intersects(
+                    FsOptions::WRITEBACK_CACHE | FsOptions::PVISOR_WRITEBACK,
+                ) {
+                    enabled.remove(FsOptions::PVISOR_SYNC_KILLPRIV);
+                }
                 if !enabled.contains(FsOptions::WRITEBACK_CACHE) {
                     enabled.remove(FsOptions::PVISOR_WRITEBACK);
                 }
@@ -3370,6 +3386,105 @@ mod guest_cache_tests {
                         filesystem
                             && capable
                                 .contains(FsOptions::PVISOR_WRITEBACK | FsOptions::WRITEBACK_CACHE)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sync_killpriv_snapshot_restore_requires_current_eligibility() {
+        struct KillprivSnapshotFs(bool);
+        impl FileSystem for KillprivSnapshotFs {
+            type Inode = u64;
+            type Handle = u64;
+            fn pvisor_sync_killpriv(&self) -> bool {
+                self.0
+            }
+            fn init(&self, _: FsOptions) -> io::Result<FsOptions> {
+                Ok(FsOptions::HANDLE_KILLPRIV_V2)
+            }
+            fn capture_state(&self) -> io::Result<super::super::snapshot::FsSnapshot> {
+                Ok(super::super::snapshot::FsSnapshot::Null)
+            }
+            fn restore_state(
+                &self,
+                state: &super::super::snapshot::FsSnapshot,
+            ) -> io::Result<()> {
+                match state {
+                    super::super::snapshot::FsSnapshot::Null => Ok(()),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unexpected snapshot",
+                    )),
+                }
+            }
+        }
+        let server = Server::new(KillprivSnapshotFs(true), true);
+        let options = negotiate(
+            &server,
+            FsOptions::HANDLE_KILLPRIV_V2 | FsOptions::PVISOR_SYNC_KILLPRIV,
+        );
+        assert!(options.contains(FsOptions::PVISOR_SYNC_KILLPRIV));
+        let state = server.capture_state(2).unwrap();
+        Server::new(KillprivSnapshotFs(true), true)
+            .restore_state(&state)
+            .unwrap();
+        assert_eq!(
+            Server::new(KillprivSnapshotFs(false), true)
+                .restore_state(&state)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn sync_killpriv_requires_v2_and_no_negotiated_writeback() {
+        struct KillprivFs {
+            eligible: bool,
+            writeback: bool,
+        }
+        impl FileSystem for KillprivFs {
+            type Inode = u64;
+            type Handle = u64;
+            fn pvisor_sync_killpriv(&self) -> bool {
+                self.eligible
+            }
+            fn init(&self, _: FsOptions) -> io::Result<FsOptions> {
+                Ok(FsOptions::HANDLE_KILLPRIV_V2
+                    | if self.writeback {
+                        FsOptions::WRITEBACK_CACHE
+                    } else {
+                        FsOptions::empty()
+                    })
+            }
+        }
+        for eligible in [false, true] {
+            for writeback in [false, true] {
+                for capable in [
+                    FsOptions::HANDLE_KILLPRIV_V2,
+                    FsOptions::empty(),
+                    FsOptions::HANDLE_KILLPRIV_V2 | FsOptions::WRITEBACK_CACHE,
+                ] {
+                    let options = negotiate(
+                        &Server::new(
+                            KillprivFs {
+                                eligible,
+                                writeback,
+                            },
+                            true,
+                        ),
+                        capable | FsOptions::PVISOR_SYNC_KILLPRIV,
+                    );
+                    let negotiated_writeback = writeback
+                        && capable.contains(FsOptions::WRITEBACK_CACHE);
+                    assert_eq!(
+                        options.contains(FsOptions::PVISOR_SYNC_KILLPRIV),
+                        eligible
+                            && !negotiated_writeback
+                            && capable.contains(FsOptions::HANDLE_KILLPRIV_V2),
+                        "eligible={eligible} writeback={writeback} capable={capable:?}"
                     );
                 }
             }

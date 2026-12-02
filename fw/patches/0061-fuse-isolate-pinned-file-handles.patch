@@ -99,7 +99,7 @@
  		} else if (i_size_read(inode) != ff->pvisor_data_size) {
  			iput(inode);
  			file = ERR_PTR(-EIO);
-@@ -295,27 +319,27 @@
+@@ -295,27 +319,29 @@
  				 user_file->f_cred);
  	dput(path.dentry);
  	if (!IS_ERR(file)) {
@@ -112,13 +112,17 @@
  out:
 +	mutex_unlock(&fi->pvisor_open_lock);
 +sync_flags:
- 	if (!IS_ERR(file)) {
+-	if (!IS_ERR(file)) {
++	if (!IS_ERR(file) &&
++	    !!(READ_ONCE(file->f_iocb_flags) & IOCB_DIRECT) !=
++	    !!(READ_ONCE(user_file->f_flags) & O_DIRECT)) {
  		/* F_SETFL may change O_DIRECT after the native OPEN. */
  		spin_lock(&file->f_lock);
  		file->f_flags = (file->f_flags & ~O_DIRECT) |
 -			(user_file->f_flags & O_DIRECT);
 +			(READ_ONCE(user_file->f_flags) & O_DIRECT);
- 		file->f_iocb_flags = iocb_flags(file);
+-		file->f_iocb_flags = iocb_flags(file);
++		WRITE_ONCE(file->f_iocb_flags, iocb_flags(file));
  		spin_unlock(&file->f_lock);
  	}
 -	mutex_unlock(&fi->pvisor_open_lock);
@@ -233,7 +237,7 @@
  	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)
  		return generic_file_llseek_size(file, offset, whence,
  					       inode->i_sb->s_maxbytes,
-@@ -3685,12 +3744,22 @@
+@@ -3685,12 +3744,39 @@
  		retval = generic_file_llseek(file, offset, whence);
  		break;
  	case SEEK_END:
@@ -241,6 +245,23 @@
 +		if (get_fuse_conn(inode)->pvisor_data_object || get_fuse_conn(inode)->pvisor_handle_cache) {
  			struct fuse_file *ff = file->private_data;
  
++			if (ff->fm->fc->pvisor_handle_cache && !ff->fm->fc->pvisor_data_object &&
++			    smp_load_acquire(&ff->pvisor_unbound)) {
++				loff_t size;
++
++				inode_lock(inode);
++				retval = fuse_update_attributes(inode, NULL, STATX_SIZE);
++				size = i_size_read(inode);
++				/* If a mutation bound the open, discard the namespace size. */
++				if (smp_load_acquire(&ff->pvisor_unbound)) {
++					if (!retval)
++						retval = generic_file_llseek_size(file, offset, whence,
++								inode->i_sb->s_maxbytes, size);
++					inode_unlock(inode);
++					return retval;
++				}
++				inode_unlock(inode);
++			}
  			retval = fuse_pvisor_bind(file);
  			if (retval)
  				return retval;
@@ -272,7 +293,7 @@
  		return generic_fadvise(file, offset, len, advice);
  	data = fuse_pvisor_data_file(file);
  	if (IS_ERR(data))
-@@ -4236,7 +4305,35 @@
+@@ -4236,7 +4305,46 @@
  	return vfs_fadvise(data, offset, len, advice);
  }
  
@@ -290,10 +311,21 @@
 +		goto ordinary;
 +	if (fuse_is_bad(inode))
 +		return -EIO;
-+	err = fuse_pvisor_bind(file);
-+	if (err)
-+		return err;
++	if (smp_load_acquire(&ff->pvisor_unbound)) {
++		struct kstat pending = *stat;
++
++		/* Namespace mutations bind pending opens before changing the object. */
++		err = inode->i_op->getattr(idmap, &file->f_path, &pending, mask, flags);
++		if (smp_load_acquire(&ff->pvisor_unbound)) {
++			*stat = pending;
++			return err;
++		}
++		/* Binding may have raced the namespace lookup; use the published FH. */
++	}
 +	if (fuse_handle_cache(ff)) {
++		err = fuse_pvisor_data_valid(inode, ff, READ_ONCE(file->f_flags));
++		if (err)
++			return err;
 +		data = fuse_pvisor_data_file(file);
 +		if (IS_ERR(data))
 +			return PTR_ERR(data);
@@ -339,15 +371,15 @@
  			if (flags & FUSE_PVISOR_DATA_OBJECT) {
  				if (fc->writeback_cache || !fc->no_lock || !fc->no_flock ||
  				    (flags & (FUSE_PASSTHROUGH | FUSE_HAS_INODE_DAX |
-@@ -1456,7 +1459,7 @@
+@@ -1464,7 +1467,7 @@
  		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
  		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
  		FUSE_PVISOR_META | FUSE_PVISOR_WRITEBACK |
 -		FUSE_PVISOR_LOCAL_FLUSH | FUSE_PVISOR_DATA_OBJECT;
 +		FUSE_PVISOR_LOCAL_FLUSH | FUSE_PVISOR_DATA_OBJECT | FUSE_PVISOR_HANDLE_CACHE;
+ 	if (!IS_ENABLED(CONFIG_SECURITY))
+ 		flags |= FUSE_PVISOR_SYNC_KILLPRIV;
  #ifdef CONFIG_FUSE_DAX
- 	if (fm->fc->dax)
- 		flags |= FUSE_MAP_ALIGNMENT;
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -120,6 +120,60 @@
@@ -519,14 +551,14 @@
  		lookup_flags |= LOOKUP_REVAL;
 --- a/include/linux/fs.h
 +++ b/include/linux/fs.h
-@@ -2112,6 +2112,7 @@
- 
- struct file_operations {
- 	struct module *owner;
+@@ -2154,6 +2154,7 @@
+ 	int (*uring_cmd_iopoll)(struct io_uring_cmd *, struct io_comp_batch *,
+ 				unsigned int poll_flags);
 +	int (*getattr)(struct mnt_idmap *, struct file *, struct kstat *, u32, unsigned int);
- 	fop_flags_t fop_flags;
- 	loff_t (*llseek) (struct file *, loff_t, int);
- 	ssize_t (*read) (struct file *, char __user *, size_t, loff_t *);
+ } __randomize_layout;
+ 
+ /* Supports async buffered reads */
+ #define FOP_BUFFER_RASYNC	((__force fop_flags_t)(1 << 0))
 --- a/include/uapi/linux/fuse.h
 +++ b/include/uapi/linux/fuse.h
 @@ -375,6 +375,8 @@
@@ -538,7 +570,7 @@
  /* Independent immutable data mapping, negotiated with bit 44. */
  #define FOPEN_PVISOR_DATA_OBJECT	(1U << 28)
  #define FOPEN_STREAM		(1 << 4)
-@@ -485,6 +487,8 @@
+@@ -485,8 +487,10 @@
  #define FUSE_PVISOR_WRITEBACK	(1ULL << 42)
  /* Read-only lower close: preserve guest checks, omit only backend FLUSH. */
  #define FUSE_PVISOR_LOCAL_FLUSH	(1ULL << 43)
@@ -546,4 +578,6 @@
 +#define FUSE_PVISOR_HANDLE_CACHE (1ULL << 45)
  /* FUSE_OPEN replies append a fixed u64 size, including unmarked opens. */
  #define FUSE_PVISOR_DATA_OBJECT	(1ULL << 44)
+ /* Writes synchronously remove file capabilities on the backing file. */
+ #define FUSE_PVISOR_SYNC_KILLPRIV	(1ULL << 46)
  

@@ -191,8 +191,9 @@ class VmGuestCommentTests(unittest.TestCase):
         data["gate_passed"] = True
         text = reporter.render(data)
         self.assertIn("**PASS** · 0/34", text)
-        self.assertIn("✅", text)
+        self.assertNotIn("✅", text)
         self.assertNotIn("❌", text)
+        self.assertIn("1.000 → 1.200 (+20.00%) |", text)
         self.assertIn("+20.00%", text)
         self.assertIn("confirmed by balanced paired replay", text)
 

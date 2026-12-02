@@ -113,6 +113,7 @@ fn router_with_control_bodies(daemon: Arc<Daemon>, bodies: ControlBodies) -> Rou
                 .delete(unsupported),
         )
         .route("/v1/metrics/events", post(unsupported))
+        .route("/v1/image-metrics", get(image_metrics))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::disable())
@@ -215,6 +216,20 @@ async fn method_not_allowed() -> Response {
         "Method is not supported on this route",
     )
     .into_response()
+}
+
+async fn image_metrics() -> Result<Json<Value>, ApiError> {
+    let value = tokio::task::spawn_blocking(crate::image_maintenance::snapshot)
+        .await
+        .map_err(|_| internal("image metrics task failed"))?
+        .ok_or_else(|| {
+            ApiError::new(
+                503,
+                "IMAGE_METRICS_UNAVAILABLE",
+                "image maintenance is not active",
+            )
+        })?;
+    Ok(Json(value))
 }
 
 async fn unsupported() -> ApiError {
@@ -1344,6 +1359,31 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_error(&error, "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn image_metrics_require_active_maintenance_and_authentication() {
+        let fixture = RouteFixture::open().await;
+        let (status, _, error) = exchange(
+            &fixture.app,
+            Method::GET,
+            "/v1/image-metrics",
+            AUTH,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_error(&error, "IMAGE_METRICS_UNAVAILABLE");
+        let (status, _, error) = exchange(
+            &fixture.app,
+            Method::GET,
+            "/v1/image-metrics",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_error(&error, "UNAUTHORIZED");
     }
 
     #[tokio::test]

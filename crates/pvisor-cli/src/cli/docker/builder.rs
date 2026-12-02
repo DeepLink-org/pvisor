@@ -26,7 +26,7 @@ enum BuilderCommand {
     },
 }
 
-fn age(value: &str) -> anyhow::Result<Duration> {
+pub(super) fn age(value: &str) -> anyhow::Result<Duration> {
     let (digits, multiplier) = if let Some(v) = value.strip_suffix("ms") {
         (v, 1)
     } else if let Some(v) = value.strip_suffix('s') {
@@ -46,7 +46,7 @@ fn age(value: &str) -> anyhow::Result<Duration> {
     ))
 }
 
-fn storage(value: &str) -> Result<u64, String> {
+pub(super) fn storage(value: &str) -> Result<u64, String> {
     let upper = value.to_ascii_uppercase();
     let (number, multiplier) = ["GB", "MB", "KB", "B"]
         .into_iter()

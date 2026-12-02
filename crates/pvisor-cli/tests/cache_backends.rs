@@ -105,21 +105,25 @@ fn cold_run_ephemeral_preserves_reader_leases_and_skips_durable_publication() {
     // A reserved port stops the owner after OCI admission and before VMM launch.
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let publish = format!("{}:8080", reserved.local_addr().unwrap());
-    let admit = |name, ephemeral| {
+    let cli = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pvisor"));
         cmd.env_clear()
             .env("HOME", tmp.path())
             .env("PVISOR_DOCKER_HOME", &docker)
             .env("PVISOR_IMAGE_STORE", docker.join("images"))
-            .env("SSL_CERT_FILE", tmp.path().join("registry/ca.pem"))
-            .args([
-                "run",
-                "--name",
-                name,
-                "--publish",
-                &publish,
-                &registry.reference,
-            ]);
+            .env("SSL_CERT_FILE", tmp.path().join("registry/ca.pem"));
+        cmd
+    };
+    let admit = |name, ephemeral| {
+        let mut cmd = cli();
+        cmd.args([
+            "run",
+            "--name",
+            name,
+            "--publish",
+            &publish,
+            &registry.reference,
+        ]);
         if ephemeral {
             cmd.env("PVISOR_OCI_EPHEMERAL", "1");
         }
@@ -176,9 +180,60 @@ fn cold_run_ephemeral_preserves_reader_leases_and_skips_durable_publication() {
     let published: String =
         serde_json::from_slice(&fs::read(next_import.join("published.json")).unwrap()).unwrap();
     assert_eq!(published, catalog[0].cache.handle);
-    store.remove(&durable.id, false).unwrap();
-    assert!(!next_import.exists());
     assert!(store.open_image(&catalog[0]).is_ok());
+
+    // The cold binding itself pins its publication, independently of the tag.
+    store.rmi(&registry.reference, true).unwrap();
+    store
+        .prune_images(&pvisor::docker::PoolPruneOptions {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(store.verify_images().unwrap().revisions, 1);
+
+    // A later start keeps the upper and selects the exact published lower.
+    let upper = docker.join("instances").join(&durable.id).join("upper");
+    fs::write(upper.join("small-008"), b"upper").unwrap();
+    let output = cli().args(["start", &durable.id]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("address already in use"),
+        "{stderr}"
+    );
+    wait_for_release(
+        &docker
+            .join("instances")
+            .join(&durable.id)
+            .join("owner.lock"),
+    );
+    let promoted = store.resolve(&durable.id).unwrap();
+    assert_eq!(promoted.image.cache.handle, published);
+    assert_eq!(promoted.image.digest, durable.image.digest);
+    assert_eq!(promoted.image.id, durable.image.id);
+    let mut export = Vec::new();
+    store.export_rootfs(&durable.id, &mut export).unwrap();
+    let mut files = std::collections::BTreeMap::new();
+    for entry in tar::Archive::new(export.as_slice()).entries().unwrap() {
+        use std::io::Read;
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().into_owned();
+        if let Some(name) = name.file_name().and_then(|part| part.to_str())
+            && matches!(name, "small-007" | "small-008")
+        {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            files.insert(name.to_owned(), bytes);
+        }
+    }
+    assert_eq!(files["small-007"], b"value-7");
+    assert_eq!(files["small-008"], b"upper");
+
+    store.remove(&durable.id, false).unwrap();
+    store
+        .prune_images(&pvisor::docker::PoolPruneOptions::default())
+        .unwrap();
+    assert!(!next_import.exists());
 }
 
 fn clean_imports(root: &Path) {

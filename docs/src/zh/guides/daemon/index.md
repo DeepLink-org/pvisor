@@ -160,6 +160,22 @@ OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CON
 
 添加 `--cache` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor-daemon serve --cache`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
 
+## 自动镜像维护 {#image-maintenance}
+
+sandbox 服务在启动后立即回收 prepared 镜像存储，此后每六小时执行一次。`<images-dir>/<name>.json` 中的所有 prepared 模板都是 GC 根，不会因为“没有 sandbox 使用”而被删除；回收对象仅限未引用 revision、内容对象、废弃导入和过期投影。manifest 损坏时本轮不删除任何内容。
+
+`--images-max-bytes N` 为 prepared 存储设置软目标。能够满足时回收会停在目标以内；被引用数据永远不会为满足目标而删除；如果仅引用数据就超过目标，指标会报告 `over_quota`。
+
+controller 可轮询需要认证的宿主端点：
+
+```bash
+curl --fail-with-body \
+  -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \
+  http://127.0.0.1:8080/v1/image-metrics
+```
+
+JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用 `--cache` 时的 `cache` worker 计数。该端点使用生命周期密钥认证，快照不包含凭据。仅 cache 服务没有 sandbox HTTP 监听；请使用 `pvisor image stats --endpoint ...` 查询其计数。
+
 在 `serve` 命令中添加 `--memory-pool`，即可让新沙箱接入 daemon 持有的物理共享页池；默认关闭。运行时扫描已驻留的 4 KiB 页面，优先收纳跨实例重复内容，daemon 保存一份物理页。VM 读取时保持共享，写入时由内核 COW 生成私有页。这个 Linux 路径不需要 userfaultfd，也不压缩独有页。实际占用与重复程度、扫描和写入有关，见[内存 benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle)。
 
 池组件独立于 API 进程，可跨 API 重启保留页面。连接断开后，用 pidfd 确认 VM 进程退出才释放映射引用。池进程丢失会使依赖 VM 失败，不会自动替换活动池。默认上限为 512 MiB 页面数据、32,768 个对象、32 个连接，每个连接 32,768 个引用：4 KiB 对象数限制使默认池最多保存 128 MiB 不同页面，每 VM 最多引用 128 MiB。索引、映射、线程和分配器另有开销；池在单个沙箱 cgroup 与准入额度之外，需预留宿主余量。升级旧压缩池时先排空旧 VM，再使用新状态目录。

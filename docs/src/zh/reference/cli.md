@@ -234,6 +234,15 @@ Linux/KVM 需要单独进行运行时验收。
 `--refresh` 才能替换已有本地名称。使用 `--images-dir DIR` 直接访问 daemon 的预制模板目录。
 操作示例见[共享镜像缓存指南](shared-image-cache.md)。
 
+### 维护本地镜像池 {#image-maintenance}
+
+`pvisor image df --json` 报告池格式、revision、对象、字节和可写投影占用。
+`pvisor image prune` 回收未引用 revision、内容对象、废弃导入和过期投影，同时保护
+catalog 标签和容器固定 revision；默认宽限 24 小时，`--all`、`--until`、
+`--keep-storage` 和 `--dry-run` 显式控制范围。`pvisor image verify` 读取并校验所有
+可达对象，损坏时失败。`pvisor image stats --endpoint tcp://127.0.0.1:PORT` 读取
+进程内缓存服务计数；不带 `--endpoint` 时报告本地存储占用。
+
 ## Session owner 与持久操作 {#host-agentctl}
 
 `pvisor spawn` 启动前端和私有 Session owner。活 status、kill、VM 控制与执行捕获
@@ -366,6 +375,11 @@ Commands:
   pull        下载 OCI 镜像
   images      列出本地镜像
   rmi         删除镜像引用
+  prune-staging 清理中断的本地导入
+  prune       回收未引用的本地池数据
+  df          查看本地镜像池占用
+  verify      校验本地镜像内容对象
+  stats       查看本地占用或缓存服务计数
   exec        在容器 VM 中执行命令
   ps          列出容器
   start       启动已停止的容器
@@ -1195,6 +1209,10 @@ staging 数据，但保留紧凑的 Run/Overlay 元数据、apply ledger 和 cap
 `pvisor/cache.sock`。服务端可用 `--cache-image-store DIR` 指定已有 OCI store。
 Rust 缓存客户端可通过 `PVISOR_CACHE_SERVER` 连接，并对分段读取进行 SHA-256 校验。
 可移植镜像通过 `pvisor push --to` 发布。
+
+sandbox 服务在启动时和之后每六小时自动回收 prepared 镜像存储。`--images-max-bytes N`
+设置软目标；prepared 模板始终是根。controller 可带生命周期 API key 请求
+`GET /v1/image-metrics`，获取池、GC 和可选 cache worker 计数。
 
 VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像作为只读 lower 直接接入 virtio-fs 文件服务，不创建中间宿主 FUSE 挂载，
 以 1 MiB 数据块按需读取并持久缓存。默认 socket 不存在或已失效时走本地 OCI 准备。

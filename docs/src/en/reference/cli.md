@@ -271,6 +271,17 @@ Use `--images-dir DIR` to select prepared daemon templates. These commands
 access the catalog directly. See the [shared image cache guide](shared-image-cache.md)
 for an example.
 
+### Maintain the local image pool {#image-maintenance}
+
+`pvisor image df --json` reports the pool format, revisions, objects, bytes and
+writable-projection usage. `pvisor image prune` reclaims unreferenced revisions,
+content objects, abandoned imports and stale projections while protecting
+catalog tags and container-pinned revisions; the default grace is 24 hours and
+`--all`, `--until`, `--keep-storage` and `--dry-run` make the scope explicit.
+`pvisor image verify` reads every reachable object and fails on corruption.
+`pvisor image stats --endpoint tcp://127.0.0.1:PORT` reads process-local cache
+server counters; without `--endpoint` it reports local store usage.
+
 ## Session owners and durable operations {#host-agentctl}
 
 `pvisor spawn` starts a frontend and a private Session owner. Live status, kill, VM
@@ -424,6 +435,11 @@ Commands:
   pull        Download an OCI image
   images      List local images
   rmi         Remove image references
+  prune-staging  Reclaim interrupted local imports
+  prune       Reclaim unreferenced local pool data
+  df          Report local image pool usage
+  verify      Verify local image content objects
+  stats       Report local usage or cache server counters
   exec        Execute a command in a container VM
   ps          List containers
   start       Start stopped containers
@@ -1410,6 +1426,11 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 `--cache-image-store DIR` for an existing OCI store. The Rust cache client uses
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
 images with `pvisor push --to`.
+
+Sandbox serving automatically reclaims its prepared image store at startup and
+every six hours. `--images-max-bytes N` sets a soft target; prepared templates
+are always roots. `GET /v1/image-metrics` with the lifecycle API key returns
+pool, GC and optional cache-worker counters for controllers.
 
 VM image runs automatically probe the default socket; when the service is
 available they attach the remote image directly to the virtio-fs service as a

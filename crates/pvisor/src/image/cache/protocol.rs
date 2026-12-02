@@ -17,6 +17,8 @@ pub const MAX_READ: u32 = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Ping,
+    /// Return this server process's bounded request counters as JSON.
+    Stats,
     /// Open a published immutable revision without reading mutable HEAD.
     Open {
         handle: String,
@@ -78,6 +80,10 @@ pub(super) struct Envelope {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
     Ready,
+    /// Server counters for `Request::Stats`; JSON with stable numeric fields.
+    Stats {
+        stats: String,
+    },
     Prepared {
         /// Immutable image/platform/revision handle used by every reader.
         image_handle: String,

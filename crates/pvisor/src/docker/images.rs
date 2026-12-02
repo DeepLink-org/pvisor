@@ -302,6 +302,7 @@ impl Store {
             _import_lease: None,
             root: owner.root().into(),
             _owner: Some(owner),
+            native_lower_immutable: false,
         })
     }
 

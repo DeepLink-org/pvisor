@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use crate::image::cache::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
 pub use crate::image::oci::PullProgress;
 pub use crate::image::oci::RegistryCredentials;
 
@@ -36,6 +37,7 @@ mod file_bind;
 /// Owner-supervised, generation-scoped container health checks.
 pub mod health;
 mod images;
+mod images_gc;
 mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
@@ -263,6 +265,8 @@ pub struct ImageRoot {
     _import_lease: Option<File>,
     root: PathBuf,
     _owner: Option<crate::image::cache::DirectImage>,
+    #[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
+    native_lower_immutable: bool,
 }
 impl ImageRoot {
     /// Root accepted by OverlayCore/VM filesystem adapters. Pooled files must be
@@ -433,7 +437,7 @@ pub struct Instance<Backing = CachedImage> {
     /// Execution retries and replaced by an explicit start.
     #[serde(default)]
     pub owner_epoch: String,
-    /// Launch admission time, used only to reconcile abandoned startup records.
+    /// Launch admission time; zero before the first start.
     #[serde(default)]
     pub started_ms: u64,
     /// Most recent process/VM exit status.
@@ -859,7 +863,7 @@ impl Store {
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Image> {
         let prepared = self.prepare_pull(reference, platform, progress, None)?;
-        self.publish_pull(prepared)
+        self.publish_pull(prepared, None)
     }
 
     fn prepare_pull(
@@ -970,7 +974,11 @@ impl Store {
         })
     }
 
-    fn publish_pull(&self, prepared: PreparedPull) -> anyhow::Result<Image> {
+    fn publish_pull(
+        &self,
+        prepared: PreparedPull,
+        cold_import_receipt: Option<&Path>,
+    ) -> anyhow::Result<Image> {
         let image = if let Some(cache) = prepared.cached {
             self.images
                 .retain_config(&prepared.image.id, &prepared.config)?;
@@ -987,6 +995,10 @@ impl Store {
         let mut images = self.catalog()?;
         images.insert(image_reference_key(&image.reference)?, image.clone());
         self.save_catalog(&images)?;
+        if let Some(receipt) = cold_import_receipt {
+            // Prune must see the cold import's pin before another pull replaces the tag.
+            crate::util::write_private_json(receipt, &image.cache.handle)?;
+        }
         Ok(image)
     }
     /// Remove a local image reference. Images used by any instance are refused.
@@ -1412,7 +1424,8 @@ impl Store {
         );
         Ok(path)
     }
-    /// Launch a new generation; `start` never changes the pinned image or upper.
+    /// Launch a new generation without changing the pinned OCI identity or upper.
+    /// A previously launched cold import may reopen using its published Image Pack.
     /// Concurrent callers join an already-starting generation and observe its
     /// bounded readiness/completion result, without holding the catalog lock.
     /// An active automatic restart returns its current restarting projection
@@ -1479,6 +1492,8 @@ impl Store {
                 if attach {
                     output = Some(self.output(&instance)?);
                 }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                early_image::promote_next_generation(self, &mut instance)?;
                 deadline.check()?;
                 instance.generation = uuid();
                 instance.owner_epoch = instance.generation.clone();
@@ -2822,6 +2837,20 @@ fn prepare_resolver(
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn private_lower_mutability(
+    owned_immutable: bool,
+    mounts: &[Mount],
+) -> pvisor_overlay_core::LayerMutability {
+    use pvisor_overlay_core::LayerMutability::{Immutable, Mutable};
+    // A writable host share can expose or replace backing paths and ancestors.
+    if owned_immutable && mounts.iter().all(|mount| mount.read_only) {
+        Immutable
+    } else {
+        Mutable
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 fn run_vm<Backing>(
     store: &Store,
     instance: Instance<Backing>,
@@ -2910,7 +2939,10 @@ fn run_vm<Backing>(
         vm.ram_backing(tempfile::tempfile_in(&directory)?)?;
     }
     let mut lowers = vec![image_root.rootfs().to_owned()];
-    let mut lower_mutability = vec![pvisor_overlay_core::LayerMutability::Mutable];
+    let mut lower_mutability = vec![private_lower_mutability(
+        image_root.native_lower_immutable,
+        &instance.config.mounts,
+    )];
     if instance.config.network {
         let resolver = directory.join(format!("resolver-{}", instance.generation));
         prepare_resolver(
@@ -2923,18 +2955,7 @@ fn run_vm<Backing>(
                 .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |p| p.gateway),
         )?;
         lowers.insert(0, resolver);
-        // Opt-in only: this private generation is finished before VM entry and
-        // retained unchanged until exit. Keep ordinary launch declarations
-        // unchanged when the logical-mirror experiment is not requested.
-        let resolver_mutability = if crate::env::os(crate::env::runner::LOGICAL_DIRECTORY_CACHE_ENV)
-            .as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            pvisor_overlay_core::LayerMutability::Immutable
-        } else {
-            pvisor_overlay_core::LayerMutability::Mutable
-        };
-        lower_mutability.insert(0, resolver_mutability);
+        lower_mutability.insert(0, private_lower_mutability(true, &instance.config.mounts));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     ensure!(
@@ -2949,6 +2970,8 @@ fn run_vm<Backing>(
     let is_restored = if instance.config.branchable {
         live_fork::validate(&instance.config)?;
         vm.snapshot_profile()?;
+        // The snapshot profile pins this exact lower owner (including lazy
+        // snapshot bindings); it does not use ordinary VM cache admission.
         lower_mutability[0] = pvisor_overlay_core::LayerMutability::Immutable;
         if let Some(saved) = live_fork::load(&directory)? {
             let restore = saved.restore(&directory, &endpoint)?;
@@ -3373,6 +3396,34 @@ mod tests {
                 io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
             ),
             "reset did not cancel tunnel: {kind:?}"
+        );
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[rstest::rstest]
+    #[case::private_lower_without_mounts(true, None, true)]
+    #[case::private_lower_with_read_only_mount(true, Some(true), true)]
+    #[case::private_lower_with_writable_mount(true, Some(false), false)]
+    #[case::unproven_lower_even_with_read_only_mount(false, Some(true), false)]
+    fn physical_lower_qualification(
+        #[case] owned_immutable: bool,
+        #[case] mount_read_only: Option<bool>,
+        #[case] eligible: bool,
+    ) {
+        let mounts: Vec<_> = mount_read_only
+            .map(|read_only| Mount {
+                source: "/host".into(),
+                target: "/guest".into(),
+                read_only,
+                staged: false,
+                volume: None,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            private_lower_mutability(owned_immutable, &mounts)
+                == pvisor_overlay_core::LayerMutability::Immutable,
+            eligible
         );
     }
 
