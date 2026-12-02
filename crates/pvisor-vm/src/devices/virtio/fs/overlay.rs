@@ -3119,6 +3119,9 @@ impl OverlayFs {
                             .unwrap_or_else(|| io::Error::from_raw_os_error(libc::EIO)));
                     }
                 };
+                if readonly && layer.0 != 0 {
+                    options |= OpenOptions::PVISOR_HANDLE_CACHE;
+                }
                 if self.writeback_active.load(Ordering::Relaxed) {
                     options |= if layer.0 == 0 {
                         OpenOptions::KEEP_CACHE
@@ -3141,7 +3144,7 @@ impl OverlayFs {
             }
         };
         let _io = (!readonly).then(|| self.fence_paths(&[&path]));
-        let (layer, inner, immutable_regular, logical_regular) = match self
+        let (layer, inner, immutable_regular, logical_regular, lower_file) = match self
             .core
             .prepare_open_for_backing_lookup(&path, native_flags)
             .map_err(linux_error)?
@@ -3150,7 +3153,7 @@ impl OverlayFs {
                 self.preserve_other_aliases(&path)?;
                 let entry = self.inner_entry(Layer(0), &path, ctx)?;
                 self.bind_upper(&path, inode, &entry.attr);
-                (Layer(0), entry.inode, false, false)
+                (Layer(0), entry.inode, false, false, false)
             }
             OpenBacking::ReadOnly(backing) => {
                 let layer = Layer(backing.entry.layer);
@@ -3165,7 +3168,13 @@ impl OverlayFs {
                 let logical_regular = self.logical_data_cache
                     && backing.entry.metadata.is_file()
                     && self.stable_namespace_leases.contains_key(&layer.0);
-                (layer, inner, immutable_regular, logical_regular)
+                (
+                    layer,
+                    inner,
+                    immutable_regular,
+                    logical_regular,
+                    layer.0 != 0 && backing.entry.metadata.is_file(),
+                )
             }
         };
         #[cfg(target_os = "linux")]
@@ -3195,6 +3204,9 @@ impl OverlayFs {
         // old lower pages rather than reusing this read-only optimization.
         if self.immutable_data_cache && readonly && immutable_regular {
             options |= OpenOptions::KEEP_CACHE;
+        }
+        if readonly && lower_file {
+            options |= OpenOptions::PVISOR_HANDLE_CACHE;
         }
         // The guest owns upper writes; reopening must not launder its dirty
         // pages one at a time through cache invalidation.
@@ -3926,6 +3938,11 @@ impl FileSystem for OverlayFs {
         }
         if options.contains(FsOptions::WRITEBACK_CACHE) {
             options |= capable & FsOptions::PVISOR_WRITEBACK;
+        }
+        if capable.contains(FsOptions::PVISOR_HANDLE_CACHE)
+            && !options.intersects(FsOptions::WRITEBACK_CACHE | FsOptions::HAS_INODE_DAX)
+        {
+            options |= FsOptions::PVISOR_HANDLE_CACHE;
         }
         let local_flush = self.readonly_flush_elision
             && capable.contains(FsOptions::PVISOR_LOCAL_FLUSH)

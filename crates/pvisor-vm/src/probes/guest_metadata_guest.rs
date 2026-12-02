@@ -2155,8 +2155,50 @@ fn check_rust_readindex(seed: Option<u64>) {
     println!("RUST_READINDEX_OK");
 }
 
+fn check_pinned_lower_handle() {
+    let path = "/copyup-source";
+    let lower = File::open(path).unwrap();
+    let mut pending = File::open(path).unwrap();
+    assert_eq!(pending.metadata().unwrap().len(), 8);
+    assert_eq!(pending.seek(SeekFrom::End(0)).unwrap(), 8);
+    assert_eq!(lower.metadata().unwrap().len(), 8);
+    let mut original = [0; 8];
+    lower.read_exact_at(&mut original, 0).unwrap();
+    assert_eq!(&original, b"original");
+
+    fs::write(path, b"new").unwrap();
+    let upper = File::open(path).unwrap();
+    fs::rename(path, "/copyup-moved").unwrap();
+    fs::write(path, b"replacement").unwrap();
+
+    assert_eq!(pending.metadata().unwrap().len(), 8);
+    assert_eq!(pending.seek(SeekFrom::End(0)).unwrap(), 8);
+    let mut pending_bytes = [0; 8];
+    pending.read_exact_at(&mut pending_bytes, 0).unwrap();
+    assert_eq!(&pending_bytes, b"original");
+
+    for _ in 0..2 {
+        let mut copy = [0; 8];
+        assert_eq!(upper.read_at(&mut copy, 0).unwrap(), 3);
+        assert_eq!(&copy[..3], b"new");
+        assert_eq!(
+            lower.metadata().unwrap().len(),
+            8,
+            "fstat used the upper size"
+        );
+        lower.read_exact_at(&mut original, 0).unwrap();
+        assert_eq!(&original, b"original");
+    }
+    assert_eq!(fs::read(path).unwrap(), b"replacement");
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
+    if mode == "pinned-lower-fd" {
+        check_pinned_lower_handle();
+        println!("GUEST_METADATA_PASS {mode}");
+        return;
+    }
     if mode == "rust-readindex" {
         check_rust_readindex(std::env::args().nth(2).map(|seed| seed.parse().unwrap()));
         return;
@@ -2513,14 +2555,7 @@ fn main() {
         assert_eq!(bytes, b"original");
         assert_eq!(fs::read("/replacement-target").unwrap(), b"new");
         drop(original);
-        let mut lower = File::open("/copyup-source").unwrap();
-        assert_eq!(lower.metadata().unwrap().len(), 8);
-        fs::write("/copyup-source", b"modified").unwrap();
-        let mut bytes = Vec::new();
-        lower.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"original", "copy-up changed the open lower object");
-        assert_eq!(fs::read("/copyup-source").unwrap(), b"modified");
-        drop(lower);
+        check_pinned_lower_handle();
         for i in 0..32 {
             let name = format!("/concurrent-{i}");
             fs::write(&name, b"retained").unwrap();

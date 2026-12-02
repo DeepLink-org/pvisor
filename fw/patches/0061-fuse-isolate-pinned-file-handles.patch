@@ -1,0 +1,583 @@
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -1413,6 +1413,17 @@
+ 	}
+ 
+ 	return err;
++}
++
++int fuse_pvisor_handle_stat(struct mnt_idmap *idmap, struct file *file,
++			    struct kstat *stat, u32 mask, unsigned int flags)
++{
++	struct inode *inode = file_inode(file);
++
++	/* An unopened private mapping has no cached metadata to return. */
++	if ((flags & AT_STATX_DONT_SYNC) && !READ_ONCE(get_fuse_inode(inode)->orig_i_mode))
++		flags &= ~AT_STATX_DONT_SYNC;
++	return fuse_update_get_attr(idmap, inode, file, stat, mask, flags);
+ }
+ 
+ int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask)
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -29,6 +29,7 @@
+ static bool fuse_pvisor_wb_queue(struct inode *inode, struct fuse_file *ff,
+ 			       bool dirtied, bool released, unsigned int flags);
+ 
++static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to);
+ static ssize_t fuse_direct_read_iter(struct kiocb *iocb, struct iov_iter *to);
+ static const struct file_operations fuse_pvisor_data_fops;
+ static const struct address_space_operations fuse_pvisor_data_aops;
+@@ -215,12 +216,24 @@
+ }
+ 
+ 
+-/* The receipt is validated without consulting merged inode size. */
++static bool fuse_handle_cache(const struct fuse_file *ff)
++{
++	return ff->fm->fc->pvisor_handle_cache &&
++		(ff->open_flags & FOPEN_PVISOR_HANDLE_CACHE);
++}
++
++/* Validate the receipt without consulting the merged inode size. */
+ static int fuse_pvisor_data_valid(struct inode *inode, struct fuse_file *ff,
+ 				  unsigned int flags)
+ {
+ 	struct fuse_conn *fc = ff->fm->fc;
+ 
++	if (fuse_handle_cache(ff) &&
++	    (!S_ISREG(inode->i_mode) || (flags & (O_ACCMODE | O_TRUNC)) ||
++	     FUSE_IS_DAX(inode) || (ff->open_flags &
++	     (FOPEN_DIRECT_IO | FOPEN_PASSTHROUGH | FOPEN_PVISOR_DATA_OBJECT |
++	      FOPEN_NONSEEKABLE | FOPEN_STREAM))))
++		return -EIO;
+ 	if (!(ff->open_flags & FOPEN_PVISOR_DATA_OBJECT))
+ 		return 0;
+ 	if (!fc->pvisor_data_object || fc->writeback_cache ||
+@@ -253,21 +266,31 @@
+ 	struct file *file;
+ 	struct path path;
+ 
++	/* The caller holds user_file; only its final release drops this reference. */
++	file = smp_load_acquire(&ff->pvisor_data_file);
++	if (file)
++		goto sync_flags;
++
+ 	mutex_lock(&fi->pvisor_open_lock);
+ 	file = ff->pvisor_data_file;
+ 	if (file)
+ 		goto out;
+ 	inode = ff->pvisor_data_inode;
+ 	if (!inode) {
+-		inode = iget5_locked(ns->i_sb, ff->pvisor_data_id,
++		if (fuse_handle_cache(ff))
++			inode = new_inode(ns->i_sb);
++		else
++			inode = iget5_locked(ns->i_sb, ff->pvisor_data_id,
+ 				    fuse_pvisor_data_eq, fuse_pvisor_data_set,
+ 				    &ff->pvisor_data_id);
+ 		if (!inode) {
+ 			file = ERR_PTR(-ENOMEM);
+ 			goto out;
+ 		}
+-		if (inode->i_state & I_NEW) {
+-			inode->i_ino = ff->pvisor_data_id;
++		if (fuse_handle_cache(ff) || (inode->i_state & I_NEW)) {
++			inode->i_ino = fuse_handle_cache(ff) ? ns->i_ino : ff->pvisor_data_id;
++			if (fuse_handle_cache(ff))
++				get_fuse_inode(inode)->nodeid = ff->nodeid;
+ 			inode->i_mode = S_IFREG | 0444;
+ 			inode->i_flags |= S_NOATIME | S_NOCMTIME;
+ 			set_nlink(inode, 1);
+@@ -275,7 +298,8 @@
+ 			fuse_init_file_inode(inode, 0);
+ 			inode->i_fop = &fuse_pvisor_data_fops;
+ 			inode->i_mapping->a_ops = &fuse_pvisor_data_aops;
+-			unlock_new_inode(inode);
++			if (inode->i_state & I_NEW)
++				unlock_new_inode(inode);
+ 		} else if (i_size_read(inode) != ff->pvisor_data_size) {
+ 			iput(inode);
+ 			file = ERR_PTR(-EIO);
+@@ -295,27 +319,29 @@
+ 				 user_file->f_cred);
+ 	dput(path.dentry);
+ 	if (!IS_ERR(file)) {
+-		file->f_mode |= FMODE_CAN_ODIRECT;
+ 		/* The inner file owns a ref distinct from the outer fd. */
+ 		file->private_data = fuse_file_get(ff);
+-		ff->pvisor_data_file = file;
++		smp_store_release(&ff->pvisor_data_file, file);
+ 	}
+ out:
++	mutex_unlock(&fi->pvisor_open_lock);
++sync_flags:
+-	if (!IS_ERR(file)) {
++	if (!IS_ERR(file) &&
++	    !!(READ_ONCE(file->f_iocb_flags) & IOCB_DIRECT) !=
++	    !!(READ_ONCE(user_file->f_flags) & O_DIRECT)) {
+ 		/* F_SETFL may change O_DIRECT after the native OPEN. */
+ 		spin_lock(&file->f_lock);
+ 		file->f_flags = (file->f_flags & ~O_DIRECT) |
+-			(user_file->f_flags & O_DIRECT);
++			(READ_ONCE(user_file->f_flags) & O_DIRECT);
+-		file->f_iocb_flags = iocb_flags(file);
++		WRITE_ONCE(file->f_iocb_flags, iocb_flags(file));
+ 		spin_unlock(&file->f_lock);
+ 	}
+-	mutex_unlock(&fi->pvisor_open_lock);
+ 	return file;
+ }
+ 
+ static void fuse_pvisor_read_atime(struct fuse_file *ff, struct inode *inode)
+ {
+-	if (ff && inode == ff->pvisor_data_inode)
++	if (ff && !fuse_handle_cache(ff) && inode == ff->pvisor_data_inode)
+ 		inode = ff->pvisor_namespace_inode;
+ 	fuse_invalidate_atime(inode);
+ }
+@@ -332,15 +356,30 @@
+ /* A procfs magic link must not grant an unchecked data-object open. */
+ static int fuse_pvisor_data_open(struct inode *inode, struct file *file)
+ {
+-	return (file->f_mode & FMODE_BACKING) ? 0 : -EACCES;
++	if (!(file->f_mode & FMODE_BACKING))
++		return -EACCES;
++	/* open checks O_DIRECT before returning the inner file to its owner. */
++	file->f_mode |= FMODE_CAN_ODIRECT;
++	return 0;
+ }
+ 
+ static ssize_t fuse_pvisor_data_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ {
+ 	if (!iocb->ki_filp->private_data)
+ 		return -EIO;
+-	if (iocb->ki_flags & IOCB_DIRECT)
++	if (iocb->ki_flags & IOCB_DIRECT) {
++		/* Async direct I/O consults i_size before submitting a READ. */
++		if (!is_sync_kiocb(iocb) && fuse_handle_cache(iocb->ki_filp->private_data)) {
++			int err = fuse_update_attributes(file_inode(iocb->ki_filp),
++							 iocb->ki_filp, STATX_SIZE);
++
++			if (err)
++				return err;
++		}
+ 		return fuse_direct_read_iter(iocb, to);
++	}
++	if (fuse_handle_cache(iocb->ki_filp->private_data))
++		return fuse_cache_read_iter(iocb, to);
+ 	return generic_file_read_iter(iocb, to);
+ }
+ 
+@@ -349,6 +388,11 @@
+ {
+ 	if (!file->private_data)
+ 		return -EIO;
++	if (fuse_handle_cache(file->private_data)) {
++		int err = fuse_update_attributes(file_inode(file), file, STATX_SIZE);
++		if (err)
++			return err;
++	}
+ 	return filemap_splice_read(file, ppos, pipe, len, flags);
+ }
+ 
+@@ -356,6 +400,11 @@
+ {
+ 	if (!file->private_data)
+ 		return -EIO;
++	if (fuse_handle_cache(file->private_data)) {
++		int err = fuse_update_attributes(file_inode(file), file, STATX_SIZE);
++		if (err)
++			return err;
++	}
+ 	return generic_file_readonly_mmap(file, vma);
+ }
+ 
+@@ -2478,7 +2527,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT) {
++	if (fuse_handle_cache(ff) || (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)) {
+ 		struct file *data = fuse_pvisor_data_file(file);
+ 		struct backing_file_ctx ctx = {
+ 			.cred = file->f_cred, .user_file = file,
+@@ -2540,7 +2589,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT) {
++	if (fuse_handle_cache(ff) || (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)) {
+ 		struct file *data = fuse_pvisor_data_file(in);
+ 		struct backing_file_ctx ctx = {
+ 			.cred = in->f_cred, .user_file = in,
+@@ -3378,7 +3427,7 @@
+ 	if (rc)
+ 		return rc;
+ 
+-	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT) {
++	if (fuse_handle_cache(ff) || (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)) {
+ 		struct file *data = fuse_pvisor_data_file(file);
+ 		struct backing_file_ctx ctx = {
+ 			.cred = file->f_cred, .user_file = file,
+@@ -3662,6 +3711,16 @@
+ 	return vfs_setpos(file, outarg.offset, inode->i_sb->s_maxbytes);
+ 
+ fallback:
++	if (fuse_handle_cache(ff)) {
++		struct file *data = fuse_pvisor_data_file(file);
++		if (IS_ERR(data))
++			return PTR_ERR(data);
++		err = fuse_update_attributes(file_inode(data), data, STATX_SIZE);
++		if (err)
++			return err;
++		return generic_file_llseek_size(file, offset, whence, inode->i_sb->s_maxbytes,
++						i_size_read(file_inode(data)));
++	}
+ 	if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)
+ 		return generic_file_llseek_size(file, offset, whence,
+ 					       inode->i_sb->s_maxbytes,
+@@ -3685,12 +3744,39 @@
+ 		retval = generic_file_llseek(file, offset, whence);
+ 		break;
+ 	case SEEK_END:
+-		if (get_fuse_conn(inode)->pvisor_data_object) {
++		if (get_fuse_conn(inode)->pvisor_data_object || get_fuse_conn(inode)->pvisor_handle_cache) {
+ 			struct fuse_file *ff = file->private_data;
+ 
++			if (ff->fm->fc->pvisor_handle_cache && !ff->fm->fc->pvisor_data_object &&
++			    smp_load_acquire(&ff->pvisor_unbound)) {
++				loff_t size;
++
++				inode_lock(inode);
++				retval = fuse_update_attributes(inode, NULL, STATX_SIZE);
++				size = i_size_read(inode);
++				/* If a mutation bound the open, discard the namespace size. */
++				if (smp_load_acquire(&ff->pvisor_unbound)) {
++					if (!retval)
++						retval = generic_file_llseek_size(file, offset, whence,
++								inode->i_sb->s_maxbytes, size);
++					inode_unlock(inode);
++					return retval;
++				}
++				inode_unlock(inode);
++			}
+ 			retval = fuse_pvisor_bind(file);
+ 			if (retval)
+ 				return retval;
++			if (fuse_handle_cache(ff)) {
++				struct file *data = fuse_pvisor_data_file(file);
++				if (IS_ERR(data))
++					return PTR_ERR(data);
++				retval = fuse_update_attributes(file_inode(data), data, STATX_SIZE);
++				if (retval)
++					return retval;
++				return generic_file_llseek_size(file, offset, whence,
++					inode->i_sb->s_maxbytes, i_size_read(file_inode(data)));
++			}
+ 			if (ff->open_flags & FOPEN_PVISOR_DATA_OBJECT)
+ 				return generic_file_llseek_size(file, offset, whence,
+ 					inode->i_sb->s_maxbytes, ff->pvisor_data_size);
+@@ -4223,12 +4292,12 @@
+ 	struct file *data;
+ 	int err;
+ 
+-	if (!ff->fm->fc->pvisor_data_object)
++	if (!ff->fm->fc->pvisor_data_object && !ff->fm->fc->pvisor_handle_cache)
+ 		return generic_fadvise(file, offset, len, advice);
+ 	err = fuse_pvisor_bind(file);
+ 	if (err)
+ 		return err;
+-	if (!(ff->open_flags & FOPEN_PVISOR_DATA_OBJECT))
++	if (!fuse_handle_cache(ff) && !(ff->open_flags & FOPEN_PVISOR_DATA_OBJECT))
+ 		return generic_fadvise(file, offset, len, advice);
+ 	data = fuse_pvisor_data_file(file);
+ 	if (IS_ERR(data))
+@@ -4236,7 +4305,46 @@
+ 	return vfs_fadvise(data, offset, len, advice);
+ }
+ 
++static int fuse_fd_getattr(struct mnt_idmap *idmap, struct file *file,
++			   struct kstat *stat, u32 mask, unsigned int flags)
++{
++	struct inode *inode = file_inode(file);
++	struct fuse_file *ff = file->private_data;
++	struct file *data;
++	int err;
++
++	if (!ff || !ff->fm->fc->pvisor_handle_cache)
++		goto ordinary;
++	if (!fuse_allow_current_process(ff->fm->fc))
++		goto ordinary;
++	if (fuse_is_bad(inode))
++		return -EIO;
++	if (smp_load_acquire(&ff->pvisor_unbound)) {
++		struct kstat pending = *stat;
++
++		/* Namespace mutations bind pending opens before changing the object. */
++		err = inode->i_op->getattr(idmap, &file->f_path, &pending, mask, flags);
++		if (smp_load_acquire(&ff->pvisor_unbound)) {
++			*stat = pending;
++			return err;
++		}
++		/* Binding may have raced the namespace lookup; use the published FH. */
++	}
++	if (fuse_handle_cache(ff)) {
++		err = fuse_pvisor_data_valid(inode, ff, READ_ONCE(file->f_flags));
++		if (err)
++			return err;
++		data = fuse_pvisor_data_file(file);
++		if (IS_ERR(data))
++			return PTR_ERR(data);
++		return fuse_pvisor_handle_stat(idmap, data, stat, mask, flags);
++	}
++ordinary:
++	return inode->i_op->getattr(idmap, &file->f_path, stat, mask, flags);
++}
++
+ static const struct file_operations fuse_file_operations = {
++	.getattr	= fuse_fd_getattr,
+ 	.llseek		= fuse_file_llseek,
+ 	.read_iter	= fuse_file_read_iter,
+ 	.write_iter	= fuse_file_write_iter,
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -899,6 +899,7 @@
+ 	/* Read-only lower handles may skip only backend FLUSH after local checks. */
+ 	unsigned int pvisor_local_flush:1;
+ 	unsigned int pvisor_data_object:1;
++	unsigned int pvisor_handle_cache:1;
+ 	/* ENOSYS disables directory images, independently of lazy open. */
+ 	bool pvisor_no_readindex;
+ 	struct workqueue_struct *pvisor_wb_wq;
+@@ -1355,6 +1356,8 @@
+ void fuse_flush_time_update(struct inode *inode);
+ void fuse_update_ctime(struct inode *inode);
+ 
++int fuse_pvisor_handle_stat(struct mnt_idmap *idmap, struct file *file,
++			    struct kstat *stat, u32 mask, unsigned int flags);
+ int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1387,6 +1387,9 @@
+ 				else
+ 					fc->pvisor_local_flush = 1;
+ 			}
++			if ((flags & FUSE_PVISOR_HANDLE_CACHE) && !fc->writeback_cache &&
++			    !(flags & (FUSE_HAS_INODE_DAX | FUSE_MAP_ALIGNMENT)))
++				fc->pvisor_handle_cache = 1;
+ 			if (flags & FUSE_PVISOR_DATA_OBJECT) {
+ 				if (fc->writeback_cache || !fc->no_lock || !fc->no_flock ||
+ 				    (flags & (FUSE_PASSTHROUGH | FUSE_HAS_INODE_DAX |
+@@ -1464,7 +1467,7 @@
+ 		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
+ 		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
+ 		FUSE_PVISOR_META | FUSE_PVISOR_WRITEBACK |
+-		FUSE_PVISOR_LOCAL_FLUSH | FUSE_PVISOR_DATA_OBJECT;
++		FUSE_PVISOR_LOCAL_FLUSH | FUSE_PVISOR_DATA_OBJECT | FUSE_PVISOR_HANDLE_CACHE;
+ 	if (!IS_ENABLED(CONFIG_SECURITY))
+ 		flags |= FUSE_PVISOR_SYNC_KILLPRIV;
+ #ifdef CONFIG_FUSE_DAX
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -120,6 +120,60 @@
+ }
+ EXPORT_SYMBOL_GPL(generic_fill_statx_atomic_writes);
+ 
++static int getattr_nosec(struct file *file, const struct path *path, struct kstat *stat,
++		      u32 request_mask, unsigned int query_flags)
++{
++	struct mnt_idmap *idmap;
++	struct inode *inode = d_backing_inode(path->dentry);
++
++	memset(stat, 0, sizeof(*stat));
++	stat->result_mask |= STATX_BASIC_STATS;
++	query_flags &= AT_STATX_SYNC_TYPE;
++
++	/* allow the fs to override these if it really wants to */
++	/* SB_NOATIME means filesystem supplies dummy atime value */
++	if (inode->i_sb->s_flags & SB_NOATIME)
++		stat->result_mask &= ~STATX_ATIME;
++
++	/*
++	 * Note: If you add another clause to set an attribute flag, please
++	 * update attributes_mask below.
++	 */
++	if (IS_AUTOMOUNT(inode))
++		stat->attributes |= STATX_ATTR_AUTOMOUNT;
++
++	if (IS_DAX(inode))
++		stat->attributes |= STATX_ATTR_DAX;
++
++	stat->attributes_mask |= (STATX_ATTR_AUTOMOUNT |
++				  STATX_ATTR_DAX);
++
++	idmap = mnt_idmap(path->mnt);
++	if (file && file->f_op->getattr)
++		return file->f_op->getattr(idmap, file, stat, request_mask, query_flags);
++	if (inode->i_op->getattr)
++		return inode->i_op->getattr(idmap, path, stat,
++					    request_mask,
++					    query_flags | AT_GETATTR_NOSEC);
++
++	generic_fillattr(idmap, request_mask, inode, stat);
++	return 0;
++}
++
++static int getattr_file_or_path(struct file *file, const struct path *path, struct kstat *stat,
++		u32 request_mask, unsigned int query_flags)
++{
++	int retval;
++
++	if (WARN_ON_ONCE(query_flags & AT_GETATTR_NOSEC))
++		return -EPERM;
++
++	retval = security_inode_getattr(path);
++	if (retval)
++		return retval;
++	return getattr_nosec(file, path, stat, request_mask, query_flags);
++}
++
+ /**
+  * vfs_getattr_nosec - getattr without security checks
+  * @path: file to get attributes from
+@@ -136,39 +190,7 @@
+ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+ 		      u32 request_mask, unsigned int query_flags)
+ {
+-	struct mnt_idmap *idmap;
+-	struct inode *inode = d_backing_inode(path->dentry);
+-
+-	memset(stat, 0, sizeof(*stat));
+-	stat->result_mask |= STATX_BASIC_STATS;
+-	query_flags &= AT_STATX_SYNC_TYPE;
+-
+-	/* allow the fs to override these if it really wants to */
+-	/* SB_NOATIME means filesystem supplies dummy atime value */
+-	if (inode->i_sb->s_flags & SB_NOATIME)
+-		stat->result_mask &= ~STATX_ATIME;
+-
+-	/*
+-	 * Note: If you add another clause to set an attribute flag, please
+-	 * update attributes_mask below.
+-	 */
+-	if (IS_AUTOMOUNT(inode))
+-		stat->attributes |= STATX_ATTR_AUTOMOUNT;
+-
+-	if (IS_DAX(inode))
+-		stat->attributes |= STATX_ATTR_DAX;
+-
+-	stat->attributes_mask |= (STATX_ATTR_AUTOMOUNT |
+-				  STATX_ATTR_DAX);
+-
+-	idmap = mnt_idmap(path->mnt);
+-	if (inode->i_op->getattr)
+-		return inode->i_op->getattr(idmap, path, stat,
+-					    request_mask,
+-					    query_flags | AT_GETATTR_NOSEC);
+-
+-	generic_fillattr(idmap, request_mask, inode, stat);
+-	return 0;
++	return getattr_nosec(NULL, path, stat, request_mask, query_flags);
+ }
+ EXPORT_SYMBOL(vfs_getattr_nosec);
+ 
+@@ -196,15 +218,7 @@
+ int vfs_getattr(const struct path *path, struct kstat *stat,
+ 		u32 request_mask, unsigned int query_flags)
+ {
+-	int retval;
+-
+-	if (WARN_ON_ONCE(query_flags & AT_GETATTR_NOSEC))
+-		return -EPERM;
+-
+-	retval = security_inode_getattr(path);
+-	if (retval)
+-		return retval;
+-	return vfs_getattr_nosec(path, stat, request_mask, query_flags);
++	return getattr_file_or_path(NULL, path, stat, request_mask, query_flags);
+ }
+ EXPORT_SYMBOL(vfs_getattr);
+ 
+@@ -226,7 +240,7 @@
+ 	f = fdget_raw(fd);
+ 	if (!fd_file(f))
+ 		return -EBADF;
+-	error = vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
++	error = getattr_file_or_path(fd_file(f), &fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
+ 	fdput(f);
+ 	return error;
+ }
+@@ -245,10 +259,10 @@
+ 	return lookup_flags;
+ }
+ 
+-static int vfs_statx_path(struct path *path, int flags, struct kstat *stat,
++static int vfs_statx_path(struct file *file, struct path *path, int flags, struct kstat *stat,
+ 			  u32 request_mask)
+ {
+-	int error = vfs_getattr(path, stat, request_mask, flags);
++	int error = getattr_file_or_path(file, path, stat, request_mask, flags);
+ 
+ 	if (request_mask & STATX_MNT_ID_UNIQUE) {
+ 		stat->mnt_id = real_mount(path->mnt)->mnt_id_unique;
+@@ -279,7 +293,7 @@
+ 	CLASS(fd_raw, f)(fd);
+ 	if (!fd_file(f))
+ 		return -EBADF;
+-	return vfs_statx_path(&fd_file(f)->f_path, flags, stat, request_mask);
++	return vfs_statx_path(fd_file(f), &fd_file(f)->f_path, flags, stat, request_mask);
+ }
+ 
+ /**
+@@ -308,11 +322,15 @@
+ 		      AT_STATX_SYNC_TYPE))
+ 		return -EINVAL;
+ 
++	if ((flags & AT_EMPTY_PATH) && dfd != AT_FDCWD &&
++	    !IS_ERR_OR_NULL(filename) && !filename->name[0])
++		return vfs_statx_fd(dfd, flags, stat, request_mask);
++
+ retry:
+ 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
+ 	if (error)
+ 		return error;
+-	error = vfs_statx_path(&path, flags, stat, request_mask);
++	error = vfs_statx_path(NULL, &path, flags, stat, request_mask);
+ 	path_put(&path);
+ 	if (retry_estale(error, lookup_flags)) {
+ 		lookup_flags |= LOOKUP_REVAL;
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -2154,6 +2154,7 @@
+ 	int (*uring_cmd_iopoll)(struct io_uring_cmd *, struct io_comp_batch *,
+ 				unsigned int poll_flags);
++	int (*getattr)(struct mnt_idmap *, struct file *, struct kstat *, u32, unsigned int);
+ } __randomize_layout;
+ 
+ /* Supports async buffered reads */
+ #define FOP_BUFFER_RASYNC	((__force fop_flags_t)(1 << 0))
+--- a/include/uapi/linux/fuse.h
++++ b/include/uapi/linux/fuse.h
+@@ -375,6 +375,8 @@
+ #define FOPEN_PVISOR_LOWER	(1U << 30)
+ /* Backend FLUSH is unnecessary; guest checks still run. Negotiated bit 43. */
+ #define FOPEN_PVISOR_LOCAL_FLUSH	(1U << 29)
++/* Buffer this read-only lower FH independently of the namespace inode. */
++#define FOPEN_PVISOR_HANDLE_CACHE (1U << 27)
+ /* Independent immutable data mapping, negotiated with bit 44. */
+ #define FOPEN_PVISOR_DATA_OBJECT	(1U << 28)
+ #define FOPEN_STREAM		(1 << 4)
+@@ -485,8 +487,10 @@
+ #define FUSE_PVISOR_WRITEBACK	(1ULL << 42)
+ /* Read-only lower close: preserve guest checks, omit only backend FLUSH. */
+ #define FUSE_PVISOR_LOCAL_FLUSH	(1ULL << 43)
++/* Per-handle buffer isolation without extending FUSE_OPEN replies. */
++#define FUSE_PVISOR_HANDLE_CACHE (1ULL << 45)
+ /* FUSE_OPEN replies append a fixed u64 size, including unmarked opens. */
+ #define FUSE_PVISOR_DATA_OBJECT	(1ULL << 44)
+ /* Writes synchronously remove file capabilities on the backing file. */
+ #define FUSE_PVISOR_SYNC_KILLPRIV	(1ULL << 46)
+ 

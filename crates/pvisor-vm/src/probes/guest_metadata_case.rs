@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | "bench"
             | "directory-pages"
             | "copyup-concurrent"
+            | "pinned-lower-fd"
             | "atime"
             | "review"
             | "review-time"
@@ -330,7 +331,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args[1] != "-" {
         vm.set_firmware_path(PathBuf::from(&args[1]))?;
     }
-    if mode == "rust-readindex" {
+    let task_stdio = matches!(mode, "rust-readindex" | "pinned-lower-fd");
+    if task_stdio {
         vm.task_stdio(0, 1, 2)?;
     }
     vm.overlay("/dev/root", root_overlay, 0)?;
@@ -362,7 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         argv.push(seed.to_string());
     }
     let mut config = serde_json::json!({"argv": argv, "env": {}, "cwd": "/"});
-    if mode == "rust-readindex" {
+    if task_stdio {
         config["stdio_ports"] = serde_json::json!([true, true, true]);
     }
     vm.virtual_file(
