@@ -64,9 +64,11 @@ pub(super) fn init() {
         return;
     };
 
+    timer::init();
+    space::init(device.clone());
     device.init_rx_callback(process_rx_callback);
     device.init_event_callback(process_event_callback);
-    space::init(device);
 
-    timer::init();
+    // An RX interrupt can arrive before the callback is installed.
+    process_rx_callback();
 }

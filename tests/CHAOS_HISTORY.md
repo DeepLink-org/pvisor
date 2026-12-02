@@ -165,3 +165,33 @@ Evidence paths below are relative to those worktree roots.
   guarantee is inferred.
 - Evidence: `.data/t988/fixed-three-hour-audit.json` and
   `.data/t988/apply-target-{before,after}/observations.json`.
+
+## 2026-12-02 — six-hour Rust native guest campaign
+
+- Scope: Linux x86_64/KVM, frozen `5cd27173` CLI (CI run `46636978182`),
+  pinned Alpine 3.20, one offline guest at a time. The paced rounds used
+  private stores and a user cgroup capped at one host CPU and 1536 MiB,
+  without cgroup swap.
+- Result: six hours of measured rounds including pacing, excluding setup
+  and gaps. File copy/processing, restart persistence, binary standard
+  streams and exit codes, detached service TERM handling and logs, and
+  read-only bind replacement at restart passed.
+- Finding: 15 of 48 Rust native detached launches took 10.11–10.61 seconds
+  in a paired round; none of the 48 default Linux launches took eight
+  seconds. The delay also occurred with tickless disabled. One filtered
+  trace showed a host vsock request waiting until a second request, when
+  the guest responded to both. The trace alone does not establish why the
+  first request was not serviced immediately.
+- Follow-up: the native driver now drains queued receives after installing
+  its callback. In a separate interleaved KVM check using the same local CLI
+  build recipe for both kernels, 5 of 20 control launches took at least eight
+  seconds, compared with 0 of 20 candidate launches. This was not a six-hour
+  run of the candidate.
+- Cleanup: private container lists were empty and no campaign VM or owner
+  remained. No ARM/HVF, guest networking, or foreground interruption
+  coverage was established.
+- Evidence: `target/campaign-round2/long-round/`,
+  `target/campaign-ci-stream-corrected/`, `target/campaign-service/`,
+  `target/campaign-ro-bind/`, `target/campaign-start-phases-corrected/`,
+  `target/campaign-detached-phase/`, `target/campaign-tickless-control/`,
+  `target/campaign-sixhour-final/`, and `target/candidate-ab/`.
