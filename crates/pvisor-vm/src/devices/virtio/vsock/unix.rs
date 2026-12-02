@@ -217,7 +217,10 @@ impl UnixProxy {
     }
 
     fn publish_tx_credit(&mut self, update: &mut ProxyUpdate) {
-        if (self.tx_cnt - self.last_tx_cnt_sent).0 >= (defs::CONN_TX_BUF_SIZE / 4) as u32 {
+        let unreported = (self.tx_cnt - self.last_tx_cnt_sent).0;
+        // Linux peers may stop sending well before the host's advertised window.
+        let threshold = (self.peer_buf_alloc / 2).clamp(1, (defs::CONN_TX_BUF_SIZE / 4) as u32);
+        if unreported >= threshold {
             self.last_tx_cnt_sent = self.tx_cnt;
             let rx = MuxerRx::CreditUpdate {
                 local_port: self.local_port,
@@ -898,6 +901,23 @@ mod tests {
         let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
         proxy.status = ProxyStatus::Connected;
         proxy
+    }
+
+    #[test]
+    fn returns_credit_before_small_window_guest_stalls() {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let mut proxy = connected_proxy(host);
+        proxy.peer_buf_alloc = 256 * 1024;
+        proxy.tx_cnt = Wrapping(128 * 1024 - 1);
+        let mut update = ProxyUpdate::default();
+        proxy.publish_tx_credit(&mut update);
+        assert!(!update.signal_queue);
+
+        proxy.tx_cnt += Wrapping(1);
+        proxy.publish_tx_credit(&mut update);
+        assert!(update.signal_queue);
+        assert_eq!(proxy.last_tx_cnt_sent.0, 128 * 1024);
+        assert!(!proxy.rxq.lock().unwrap().is_empty());
     }
 
     #[test]
