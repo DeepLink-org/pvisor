@@ -23,9 +23,11 @@ Use the [trajectory replay guide](../guides/replay.md) to prepare a sandbox and 
 
 Claude Code uses native JSONL/UUID sessions. SandboxReplay walks the active parent-UUID chain, replays the first N complete tool batches, writes the new observations into a rebuilt session, and then starts continuation through `claude --resume`.
 
-Claude Code's resume transport inserts temporary messages before the model request, so SandboxReplay starts a local protocol bridge that serves this continuation only. The bridge validates and removes the exactly matching temporary envelope, so the first model request still ends at `O′N`. It does not enable the pVisor Gateway and neither captures nor persists model traffic.
+Claude Code's resume transport inserts temporary messages before the model request, so SandboxReplay starts a local protocol bridge that serves this continuation only. The bridge validates and removes the exactly matching temporary envelope, so the first model request's prefix ends at `O′N`; a configured boundary prompt is appended after it. It does not enable the pVisor Gateway and neither captures nor persists model traffic. With a boundary prompt, pVisor appends it to the native session used for `claude --resume` (not to `native/reconstructed-prefix.jsonl`) and the bridge re-inserts it after `O′N` in each model request so the model history stays continuous; the continued native session contains the prompt event and structured results record one logical injection. Continuation accepts the compatible Claude Code `2.1.119`, `2.1.154` or newer `2.1.x` resume transport; builds outside that range fail closed before launch.
 
 Asynchronous sub-agent `Agent` and `TaskOutput` calls are treated as native Claude Code tools. The recovery boundary must be chosen where the native session can rebuild it unambiguously.
+
+Under `--allow-stale-observations`, recorded `Agent`, task tools, `WebFetch` and `WebSearch` reuse the source observation without execution. Fresh shell and file tools are re-executed; each reused observation and the result are marked degraded. Stale `Agent` calls require the flag; non-Explore `Agent` calls use `stale_agent_side_effects` because their side effects are not reproduced. Background `Bash` and unknown tools remain unsupported.
 
 ### OpenHands
 

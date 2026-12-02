@@ -15,7 +15,9 @@ use tokio::sync::Notify;
 
 use super::host::{self, BridgeHost, Cancellation, WorkerRuntime, merged_no_proxy_environment};
 use crate::api::{ReplayError, ReplayErrorKind};
-use crate::bridge::claude_resume::{ResumeTransportManifest, clean_resume_transport_envelope};
+use crate::bridge::claude_resume::{
+    CleanedResumeRequest, ResumeTransportManifest, clean_resume_transport_envelope,
+};
 
 const BRIDGE_VERSION: &str = "sandbox-replay-anthropic-openai-bridge/1";
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 8192;
@@ -24,6 +26,12 @@ const DEFAULT_CONTEXT_SAFETY_TOKENS: usize = 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: f64 = 300.0;
 const DEFAULT_RETRY_DELAYS_SECONDS: &[f64] = &[15.0, 30.0, 60.0];
 const RETRYABLE_UPSTREAM_STATUSES: &[u16] = &[408, 429, 500, 502, 503, 504];
+
+pub(crate) struct ClaudeBridgeFinish {
+    /// Validated requests handed to the upstream client; upstream success is not implied.
+    pub(crate) forwarded_requests: usize,
+    pub(crate) prompt_injections: usize,
+}
 
 pub(crate) struct ClaudeBridgeHandle {
     pub(crate) base_url: String,
@@ -54,13 +62,18 @@ struct ResumeState {
     manifest: ResumeTransportManifest,
     request_sequence: usize,
     forwarded_requests: usize,
+    prompt_injections: usize,
     pending_forward_sequence: Option<usize>,
     failed: bool,
     failure: Option<String>,
 }
 
 impl ResumeState {
-    fn clean(&mut self, payload: &Value) -> anyhow::Result<(Value, usize)> {
+    fn clean(
+        &mut self,
+        payload: &Value,
+        boundary_prompt: Option<&str>,
+    ) -> anyhow::Result<(CleanedResumeRequest, usize)> {
         if self.failed {
             anyhow::bail!(
                 "Resume transport state is FAILED after an earlier rejected request: {}",
@@ -77,10 +90,10 @@ impl ResumeState {
         }
         self.request_sequence += 1;
         let sequence = self.request_sequence;
-        match clean_resume_transport_envelope(payload, &self.manifest, sequence) {
+        match clean_resume_transport_envelope(payload, &self.manifest, sequence, boundary_prompt) {
             Ok(cleaned) => {
                 self.pending_forward_sequence = Some(sequence);
-                Ok((cleaned.payload, sequence))
+                Ok((cleaned, sequence))
             }
             Err(error) => {
                 self.fail(error.to_string());
@@ -89,7 +102,7 @@ impl ResumeState {
         }
     }
 
-    fn mark_forwarded(&mut self, sequence: usize) -> anyhow::Result<()> {
+    fn mark_forwarded(&mut self, sequence: usize, prompt_injected: bool) -> anyhow::Result<()> {
         if self.failed || self.pending_forward_sequence != Some(sequence) {
             self.fail("forwarded sequence did not match the pending validated request");
             anyhow::bail!(
@@ -98,6 +111,9 @@ impl ResumeState {
         }
         self.pending_forward_sequence = None;
         self.forwarded_requests += 1;
+        if prompt_injected {
+            self.prompt_injections += 1;
+        }
         Ok(())
     }
 
@@ -150,6 +166,7 @@ impl ClaudeBridgeHandle {
                 manifest,
                 request_sequence: 0,
                 forwarded_requests: 0,
+                prompt_injections: 0,
                 pending_forward_sequence: None,
                 failed: false,
                 failure: None,
@@ -219,7 +236,7 @@ impl ClaudeBridgeHandle {
         environment
     }
 
-    pub(crate) fn finish(mut self) -> Result<usize, ReplayError> {
+    pub(crate) fn finish(mut self) -> Result<ClaudeBridgeFinish, ReplayError> {
         self.host.stop()?;
         let state = self
             .shared
@@ -245,7 +262,10 @@ impl ClaudeBridgeHandle {
                 "Claude continuation made no validated model request through the SandboxReplay bridge",
             ));
         }
-        Ok(state.forwarded_requests)
+        Ok(ClaudeBridgeFinish {
+            forwarded_requests: state.forwarded_requests,
+            prompt_injections: state.prompt_injections,
+        })
     }
 }
 
@@ -319,26 +339,30 @@ async fn messages(
                 );
             }
         };
-        match resume.clean(&payload) {
+        match resume.clean(&payload, shared.boundary_user_prompt.as_deref()) {
             Ok(cleaned) => cleaned,
             Err(error) => {
                 return invalid_request(StatusCode::UNPROCESSABLE_ENTITY, error.to_string());
             }
         }
     };
-    if let Err(error) = inject_boundary_user_prompt(
-        &mut cleaned,
+    let boundary_index = cleaned.validation.boundary_result_index;
+    let prompt_injected = match inject_boundary_user_prompt(
+        &mut cleaned.payload,
         shared.boundary_user_prompt.as_deref(),
-        sequence,
+        boundary_index,
     ) {
-        fail_resume(
-            &shared,
-            format!("boundary user prompt injection failed: {error}"),
-        );
-        return invalid_request(StatusCode::UNPROCESSABLE_ENTITY, error.to_string());
-    }
+        Ok(injected) => injected,
+        Err(error) => {
+            fail_resume(
+                &shared,
+                format!("boundary user prompt injection failed: {error}"),
+            );
+            return invalid_request(StatusCode::UNPROCESSABLE_ENTITY, error.to_string());
+        }
+    };
     let request = match openai_request(
-        &cleaned,
+        &cleaned.payload,
         &shared.model_name,
         shared.max_output_tokens,
         shared.model_context_tokens,
@@ -361,7 +385,7 @@ async fn messages(
                 );
             }
         };
-        if let Err(error) = resume.mark_forwarded(sequence) {
+        if let Err(error) = resume.mark_forwarded(sequence, prompt_injected) {
             return invalid_request(StatusCode::UNPROCESSABLE_ENTITY, error.to_string());
         }
     }
@@ -401,11 +425,11 @@ async fn messages(
             );
         }
     };
-    let message = match anthropic_response(&cleaned, &upstream, &shared.model_name) {
+    let message = match anthropic_response(&cleaned.payload, &upstream, &shared.model_name) {
         Ok(message) => message,
         Err(error) => return upstream_error(StatusCode::BAD_GATEWAY, error.to_string()),
     };
-    if cleaned.get("stream").and_then(Value::as_bool) == Some(true) {
+    if cleaned.payload.get("stream").and_then(Value::as_bool) == Some(true) {
         sse_response(&message)
     } else {
         json_response(StatusCode::OK, message)
@@ -415,20 +439,48 @@ async fn messages(
 fn inject_boundary_user_prompt(
     payload: &mut Value,
     prompt: Option<&str>,
-    request_sequence: usize,
+    boundary_index: usize,
 ) -> anyhow::Result<bool> {
     let Some(prompt) = prompt.filter(|prompt| !prompt.is_empty()) else {
         return Ok(false);
     };
-    if request_sequence != 1 {
-        return Ok(false);
-    }
     let messages = payload
         .get_mut("messages")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| anyhow::anyhow!("cleaned payload.messages must be an array"))?;
-    messages.push(json!({"role": "user", "content": prompt}));
+    anyhow::ensure!(
+        boundary_index < messages.len(),
+        "cleaned boundary index is outside payload.messages"
+    );
+    let already_present = messages
+        .get(boundary_index + 1)
+        .is_some_and(|message| message_has_exact_text(message, prompt));
+    if already_present {
+        return Ok(false);
+    }
+    messages.insert(
+        boundary_index + 1,
+        json!({"role": "user", "content": prompt}),
+    );
     Ok(true)
+}
+
+fn message_has_exact_text(message: &Value, text: &str) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let Some(content) = message.get("content") else {
+        return false;
+    };
+    if content.as_str() == Some(text) {
+        return true;
+    }
+    content.as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            block.get("type").and_then(Value::as_str) == Some("text")
+                && block.get("text").and_then(Value::as_str) == Some(text)
+        })
+    })
 }
 
 async fn not_found() -> Response {
@@ -1200,26 +1252,119 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boundary_user_prompt_is_injected_once_after_the_clean_prefix() {
+    fn boundary_user_prompt_is_inserted_after_the_boundary_for_every_request() {
+        let boundary_index = 2;
         let mut first = json!({
             "messages": [
                 {"role": "user", "content": "task"},
-                {"role": "tool", "tool_call_id": "call-1", "content": "O-prime N"}
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]}
             ]
         });
-        assert!(inject_boundary_user_prompt(&mut first, Some("review it"), 1).unwrap());
-        assert_eq!(first["messages"].as_array().unwrap().len(), 3);
+        assert!(
+            inject_boundary_user_prompt(&mut first, Some("review it"), boundary_index).unwrap()
+        );
         assert_eq!(
-            first["messages"][2],
+            first["messages"][3],
             json!({"role": "user", "content": "review it"})
         );
 
-        let mut later = first.clone();
-        assert!(!inject_boundary_user_prompt(&mut later, Some("review it"), 2).unwrap());
-        assert_eq!(later, first);
+        let mut later = json!({
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]},
+                {"role": "assistant", "content": "next"}
+            ]
+        });
+        assert!(
+            inject_boundary_user_prompt(&mut later, Some("review it"), boundary_index).unwrap()
+        );
+        assert_eq!(
+            later["messages"][3],
+            json!({"role": "user", "content": "review it"})
+        );
+        assert_eq!(
+            later["messages"][4],
+            json!({"role": "assistant", "content": "next"})
+        );
+
+        let mut duplicate = later.clone();
+        assert!(
+            !inject_boundary_user_prompt(&mut duplicate, Some("review it"), boundary_index)
+                .unwrap()
+        );
+        assert_eq!(duplicate, later);
+
+        let mut block_present = json!({
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "review it"}]}
+            ]
+        });
+        assert!(
+            !inject_boundary_user_prompt(&mut block_present, Some("review it"), boundary_index)
+                .unwrap()
+        );
+
+        let mut multi_block_present = json!({
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>reminder</system-reminder>"},
+                    {"type": "text", "text": "review it"}
+                ]}
+            ]
+        });
+        assert!(
+            !inject_boundary_user_prompt(
+                &mut multi_block_present,
+                Some("review it"),
+                boundary_index
+            )
+            .unwrap()
+        );
+
+        let mut mixed_tool_result = json!({
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call-2"},
+                    {"type": "text", "text": "review it"}
+                ]}
+            ]
+        });
+        assert!(
+            !inject_boundary_user_prompt(&mut mixed_tool_result, Some("review it"), boundary_index)
+                .unwrap()
+        );
+
+        let mut assistant_prompt = json!({
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1"}]},
+                {"role": "assistant", "content": "review it"}
+            ]
+        });
+        assert!(
+            inject_boundary_user_prompt(&mut assistant_prompt, Some("review it"), boundary_index)
+                .unwrap()
+        );
+        assert_eq!(assistant_prompt["messages"][3]["role"], "user");
+        assert_eq!(assistant_prompt["messages"][4]["role"], "assistant");
+
+        let mut out_of_range = json!({"messages": []});
+        assert!(inject_boundary_user_prompt(&mut out_of_range, Some("review it"), 0).is_err());
 
         let mut disabled = json!({"messages": []});
-        assert!(!inject_boundary_user_prompt(&mut disabled, None, 1).unwrap());
+        assert!(!inject_boundary_user_prompt(&mut disabled, None, 0).unwrap());
         assert!(disabled["messages"].as_array().unwrap().is_empty());
     }
 
@@ -1378,6 +1523,7 @@ mod tests {
                     manifest,
                     request_sequence: 0,
                     forwarded_requests: 0,
+                    prompt_injections: 0,
                     pending_forward_sequence: None,
                     failed: false,
                     failure: None,
@@ -1480,15 +1626,16 @@ mod tests {
             manifest,
             request_sequence: 0,
             forwarded_requests: 0,
+            prompt_injections: 0,
             pending_forward_sequence: None,
             failed: false,
             failure: None,
         };
-        assert!(state.clean(&json!({"messages": []})).is_err());
+        assert!(state.clean(&json!({"messages": []}), None).is_err());
         assert!(state.failed);
         assert!(
             state
-                .clean(&json!({"messages": []}))
+                .clean(&json!({"messages": []}), None)
                 .unwrap_err()
                 .to_string()
                 .contains("FAILED")
@@ -1520,6 +1667,28 @@ mod tests {
                 .contains("must be JSON text")
         );
     }
+    #[test]
+    fn mark_forwarded_records_prompt_injections() {
+        let mut state = ResumeState {
+            manifest: test_manifest(),
+            request_sequence: 1,
+            forwarded_requests: 0,
+            prompt_injections: 0,
+            pending_forward_sequence: Some(1),
+            failed: false,
+            failure: None,
+        };
+        state.mark_forwarded(1, true).unwrap();
+        assert_eq!(state.forwarded_requests, 1);
+        assert_eq!(state.prompt_injections, 1);
+
+        state.request_sequence = 2;
+        state.pending_forward_sequence = Some(2);
+        state.mark_forwarded(2, false).unwrap();
+        assert_eq!(state.forwarded_requests, 2);
+        assert_eq!(state.prompt_injections, 1);
+    }
+
     fn test_manifest() -> ResumeTransportManifest {
         let canonical = vec![
             json!({"role": "assistant", "content": [{
@@ -1544,6 +1713,7 @@ mod tests {
                 manifest: test_manifest(),
                 request_sequence: 0,
                 forwarded_requests: 0,
+                prompt_injections: 0,
                 pending_forward_sequence: None,
                 failed: false,
                 failure: None,
@@ -1576,11 +1746,12 @@ mod tests {
             manifest: test_manifest(),
             request_sequence: 1,
             forwarded_requests: 0,
+            prompt_injections: 0,
             pending_forward_sequence: Some(1),
             failed: false,
             failure: None,
         };
-        let error = state.clean(&json!({"messages": []})).unwrap_err();
+        let error = state.clean(&json!({"messages": []}), None).unwrap_err();
         assert!(error.to_string().contains("previous validated request"));
         assert!(state.failed);
         assert_eq!(

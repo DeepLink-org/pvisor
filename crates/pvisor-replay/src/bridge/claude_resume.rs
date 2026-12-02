@@ -1,11 +1,14 @@
 //! Versioned, fail-closed Claude Code resume-transport cleanup.
 //!
 //! Claude Code needs a local wake-up input when `--resume --print` starts from
-//! a native session ending in `tool_result`. Claude Code 2.1.220 wraps that
-//! input in a deterministic three-message envelope. This module validates the
-//! complete envelope and the reconstructed native prefix before removing the
-//! transport-only messages. It deliberately performs no network I/O and writes
-//! no audit or trajectory files.
+//! a native session ending at the boundary observation, optionally followed by
+//! a boundary prompt event. Compatible Claude Code releases (2.1.119 and
+//! 2.1.154 or newer 2.1.x) wrap that input in a deterministic resume envelope.
+//! This module validates the envelope and the reconstructed native prefix
+//! before removing the transport-only messages. `profile_version` names the
+//! transport layout revision, not the detected executable version. It
+//! deliberately performs no network I/O and writes no audit or trajectory
+//! files.
 
 use std::collections::BTreeSet;
 
@@ -16,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const TRANSPORT_SCHEMA_VERSION: &str = "sandbox-playback.claude-resume-transport/v1";
 pub(crate) const PROFILE_ID: &str = "claude-code/2.1.220/native-resume-v1";
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.220";
+pub(crate) const PROFILE_VERSION: &str = "2.1.220";
 pub(crate) const CONTINUE_TEXT: &str = "Continue from where you left off.";
 pub(crate) const NO_RESPONSE_TEXT: &str = "No response requested.";
 
@@ -34,7 +37,7 @@ const CURRENT_DATE_SUFFIX: &str = ".\n\n      IMPORTANT: this context may or may
 pub(crate) struct ResumeTransportManifest {
     pub(crate) schema_version: String,
     pub(crate) profile_id: String,
-    pub(crate) claude_code_version: String,
+    pub(crate) profile_version: String,
     pub(crate) nonce: String,
     pub(crate) session_id: String,
     pub(crate) boundary_tool_use_ids: Vec<String>,
@@ -88,7 +91,7 @@ impl ResumeTransportManifest {
         let manifest = Self {
             schema_version: TRANSPORT_SCHEMA_VERSION.to_owned(),
             profile_id: PROFILE_ID.to_owned(),
-            claude_code_version: CLAUDE_CODE_VERSION.to_owned(),
+            profile_version: PROFILE_VERSION.to_owned(),
             nonce,
             session_id: session_id.to_owned(),
             boundary_tool_use_ids,
@@ -119,11 +122,11 @@ impl ResumeTransportManifest {
             self.profile_id
         );
         ensure!(
-            self.claude_code_version == CLAUDE_CODE_VERSION,
-            "profile {:?} requires Claude Code {}, got {}",
+            self.profile_version == PROFILE_VERSION,
+            "profile {:?} requires transport layout revision {}, got {}",
             self.profile_id,
-            CLAUDE_CODE_VERSION,
-            self.claude_code_version
+            PROFILE_VERSION,
+            self.profile_version
         );
         ensure!(!self.session_id.is_empty(), "session_id must not be empty");
         ensure!(
@@ -181,7 +184,9 @@ pub(crate) struct ResumeTransportValidation {
     pub(crate) request_sequence: usize,
     pub(crate) profile_id: String,
     pub(crate) nonce_message_index: usize,
-    pub(crate) sentinel_removed: usize,
+    pub(crate) boundary_result_index: usize,
+    pub(crate) continue_closure_removed: usize,
+    pub(crate) boundary_prompt_removed: bool,
     pub(crate) closure_messages_removed: usize,
     pub(crate) boundary_tool_use_ids: Vec<String>,
     pub(crate) boundary_observation_sha256: Vec<String>,
@@ -230,6 +235,7 @@ pub(crate) fn clean_resume_transport_envelope(
     payload: &Value,
     manifest: &ResumeTransportManifest,
     request_sequence: usize,
+    boundary_prompt: Option<&str>,
 ) -> Result<CleanedResumeRequest> {
     ensure!(
         request_sequence >= 1,
@@ -252,16 +258,20 @@ pub(crate) fn clean_resume_transport_envelope(
     let mut nonce_indexes = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if message.get("role").and_then(Value::as_str) == Some("user")
-            && sole_text(message, &format!("messages[{index}]"))? == Some(manifest.nonce.as_str())
+            && resume_nonce_text(message, &format!("messages[{index}]"), &manifest.nonce)?
         {
             nonce_indexes.push(index);
         }
     }
-    ensure!(
-        nonce_indexes.len() == 1,
-        "expected exactly one sole-content resume nonce message, found {}",
-        nonce_indexes.len()
-    );
+    match nonce_indexes.len() {
+        1 => {}
+        0 => bail!(
+            "expected exactly one resume nonce message, found 0; Claude Code 2.1.119 or 2.1.154 or newer 2.1.x resume transport is required"
+        ),
+        count => bail!(
+            "expected exactly one resume nonce message, found {count}; duplicate nonce messages are not allowed"
+        ),
+    }
     let nonce_index = nonce_indexes[0];
     ensure!(
         nonce_index >= 3,
@@ -281,8 +291,8 @@ pub(crate) fn clean_resume_transport_envelope(
         "resume nonce is not preceded by the exact assistant closure"
     );
 
-    let (result_ids, clean_result_blocks) =
-        boundary_result_and_closure(&messages[boundary_result_index])?;
+    let (result_ids, clean_result_blocks, continue_closure_removed, prompt_removed) =
+        boundary_result_and_closure(&messages[boundary_result_index], boundary_prompt)?;
     let assistant = &messages[boundary_assistant_index];
     ensure!(
         assistant.get("role").and_then(Value::as_str) == Some("assistant"),
@@ -356,7 +366,9 @@ pub(crate) fn clean_resume_transport_envelope(
             request_sequence,
             profile_id: manifest.profile_id.clone(),
             nonce_message_index: nonce_index,
-            sentinel_removed: 1,
+            boundary_result_index,
+            continue_closure_removed: usize::from(continue_closure_removed),
+            boundary_prompt_removed: prompt_removed,
             closure_messages_removed: 2,
             boundary_tool_use_ids: manifest.boundary_tool_use_ids.clone(),
             boundary_observation_sha256: observation_hashes,
@@ -373,6 +385,62 @@ fn required_string(value: Option<&Value>, context: &str) -> Result<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .with_context(|| format!("{context} must be a non-empty string"))
+}
+
+fn resume_nonce_text(message: &Value, context: &str, nonce: &str) -> Result<bool> {
+    let content = message
+        .get("content")
+        .with_context(|| format!("{context} has no content"))?;
+    if let Some(text) = content.as_str() {
+        return Ok(text == nonce);
+    }
+    let Some(blocks) = content.as_array() else {
+        return Ok(false);
+    };
+    let mut matches = 0;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text")
+            && block.get("text").and_then(Value::as_str) == Some(nonce)
+        {
+            matches += 1;
+        }
+    }
+    ensure!(
+        matches <= 1,
+        "{context} contains more than one resume nonce block"
+    );
+    if matches == 0 {
+        return Ok(false);
+    }
+    // Claude Code may merge the nonce with resume-time system reminders. Only
+    // those reminder blocks may accompany it; dropping the message must never
+    // discard real user text or non-text content.
+    for block in blocks {
+        let kind = block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        ensure!(
+            kind == "text",
+            "{context} contains a {kind} block beside the resume nonce"
+        );
+        let text = block
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        ensure!(
+            text == nonce || resume_reminder_text(text),
+            "{context} contains unexpected text beside the resume nonce"
+        );
+    }
+    Ok(true)
+}
+
+fn resume_reminder_text(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("<system-reminder>")
+        .and_then(|text| text.strip_suffix("</system-reminder>"))
+        .is_some()
 }
 
 fn sole_text<'a>(message: &'a Value, context: &str) -> Result<Option<&'a str>> {
@@ -415,7 +483,10 @@ fn tool_use_ids(message: &Value, context: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn boundary_result_and_closure(message: &Value) -> Result<(Vec<String>, Vec<Value>)> {
+fn boundary_result_and_closure(
+    message: &Value,
+    boundary_prompt: Option<&str>,
+) -> Result<(Vec<String>, Vec<Value>, bool, bool)> {
     ensure!(
         message.get("role").and_then(Value::as_str) == Some("user"),
         "boundary result envelope message must have role=user"
@@ -423,19 +494,42 @@ fn boundary_result_and_closure(message: &Value) -> Result<(Vec<String>, Vec<Valu
     let content = message
         .get("content")
         .and_then(Value::as_array)
-        .context("boundary result envelope must contain tool_result block(s) and closure text")?;
-    let (closure, result_blocks) = content
-        .split_last()
-        .filter(|(_, results)| !results.is_empty())
-        .context("boundary result envelope must contain tool_result block(s) and closure text")?;
+        .context("boundary result envelope must contain tool_result block(s)")?;
+    ensure!(
+        !content.is_empty(),
+        "boundary result envelope must contain tool_result block(s)"
+    );
     ensure!(
         content.iter().all(Value::is_object),
         "boundary result envelope contains a non-object block"
     );
+    let mut result_end = content.len();
+    let mut closure_present = false;
+    let mut prompt_removed = false;
+    while result_end > 0 {
+        let block = &content[result_end - 1];
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            break;
+        }
+        let text = block.get("text").and_then(Value::as_str);
+        if text == Some(CONTINUE_TEXT) && !closure_present {
+            closure_present = true;
+            result_end -= 1;
+        } else if text.is_some_and(|text| Some(text) == boundary_prompt) && !prompt_removed {
+            prompt_removed = true;
+            result_end -= 1;
+        } else if result_end == content.len() {
+            bail!(
+                "boundary result envelope does not end with the exact continue closure or boundary prompt"
+            )
+        } else {
+            break;
+        }
+    }
+    let result_blocks = &content[..result_end];
     ensure!(
-        closure.get("type").and_then(Value::as_str) == Some("text")
-            && closure.get("text").and_then(Value::as_str) == Some(CONTINUE_TEXT),
-        "boundary result envelope does not end with the exact continue closure"
+        !result_blocks.is_empty(),
+        "boundary result envelope must contain tool_result block(s)"
     );
     ensure!(
         result_blocks
@@ -451,7 +545,7 @@ fn boundary_result_and_closure(message: &Value) -> Result<(Vec<String>, Vec<Valu
         all_unique(&ids),
         "boundary envelope has duplicate tool_result IDs"
     );
-    Ok((ids, result_blocks.to_vec()))
+    Ok((ids, result_blocks.to_vec(), closure_present, prompt_removed))
 }
 
 fn contains_exact_transport_text(messages: &[Value]) -> bool {
@@ -714,9 +808,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::empty(json!([]), "tool_result block(s) and closure text")]
-    #[case::only_closure(json!([{"type": "text", "text": CONTINUE_TEXT}]), "tool_result block(s) and closure text")]
-    #[case::only_result(json!([{"type": "tool_result", "tool_use_id": "call-1"}]), "tool_result block(s) and closure text")]
+    #[case::empty(json!([]), "tool_result block(s)")]
+    #[case::only_closure(json!([{"type": "text", "text": CONTINUE_TEXT}]), "tool_result block(s)")]
     #[case::non_object(json!([null, {"type": "text", "text": CONTINUE_TEXT}]), "non-object")]
     #[case::wrong_closure(json!([{"type": "tool_result", "tool_use_id": "call-1"}, {"type": "text", "text": "changed"}]), "exact continue closure")]
     #[case::wrong_block(json!([{"type": "text", "text": "not a result"}, {"type": "text", "text": CONTINUE_TEXT}]), "only tool_result")]
@@ -728,9 +821,117 @@ mod tests {
     fn invalid_result_closures_fail_closed(#[case] content: Value, #[case] message: &str) {
         let input = json!({"role": "user", "content": content});
         let before = input.clone();
-        let error = boundary_result_and_closure(&input).unwrap_err();
+        let error = boundary_result_and_closure(&input, None).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
         assert_eq!(input, before);
+    }
+
+    #[test]
+    fn result_only_boundary_is_accepted() {
+        let input = json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call-1"}],
+        });
+        let (ids, blocks, closure, prompt_removed) =
+            boundary_result_and_closure(&input, None).unwrap();
+        assert_eq!(ids, ["call-1"]);
+        assert_eq!(Value::Array(blocks), input["content"].clone());
+        assert!(!closure);
+        assert!(!prompt_removed);
+    }
+
+    #[test]
+    fn boundary_prompt_block_is_stripped_and_marked() {
+        let prompt = "Diagnostic hint: check the service before editing.";
+        let input = json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call-1"},
+                {"type": "text", "text": prompt},
+            ],
+        });
+        let (ids, blocks, closure, prompt_removed) =
+            boundary_result_and_closure(&input, Some(prompt)).unwrap();
+        assert_eq!(ids, ["call-1"]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert!(!closure);
+        assert!(prompt_removed);
+    }
+
+    #[test]
+    fn closure_and_prompt_in_any_order_are_stripped() {
+        let prompt = "Diagnostic hint: check the service before editing.";
+        for content in [
+            json!([
+                {"type": "tool_result", "tool_use_id": "call-1"},
+                {"type": "text", "text": CONTINUE_TEXT},
+                {"type": "text", "text": prompt},
+            ]),
+            json!([
+                {"type": "tool_result", "tool_use_id": "call-1"},
+                {"type": "text", "text": prompt},
+                {"type": "text", "text": CONTINUE_TEXT},
+            ]),
+        ] {
+            let input = json!({"role": "user", "content": content});
+            let (ids, blocks, closure, prompt_removed) =
+                boundary_result_and_closure(&input, Some(prompt)).unwrap();
+            assert_eq!(ids, ["call-1"]);
+            assert_eq!(blocks.len(), 1);
+            assert!(closure);
+            assert!(prompt_removed);
+        }
+    }
+
+    #[test]
+    fn unexpected_boundary_text_is_rejected_with_prompt_mode() {
+        let input = json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call-1"},
+                {"type": "text", "text": "other"},
+            ],
+        });
+        let error = boundary_result_and_closure(&input, Some("expected")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exact continue closure or boundary prompt")
+        );
+    }
+
+    #[test]
+    fn newer_resume_transport_accepts_result_only_boundary_and_shared_nonce() {
+        let canonical = canonical_messages();
+        let manifest = ResumeTransportManifest::create(
+            "native-session",
+            vec!["call-1".into(), "call-2".into()],
+            canonical.clone(),
+            "__SANDBOX_PLAYBACK_TEST_NONCE_0123456789__".into(),
+        )
+        .unwrap();
+        let mut messages = canonical.clone();
+        messages.extend([
+            json!({"role": "assistant", "content": NO_RESPONSE_TEXT}),
+            json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n",
+                    },
+                    {"type": "text", "text": manifest.nonce},
+                ],
+            }),
+        ]);
+        let payload = json!({"messages": messages, "stream": true});
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
+        assert_eq!(
+            cleaned.payload["messages"],
+            Value::Array(canonical_messages())
+        );
+        assert_eq!(cleaned.validation.continue_closure_removed, 0);
     }
 
     fn generated_json() -> BoxedStrategy<Value> {
@@ -783,7 +984,7 @@ mod tests {
             ]);
             let payload = json!({"messages": messages, "stream": true});
             let original = payload.clone();
-            let cleaned = clean_resume_transport_envelope(&payload, &manifest, sequence).unwrap();
+            let cleaned = clean_resume_transport_envelope(&payload, &manifest, sequence, None).unwrap();
             let mut expected = canonical;
             if sequence > 1 {
                 expected.push(json!({"role": "assistant", "content": "real continuation"}));
@@ -794,7 +995,7 @@ mod tests {
             let mut changed = payload;
             changed["messages"][2]["content"][0]["content"] = json!({"tampered": value});
             let before = changed.clone();
-            let error = clean_resume_transport_envelope(&changed, &manifest, sequence).unwrap_err();
+            let error = clean_resume_transport_envelope(&changed, &manifest, sequence, None).unwrap_err();
             prop_assert!(error.to_string().contains("observation hash"));
             prop_assert_eq!(changed, before);
         }
@@ -867,13 +1068,13 @@ mod tests {
             manifest.boundary_observation_sha256[0],
             "581c12494899d692e1b8456047397b13c4140bfbed9e522b6fdb02ef325fa954"
         );
-        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap();
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
         assert_eq!(payload, original);
         assert_eq!(
             cleaned.payload["messages"],
             Value::Array(canonical_messages())
         );
-        assert_eq!(cleaned.validation.sentinel_removed, 1);
+        assert_eq!(cleaned.validation.continue_closure_removed, 1);
         assert_eq!(cleaned.validation.closure_messages_removed, 2);
         assert_eq!(
             cleaned.validation.boundary_tool_use_ids,
@@ -884,6 +1085,153 @@ mod tests {
             manifest.boundary_observation_sha256
         );
         assert!(cleaned.validation.first_request_boundary_ok);
+    }
+
+    #[test]
+    fn nonce_may_share_user_message_with_resume_reminder() {
+        let (manifest, mut payload) = manifest_and_payload();
+        let last = payload["messages"].as_array().unwrap().len() - 1;
+        payload["messages"][last]["content"] = json!([
+            {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits.\n</system-reminder>\n",
+            },
+            {"type": "text", "text": manifest.nonce},
+        ]);
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
+        assert_eq!(
+            cleaned.payload["messages"],
+            Value::Array(canonical_messages())
+        );
+    }
+
+    #[test]
+    fn nonce_accepts_attachment_system_reminders() {
+        let (manifest, mut payload) = manifest_and_payload();
+        let last = payload["messages"].as_array().unwrap().len() - 1;
+        payload["messages"][last]["content"] = json!([
+            {
+                "type": "text",
+                "text": "<system-reminder>\nThe task tools haven't been used recently. If you're working on tasks that would benefit from tracking progress, consider using TaskCreate to add new tasks and TaskUpdate to update task status (set to in_progress when starting, completed when done). Also consider cleaning up the task list if it has become stale. Only use these if relevant to the current task. This is just a gentle reminder - ignore if not applicable.\n</system-reminder>\n",
+            },
+            {
+                "type": "text",
+                "text": "<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- skill\n</system-reminder>\n",
+            },
+            {
+                "type": "text",
+                "text": "<system-reminder>\n1. [pending] fix the bug\n2. [in_progress] run the tests\n</system-reminder>\n",
+            },
+            {"type": "text", "text": manifest.nonce},
+        ]);
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
+        assert_eq!(
+            cleaned.payload["messages"],
+            Value::Array(canonical_messages())
+        );
+    }
+
+    #[test]
+    fn nonce_with_real_user_text_or_tool_result_is_rejected() {
+        let (manifest, mut payload) = manifest_and_payload();
+        let last = payload["messages"].as_array().unwrap().len() - 1;
+        payload["messages"][last]["content"] = json!([
+            {"type": "text", "text": "please keep this user request"},
+            {"type": "text", "text": manifest.nonce},
+        ]);
+        let error = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected text beside the resume nonce"),
+            "{error}"
+        );
+
+        let (manifest, mut payload) = manifest_and_payload();
+        let last = payload["messages"].as_array().unwrap().len() - 1;
+        payload["messages"][last]["content"] = json!([
+            {"type": "tool_result", "tool_use_id": "call-1", "content": "ok"},
+            {"type": "text", "text": manifest.nonce},
+        ]);
+        let error = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("contains a tool_result block beside the resume nonce"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn merged_boundary_prompt_is_stripped_before_prefix_validation() {
+        let canonical = canonical_messages();
+        let manifest = ResumeTransportManifest::create(
+            "native-session",
+            vec!["call-1".into(), "call-2".into()],
+            canonical.clone(),
+            "__SANDBOX_PLAYBACK_TEST_NONCE_0123456789__".into(),
+        )
+        .unwrap();
+        let prompt = "Diagnostic hint: check the service before editing.";
+        let mut messages = canonical.clone();
+        messages.last_mut().unwrap()["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "text", "text": prompt}));
+        messages.extend([
+            json!({"role": "assistant", "content": NO_RESPONSE_TEXT}),
+            json!({"role": "user", "content": manifest.nonce}),
+        ]);
+        let payload = json!({"messages": messages, "stream": true});
+        let cleaned =
+            clean_resume_transport_envelope(&payload, &manifest, 1, Some(prompt)).unwrap();
+        assert_eq!(
+            cleaned.payload["messages"],
+            Value::Array(canonical_messages())
+        );
+        assert!(cleaned.validation.boundary_prompt_removed);
+        assert_eq!(cleaned.validation.continue_closure_removed, 0);
+        assert_eq!(cleaned.validation.boundary_result_index, 2);
+    }
+
+    #[test]
+    fn merged_closure_and_prompt_are_stripped_in_any_order() {
+        let prompt = "Diagnostic hint: check the service before editing.";
+        for order in [0, 1] {
+            let canonical = canonical_messages();
+            let manifest = ResumeTransportManifest::create(
+                "native-session",
+                vec!["call-1".into(), "call-2".into()],
+                canonical.clone(),
+                "__SANDBOX_PLAYBACK_TEST_NONCE_0123456789__".into(),
+            )
+            .unwrap();
+            let mut messages = canonical.clone();
+            let content = messages.last_mut().unwrap()["content"]
+                .as_array_mut()
+                .unwrap();
+            if order == 0 {
+                content.push(json!({"type": "text", "text": CONTINUE_TEXT}));
+                content.push(json!({"type": "text", "text": prompt}));
+            } else {
+                content.push(json!({"type": "text", "text": prompt}));
+                content.push(json!({"type": "text", "text": CONTINUE_TEXT}));
+            }
+            messages.extend([
+                json!({"role": "assistant", "content": NO_RESPONSE_TEXT}),
+                json!({"role": "user", "content": manifest.nonce}),
+            ]);
+            let payload = json!({"messages": messages, "stream": true});
+            let cleaned =
+                clean_resume_transport_envelope(&payload, &manifest, 1, Some(prompt)).unwrap();
+            assert_eq!(
+                cleaned.payload["messages"],
+                Value::Array(canonical_messages())
+            );
+            assert_eq!(cleaned.validation.continue_closure_removed, 1);
+            assert!(cleaned.validation.boundary_prompt_removed);
+            assert!(cleaned.validation.first_request_boundary_ok);
+        }
     }
 
     #[test]
@@ -899,7 +1247,7 @@ mod tests {
                 "content": [{"type": "tool_result", "tool_use_id": "call-3", "content": "done"}],
             }),
         ]);
-        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 2).unwrap();
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 2, None).unwrap();
         assert_eq!(
             &cleaned.payload["messages"].as_array().unwrap()[..3],
             canonical_messages().as_slice()
@@ -915,7 +1263,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role": "user", "content": "unexpected suffix"}));
-        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap();
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
         assert_eq!(
             cleaned.payload["messages"],
             Value::Array(canonical_messages())
@@ -949,7 +1297,7 @@ mod tests {
             envelope_start,
             json!({"role": "system", "content": TASK_TOOL_REMINDER}),
         );
-        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap();
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
         assert_eq!(
             cleaned.validation.clean_message_count,
             canonical_messages().len()
@@ -980,7 +1328,7 @@ mod tests {
                 ),
             }),
         );
-        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap();
+        let cleaned = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap();
         assert_eq!(
             cleaned.validation.clean_message_count,
             canonical_messages().len()
@@ -994,7 +1342,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .insert(1, json!({"role": "system", "content": "unknown injection"}));
-        let error = clean_resume_transport_envelope(&payload, &manifest, 1).unwrap_err();
+        let error = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap_err();
         assert!(error.to_string().contains("canonical prefix hash"));
     }
 
@@ -1006,7 +1354,7 @@ mod tests {
             "text": format!("echo {}", manifest.nonce),
         }]);
         assert!(
-            clean_resume_transport_envelope(&payload, &manifest, 1)
+            clean_resume_transport_envelope(&payload, &manifest, 1, None)
                 .unwrap_err()
                 .to_string()
                 .contains("nonce remains anywhere")
@@ -1018,7 +1366,7 @@ mod tests {
             .unwrap()
             .insert(format!("extension-{}", manifest.nonce), Value::Bool(true));
         assert!(
-            clean_resume_transport_envelope(&payload, &manifest, 1)
+            clean_resume_transport_envelope(&payload, &manifest, 1, None)
                 .unwrap_err()
                 .to_string()
                 .contains("nonce remains anywhere")
@@ -1031,7 +1379,7 @@ mod tests {
         let last = stale["messages"].as_array().unwrap().len();
         stale["messages"][last - 3]["content"][0]["content"] = json!("stale");
         assert!(
-            clean_resume_transport_envelope(&stale, &manifest, 1)
+            clean_resume_transport_envelope(&stale, &manifest, 1, None)
                 .unwrap_err()
                 .to_string()
                 .contains("observation hash")
@@ -1041,7 +1389,7 @@ mod tests {
         let last = closure["messages"].as_array().unwrap().len();
         closure["messages"][last - 2]["content"] = json!("changed");
         assert!(
-            clean_resume_transport_envelope(&closure, &manifest, 1)
+            clean_resume_transport_envelope(&closure, &manifest, 1, None)
                 .unwrap_err()
                 .to_string()
                 .contains("assistant closure")
@@ -1052,11 +1400,21 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role": "user", "content": manifest.nonce}));
+        let error = clean_resume_transport_envelope(&duplicate, &manifest, 1, None).unwrap_err();
+        assert!(error.to_string().contains("found 2"));
+        assert!(error.to_string().contains("duplicate nonce"));
+    }
+
+    #[test]
+    fn missing_nonce_reports_version_requirement() {
+        let (manifest, mut payload) = manifest_and_payload();
+        payload["messages"].as_array_mut().unwrap().pop();
+        let error = clean_resume_transport_envelope(&payload, &manifest, 1, None).unwrap_err();
+        assert!(error.to_string().contains("found 0"));
         assert!(
-            clean_resume_transport_envelope(&duplicate, &manifest, 1)
-                .unwrap_err()
+            error
                 .to_string()
-                .contains("exactly one")
+                .contains("2.1.119 or 2.1.154 or newer 2.1.x")
         );
     }
 
@@ -1083,7 +1441,7 @@ mod tests {
                 .contains("unknown")
         );
         let mut wrong_version = manifest;
-        wrong_version.claude_code_version = "2.1.71".into();
+        wrong_version.profile_version = "2.1.71".into();
         assert!(
             wrong_version
                 .validate()

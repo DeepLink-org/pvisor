@@ -888,7 +888,21 @@ exact `0.83.0` runtime and accepts native RPC event JSONL containing the core
 owned by SandboxReplay because its native resume transport inserts wake-up
 messages. The bridge validates and removes that exact Resume Transport envelope
 before forwarding the model request. It does not enable pVisor Gateway, capture
-model traffic or persist a bridge audit.
+model traffic or persist a bridge audit. Continuation requires Claude Code
+`2.1.119`, `2.1.154` or newer `2.1.x`; older builds, other version lines, or
+builds that do not emit the expected resume nonce envelope fail closed before
+the first upstream request. Repository tests cover the legacy attachment set
+(skill_listing without names, string and object todo/task reminders) and both
+native resume envelopes with and without the continue event; the version gate
+covers 2.1.119, 2.1.154, 2.1.201, 2.1.220 and 2.1.299. Additional real-binary
+spot checks covered 2.1.170, 2.1.190, 2.1.198, 2.1.210 and 2.1.267. Other 2.1.x builds are accepted but can still fail closed during
+continuation-session cleanup after prefix tools have run if they introduce an
+unknown envelope event or attachment. Claude converts accepted native
+attachments into `<system-reminder>` text before the bridge sees the request;
+pVisor removes the structured attachment events during native cleanup. A nonce
+message may only carry `<system-reminder>` text beside the nonce; a build that
+merges an attachment as bare text or a non-text block fails closed before the
+first upstream request.
 
 OpenCode requires the exact `1.17.7` runtime and its native
 `opencode run --format=json` event JSONL; Codex requires the exact `0.149.0`
@@ -930,14 +944,32 @@ runtime. `--max-steps` is the total action budget, including replayed actions:
 `--after-step 30 --max-steps 50` leaves at most 20 continuation actions;
 replay-only's budget must cover the prefix, and continuation must also leave at
 least one live action.
-`--allow-stale-observations` is an explicit Claude-only escape hatch that marks
-the v3 result `degraded`.
+`--allow-stale-observations` is an explicit Claude-only escape hatch. The
+recorded prefix may contain `Agent`, `TaskCreate`, `TaskGet`, `TaskList`,
+`TaskOutput`, `TaskStop`, `TaskUpdate`, `TodoWrite`, `WebFetch` and `WebSearch`.
+Those calls reuse the source observation without execution; each reused
+observation is recorded as `stale` in `observation-comparison.json` and
+`replay-events.jsonl`, and the v3 result becomes `degraded`. The reason is
+`stale_source_observation` for read-only/absent operations, `stale_task_state`
+for task/todo state mutations (`TaskCreate`, `TaskStop`, `TaskUpdate`,
+`TodoWrite`), and `stale_agent_side_effects` for non-Explore `Agent` calls,
+whose side effects are not reproduced. Fresh tools (`Bash`, `Edit`, `Glob`, `Grep`, `MultiEdit`,
+`Read`, `Write`) are re-executed. Every other tool name and `Bash` with
+`run_in_background` remain rejected before execution. `prepare_only` accepts
+the stale set without executing any tool.
 
-`--boundary-user-prompt TEXT` appends one user message after the final fresh
-observation and before the first live model inference. The TOML spelling is
-`replay.boundary_user_prompt`. It is ignored for inference in prepare-only and
-replay-only modes, and an omitted option preserves the unmodified replay
-boundary. Structured results and replay journals store only injection state,
+`--boundary-user-prompt TEXT` appends one user message after the boundary
+observation and before live model inference. The TOML spelling is
+`replay.boundary_user_prompt`. pVisor writes the prompt into the native session
+used for Claude resume as a boundary user event, and the bridge re-inserts it
+after the boundary observation in every model request so the continuation keeps
+a continuous model history. Structured results record one logical injection;
+`native/reconstructed-prefix.jsonl` remains boundary-only, while
+`native/continued-session.jsonl` contains the prompt event. A boundary prompt
+marker on the replay prefix (active chain) cannot be reused as a new source
+prefix in any mode, including prepare-only and replay-only; use the original
+trajectory or select a boundary before the marker. Without a configured prompt
+the replay boundary is used unchanged. Structured results and replay journals store only injection state,
 length and a digest; Agent-native prepared or continued trajectories may
 contain the user message. With a prompt configured, the input condition in
 `next-action-comparison.json` is `boundary_user_prompt_appended`; text
@@ -948,7 +980,11 @@ The result schema is `sandbox-playback.result/v3`: `phase` is `prepared`,
 `replayed` or `continued`; `quality` is `verified` or `degraded`;
 `agent_status` distinguishes `not_started`, `completed`, `max_steps` and
 `failed`, plus state/output locations, artifacts and an optional structured
-failure. Failed results keep the logs and native trajectory already produced;
+failure. For Claude, `agent.version` reports the detected executable version
+when a runtime is resolved; prepare-only records the profile version. The native
+format is `claude-code/native-jsonl-2.1.220` and the profile identifier is
+`claude-code/2.1.220/native-resume-v1`. Failed results keep the logs and native
+trajectory already produced;
 even when the OpenHands process exits 0, the result is still a failure if the
 controller reports a fatal status. Non-Claude callers use `prepare_only = true`
 to construct a prefix without executing replay.

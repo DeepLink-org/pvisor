@@ -12,6 +12,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const PLAN_SCHEMA_VERSION: &str = "sandbox-replay.plan/v1";
+pub(crate) const CLAUDE_CODE_VERSION_REQUIREMENT: &str = "2.1.119 or 2.1.154 or newer 2.1.x";
+const CLAUDE_CODE_LEGACY_VERSION: (u64, u64, u64) = (2, 1, 119);
+const CLAUDE_CODE_MIN_VERSION: (u64, u64, u64) = (2, 1, 154);
+
+pub(crate) fn claude_code_version_supported(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        major.parse::<u64>(),
+        minor.parse::<u64>(),
+        patch.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    let version = (major, minor, patch);
+    major == 2
+        && minor == 1
+        && (version == CLAUDE_CODE_LEGACY_VERSION || version >= CLAUDE_CODE_MIN_VERSION)
+}
 
 impl FromStr for AgentKind {
     type Err = String;
