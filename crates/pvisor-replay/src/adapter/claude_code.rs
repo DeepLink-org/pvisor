@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::{
     MAX_TOOL_OUTPUT_BYTES, RunContext, agent_command, check_boundary, sanitized_environment,
@@ -20,7 +21,10 @@ use crate::io::{
     read_regular_file, sha256,
 };
 use crate::journal::Journal;
-use crate::model::{FreshObservation, ReplayOutcome, ReplayPlan, ToolBatch, ToolCall};
+use crate::model::{
+    CLAUDE_CODE_VERSION_REQUIREMENT, FreshObservation, ReplayOutcome, ReplayPlan, ToolBatch,
+    ToolCall, claude_code_version_supported,
+};
 use crate::process::{ProcessSpec, run_process};
 
 const FRESH_CLAUDE_TOOLS: &[&str] = &["Bash", "Edit", "Glob", "Grep", "MultiEdit", "Read", "Write"];
@@ -30,8 +34,11 @@ const STALE_CLAUDE_TOOLS: &[&str] = &[
     "TaskGet",
     "TaskList",
     "TaskOutput",
+    "TaskStop",
     "TaskUpdate",
     "TodoWrite",
+    "WebFetch",
+    "WebSearch",
 ];
 const MAX_READ_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READ_OUTPUT_LINES: usize = 2_000;
@@ -312,10 +319,16 @@ pub(super) fn build(request: &PlaybackRequest) -> Result<ReplayPlan, ReplayError
         .iter()
         .filter_map(|event| event.get("version").and_then(Value::as_str))
         .collect();
-    if versions != BTreeSet::from(["2.1.220"]) {
+    if versions.is_empty()
+        || versions
+            .iter()
+            .any(|version| !claude_code_version_supported(version))
+    {
         return Err(ReplayError::new(
             ReplayErrorKind::UnsupportedVersion,
-            format!("Claude trajectory requires exact version 2.1.220; got {versions:?}"),
+            format!(
+                "Claude trajectory requires Claude Code {CLAUDE_CODE_VERSION_REQUIREMENT}; got {versions:?}"
+            ),
         ));
     }
     let session_ids: BTreeSet<_> = events
@@ -363,6 +376,39 @@ pub(super) fn build(request: &PlaybackRequest) -> Result<ReplayPlan, ReplayError
         .and_then(Value::as_u64)
         .ok_or_else(|| ReplayError::trajectory("Claude boundary has no terminal result"))?
         as usize;
+    let boundary_uuid = events
+        .get(boundary_result_index)
+        .and_then(|event| event.get("uuid"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReplayError::trajectory("Claude boundary event has no UUID"))?;
+    let boundary_position = active_chain_uuids
+        .iter()
+        .position(|uuid| uuid == boundary_uuid)
+        .ok_or_else(|| ReplayError::trajectory("Claude boundary is not on the active chain"))?;
+    let mut allowed_uuids: BTreeSet<&str> = active_chain_uuids[..=boundary_position]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for batch in &batches {
+        for call in &batch.tool_calls {
+            if let Some(uuid) = call.native.get("result_uuid").and_then(Value::as_str) {
+                allowed_uuids.insert(uuid);
+            }
+        }
+    }
+    if events[..=boundary_result_index].iter().any(|event| {
+        main_event(event)
+            && event
+                .get("uuid")
+                .and_then(Value::as_str)
+                .is_some_and(|uuid| allowed_uuids.contains(uuid))
+            && event.get("pvisorBoundaryPrompt").and_then(Value::as_bool) == Some(true)
+    }) {
+        return Err(ReplayError::new(
+            ReplayErrorKind::UnsupportedVersion,
+            "Claude trajectory contains a previous pvisor boundary prompt in the replay prefix; use the original trajectory or choose a boundary before the marker",
+        ));
+    }
     Ok(ReplayPlan {
         agent: request.agent,
         source_path: canonicalize(
@@ -755,6 +801,98 @@ fn main_event(event: &Value) -> bool {
         && event.get("uuid").and_then(Value::as_str).is_some()
 }
 
+fn append_claude_boundary_prompt(canonical: &str, prompt: &str) -> Result<String, ReplayError> {
+    let mut events = canonical
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).replay_context(
+                ReplayErrorKind::Internal,
+                "invalid rebuilt Claude JSONL while appending boundary prompt",
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let boundary = events.last().ok_or_else(|| {
+        ReplayError::new(
+            ReplayErrorKind::Internal,
+            "Claude canonical session is empty",
+        )
+    })?;
+    if boundary.get("type").and_then(Value::as_str) != Some("user")
+        || !boundary
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            })
+    {
+        return Err(ReplayError::new(
+            ReplayErrorKind::Internal,
+            "Claude canonical session does not end at a boundary tool_result",
+        ));
+    }
+    let boundary_uuid = required_str(boundary, "uuid", "Claude boundary event")
+        .map_err(|error| ReplayError::new(ReplayErrorKind::Internal, error.message))?;
+    let session_id = required_str(boundary, "sessionId", "Claude boundary event")
+        .map_err(|error| ReplayError::new(ReplayErrorKind::Internal, error.message))?;
+    let mut event = json!({
+        "type": "user",
+        "uuid": Uuid::new_v4().to_string(),
+        "parentUuid": boundary_uuid,
+        "message": {"role": "user", "content": prompt},
+        "sessionId": session_id,
+        "isSidechain": false,
+        "userType": "external",
+        "timestamp": boundary
+            .get("timestamp")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!("1970-01-01T00:00:00.000Z")),
+        "version": boundary
+            .get("version")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!("2.1.220")),
+        "pvisorBoundaryPrompt": true,
+    });
+    for field in ["cwd", "gitBranch"] {
+        if let Some(value) = boundary.get(field) {
+            event[field] = value.clone();
+        }
+    }
+    events.push(event);
+    let mut output = events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .replay_context(
+            ReplayErrorKind::Internal,
+            "serialize Claude boundary prompt",
+        )?
+        .join("\n");
+    output.push('\n');
+    Ok(output)
+}
+
+fn claude_session_artifacts(
+    canonical: &str,
+    mode: ReplayMode,
+    prompt: Option<&str>,
+) -> Result<(String, String), ReplayError> {
+    let native_session = if mode == ReplayMode::ReplayAndContinue {
+        if let Some(prompt) = prompt {
+            append_claude_boundary_prompt(canonical, prompt)?
+        } else {
+            canonical.to_owned()
+        }
+    } else {
+        canonical.to_owned()
+    };
+    Ok((canonical.to_owned(), native_session))
+}
+
 fn run_claude(
     plan: &ReplayPlan,
     context: &RunContext<'_>,
@@ -827,13 +965,16 @@ fn run_claude(
                 context.request.allow_stale_observations,
                 Some(&bash_log),
             )?;
+            let degradation_reason = fresh.metadata.get("degradation_reason").cloned();
             replacements.insert(call.call_id.clone(), fresh.clone());
             comparisons.push(json!({
                 "call_id": call.call_id,
                 "tool": call.name,
                 "exact": call.original_observation == fresh.content
                     && call.original_is_error == fresh.is_error
-                    && !fresh.metadata.contains_key("opaque_source_observation"),
+                    && degradation_reason.is_none(),
+                "stale": degradation_reason.is_some(),
+                "degradation_reason": degradation_reason.clone(),
                 "original_is_error": call.original_is_error,
                 "replayed_is_error": fresh.is_error,
             }));
@@ -844,6 +985,8 @@ fn run_claude(
                     ("call_id".into(), json!(call.call_id)),
                     ("return_code".into(), json!(fresh.return_code)),
                     ("is_error".into(), json!(fresh.is_error)),
+                    ("stale".into(), json!(degradation_reason.is_some())),
+                    ("degradation_reason".into(), json!(degradation_reason)),
                     ("duration_ms".into(), json!(fresh.duration_ms)),
                 ],
             )?;
@@ -852,8 +995,13 @@ fn run_claude(
         journal.append("batch_committed", [("batch".into(), json!(batch.ordinal))])?;
     }
     let canonical = rebuild_claude(plan, &replacements)?;
+    let (reconstructed_session, native_session) = claude_session_artifacts(
+        &canonical,
+        context.request.mode,
+        context.request.boundary_user_prompt(),
+    )?;
     let reconstructed = context.output_dir.join("native/reconstructed-prefix.jsonl");
-    atomic_write(&reconstructed, canonical.as_bytes())?;
+    atomic_write(&reconstructed, reconstructed_session.as_bytes())?;
     atomic_write_json(
         &context.output_dir.join("observation-comparison.json"),
         &comparisons,
@@ -908,7 +1056,7 @@ fn run_claude(
         .join("projects")
         .join(project_key)
         .join(format!("{session_id}.jsonl"));
-    atomic_write(&native_path, canonical.as_bytes())?;
+    atomic_write(&native_path, native_session.as_bytes())?;
     let canonical_messages = claude_canonical_messages(&canonical)?;
     let manifest = ResumeTransportManifest::create(
         session_id,
@@ -991,15 +1139,19 @@ fn run_claude(
         }
         return Err(process_error);
     }
-    let validated_model_requests = bridge_result?;
-    let prompt_injected =
-        context.request.boundary_user_prompt().is_some() && validated_model_requests > 0;
+    let bridge_finish = bridge_result?;
+    let validated_model_requests = bridge_finish.forwarded_requests;
+    let prompt_injected = bridge_finish.prompt_injections > 0;
     let raw_continued = String::from_utf8(read_regular_file(&native_path)?).replay_context(
         ReplayErrorKind::Continuation,
         "continued Claude session is not UTF-8",
     )?;
-    let (cleaned, continued_steps) =
-        clean_claude_continuation(plan, context.nonce, &raw_continued)?;
+    let (cleaned, continued_steps) = clean_claude_continuation(
+        plan,
+        context.nonce,
+        &raw_continued,
+        context.request.boundary_user_prompt(),
+    )?;
     let continued = context.output_dir.join("native/continued-session.jsonl");
     atomic_write(&continued, cleaned.as_bytes())?;
     journal.append(
@@ -1063,8 +1215,6 @@ fn validate_claude_tool_policy(
                 .get("run_in_background")
                 .and_then(Value::as_bool)
                 == Some(true))
-        || (call.name == "Agent"
-            && call.arguments.get("subagent_type").and_then(Value::as_str) != Some("Explore"))
     {
         return Err(unsupported());
     }
@@ -1256,7 +1406,8 @@ fn execute_claude_tool_with_policy(
             })?;
             (matches.join("\n"), false, Some(0))
         }
-        "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" | "TodoWrite" => {
+        "TaskCreate" | "TaskGet" | "TaskList" | "TaskStop" | "TaskUpdate" | "TodoWrite"
+        | "WebFetch" | "WebSearch" => {
             return replay_original_observation(call, started);
         }
         other => {
@@ -1345,15 +1496,21 @@ fn replay_original_observation(
     call: &ToolCall,
     started: Instant,
 ) -> Result<FreshObservation, ReplayError> {
+    let reason = if call.name == "Agent"
+        && call.arguments.get("subagent_type").and_then(Value::as_str) != Some("Explore")
+    {
+        "stale_agent_side_effects"
+    } else if matches!(
+        call.name.as_str(),
+        "TaskCreate" | "TaskStop" | "TaskUpdate" | "TodoWrite"
+    ) {
+        "stale_task_state"
+    } else {
+        "stale_source_observation"
+    };
     let mut metadata = BTreeMap::new();
-    metadata.insert(
-        "opaque_source_observation".into(),
-        json!("stale_source_observation"),
-    );
-    metadata.insert(
-        "degradation_reason".into(),
-        json!("stale_source_observation"),
-    );
+    metadata.insert("opaque_source_observation".into(), json!(reason));
+    metadata.insert("degradation_reason".into(), json!(reason));
     metadata.insert("source_call_id".into(), json!(call.call_id));
     Ok(FreshObservation {
         call_id: call.call_id.clone(),
@@ -1764,6 +1921,7 @@ fn clean_claude_continuation(
     plan: &ReplayPlan,
     nonce: &str,
     raw: &str,
+    boundary_prompt: Option<&str>,
 ) -> Result<(String, usize), ReplayError> {
     let events: Vec<Value> = raw
         .lines()
@@ -1794,24 +1952,66 @@ fn clean_claude_continuation(
         ));
     }
     let boundary_index = boundary_indexes[0];
-    let envelope = events
-        .get(boundary_index + 1..boundary_index + 6)
-        .ok_or_else(|| ReplayError::continuation("Claude native resume envelope is incomplete"))?;
-    let [
-        enqueue,
-        dequeue,
-        continue_event,
-        no_response_event,
-        nonce_event,
-    ] = envelope
-    else {
-        return Err(ReplayError::continuation(
-            "Claude native resume envelope is incomplete",
-        ));
-    };
     let session_id = plan.native["session_id"]
         .as_str()
         .ok_or_else(|| ReplayError::trajectory("Claude plan lost its session ID"))?;
+    let prompt_indexes: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            (index > boundary_index
+                && event.get("pvisorBoundaryPrompt").and_then(Value::as_bool) == Some(true)
+                && event.get("parentUuid").and_then(Value::as_str) == Some(&boundary_uuid))
+            .then_some(index)
+        })
+        .collect();
+    if prompt_indexes.len() > 1 {
+        return Err(ReplayError::continuation(
+            "resumed Claude session has multiple boundary prompt events",
+        ));
+    }
+    let prompt_index = prompt_indexes.first().copied();
+    let prompt_uuid = match (prompt_index, boundary_prompt) {
+        (Some(index), Some(prompt)) => {
+            let event = &events[index];
+            if event.get("type").and_then(Value::as_str) != Some("user")
+                || event.get("parentUuid").and_then(Value::as_str) != Some(&boundary_uuid)
+                || exact_claude_event_text(event) != Some(prompt)
+            {
+                return Err(ReplayError::continuation(
+                    "Claude boundary prompt event is malformed",
+                ));
+            }
+            Some(required_event_uuid(event, "boundary prompt")?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ReplayError::continuation(
+                "Claude boundary prompt event does not match the configured prompt",
+            ));
+        }
+    };
+    let envelope_parent_uuid = prompt_uuid.as_deref().unwrap_or(&boundary_uuid);
+    let enqueue_index = events
+        .iter()
+        .enumerate()
+        .skip(boundary_index + 1)
+        .find_map(|(index, event)| {
+            (event.get("type").and_then(Value::as_str) == Some("queue-operation")
+                && event.get("operation").and_then(Value::as_str) == Some("enqueue")
+                && event.get("content").and_then(Value::as_str) == Some(nonce)
+                && event.get("sessionId").and_then(Value::as_str) == Some(session_id))
+            .then_some(index)
+        })
+        .ok_or_else(|| {
+            ReplayError::continuation("Claude native queue resume envelope is incomplete")
+        })?;
+    let enqueue = events
+        .get(enqueue_index)
+        .ok_or_else(|| ReplayError::continuation("Claude native resume envelope is incomplete"))?;
+    let dequeue = events
+        .get(enqueue_index + 1)
+        .ok_or_else(|| ReplayError::continuation("Claude native resume envelope is incomplete"))?;
     if enqueue.get("type").and_then(Value::as_str) != Some("queue-operation")
         || enqueue.get("operation").and_then(Value::as_str) != Some("enqueue")
         || enqueue.get("content").and_then(Value::as_str) != Some(nonce)
@@ -1824,10 +2024,32 @@ fn clean_claude_continuation(
             "Claude native queue resume envelope is malformed",
         ));
     }
-    if continue_event.get("type").and_then(Value::as_str) != Some("user")
-        || continue_event.get("isMeta").and_then(Value::as_bool) != Some(true)
-        || exact_claude_event_text(continue_event) != Some("Continue from where you left off.")
-        || no_response_event.get("type").and_then(Value::as_str) != Some("assistant")
+    let first_message = events
+        .get(enqueue_index + 2)
+        .ok_or_else(|| ReplayError::continuation("Claude native resume envelope is incomplete"))?;
+    let (continue_event, no_response_event, nonce_event) =
+        if first_message.get("type").and_then(Value::as_str) == Some("user") {
+            let no_response_event = events.get(enqueue_index + 3).ok_or_else(|| {
+                ReplayError::continuation("Claude native resume envelope is incomplete")
+            })?;
+            let nonce_event = events.get(enqueue_index + 4).ok_or_else(|| {
+                ReplayError::continuation("Claude native resume envelope is incomplete")
+            })?;
+            (Some(first_message), no_response_event, nonce_event)
+        } else if first_message.get("type").and_then(Value::as_str) == Some("assistant") {
+            let nonce_event = events.get(enqueue_index + 3).ok_or_else(|| {
+                ReplayError::continuation("Claude native resume envelope is incomplete")
+            })?;
+            (None, first_message, nonce_event)
+        } else {
+            return Err(ReplayError::continuation(
+                "Claude native resume message envelope is malformed",
+            ));
+        };
+    if continue_event.is_some_and(|event| {
+        event.get("isMeta").and_then(Value::as_bool) != Some(true)
+            || exact_claude_event_text(event) != Some("Continue from where you left off.")
+    }) || no_response_event.get("type").and_then(Value::as_str) != Some("assistant")
         || exact_claude_event_text(no_response_event) != Some("No response requested.")
         || nonce_event.get("type").and_then(Value::as_str) != Some("user")
         || exact_claude_event_text(nonce_event) != Some(nonce)
@@ -1836,24 +2058,53 @@ fn clean_claude_continuation(
             "Claude native resume message envelope is malformed",
         ));
     }
-    let continue_uuid = required_event_uuid(continue_event, "continue")?;
     let no_response_uuid = required_event_uuid(no_response_event, "no-response")?;
     let nonce_uuid = required_event_uuid(nonce_event, "nonce")?;
-    if continue_event.get("parentUuid").and_then(Value::as_str) != Some(&boundary_uuid)
-        || no_response_event.get("parentUuid").and_then(Value::as_str) != Some(&continue_uuid)
-        || nonce_event.get("parentUuid").and_then(Value::as_str) != Some(&no_response_uuid)
-    {
-        return Err(ReplayError::continuation(
-            "Claude resume envelope is not attached directly to the boundary observation",
-        ));
+    let mut removed_parent_by_uuid = BTreeMap::new();
+    let nonce_index = if let Some(continue_event) = continue_event {
+        let continue_uuid = required_event_uuid(continue_event, "continue")?;
+        if continue_event.get("parentUuid").and_then(Value::as_str) != Some(envelope_parent_uuid)
+            || no_response_event.get("parentUuid").and_then(Value::as_str) != Some(&continue_uuid)
+            || nonce_event.get("parentUuid").and_then(Value::as_str) != Some(&no_response_uuid)
+        {
+            return Err(ReplayError::continuation(
+                "Claude resume envelope is not attached directly to the boundary observation",
+            ));
+        }
+        removed_parent_by_uuid.insert(continue_uuid.clone(), envelope_parent_uuid.to_owned());
+        removed_parent_by_uuid.insert(no_response_uuid.clone(), continue_uuid);
+        enqueue_index + 4
+    } else {
+        if no_response_event.get("parentUuid").and_then(Value::as_str) != Some(envelope_parent_uuid)
+            || nonce_event.get("parentUuid").and_then(Value::as_str) != Some(&no_response_uuid)
+        {
+            return Err(ReplayError::continuation(
+                "Claude resume envelope is not attached directly to the boundary observation",
+            ));
+        }
+        removed_parent_by_uuid.insert(no_response_uuid.clone(), envelope_parent_uuid.to_owned());
+        enqueue_index + 3
+    };
+    removed_parent_by_uuid.insert(nonce_uuid.clone(), no_response_uuid);
+    let mut remove_indexes: BTreeSet<usize> = (boundary_index + 1..=nonce_index).collect();
+    if let Some(prompt_index) = prompt_index {
+        remove_indexes.remove(&prompt_index);
     }
-
-    let mut remove_indexes: BTreeSet<usize> = (boundary_index + 1..boundary_index + 6).collect();
-    let mut removed_parent_by_uuid = BTreeMap::from([
-        (continue_uuid.clone(), boundary_uuid.clone()),
-        (no_response_uuid.clone(), continue_uuid),
-        (nonce_uuid.clone(), no_response_uuid),
-    ]);
+    for (index, event) in events
+        .iter()
+        .enumerate()
+        .take(nonce_index + 1)
+        .skip(boundary_index + 1)
+    {
+        if Some(index) == prompt_index || index >= enqueue_index {
+            continue;
+        }
+        if !valid_claude_resume_preamble(event, session_id) {
+            return Err(ReplayError::continuation(
+                "unexpected event in Claude resume preamble",
+            ));
+        }
+    }
     let last_prompt_indexes: Vec<_> = events
         .iter()
         .enumerate()
@@ -1900,9 +2151,16 @@ fn clean_claude_continuation(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let attachment_order = match attachment_type {
-            "agent_listing_delta" => 0,
-            "skill_listing" => 1,
-            "task_reminder" => 2,
+            "environment" => 0,
+            "model" => 1,
+            "agent_listing_delta" => 2,
+            "skill_listing" => 3,
+            "task_reminder" | "todo_reminder" => 4,
+            "total_tokens_reminder" => 5,
+            "session_context" => 6,
+            "date" => 7,
+            "remote_session_change" => 8,
+            "prompt_snapshot" => 9,
             _ => -1,
         };
         let event_uuid = required_event_uuid(event, "resume attachment")?;
@@ -1946,13 +2204,14 @@ fn clean_claude_continuation(
     }
     let first_real_assistant = first_real_assistant
         .ok_or_else(|| ReplayError::continuation("Claude produced no real continuation turn"))?;
+    let expected_assistant_parent = prompt_uuid.as_deref().unwrap_or(&boundary_uuid);
     if first_real_assistant
         .get("parentUuid")
         .and_then(Value::as_str)
-        != Some(boundary_uuid.as_str())
+        != Some(expected_assistant_parent)
     {
         return Err(ReplayError::continuation(
-            "first real resumed Claude assistant is not a child of the boundary observation",
+            "first real resumed Claude assistant is not a child of the boundary observation or boundary prompt",
         ));
     }
     for forbidden in [
@@ -1960,10 +2219,10 @@ fn clean_claude_continuation(
         "Continue from where you left off.",
         "No response requested.",
     ] {
-        if cleaned_events
-            .iter()
-            .any(|event| value_contains(event, forbidden))
-        {
+        if cleaned_events.iter().any(|event| {
+            event.get("pvisorBoundaryPrompt").and_then(Value::as_bool) != Some(true)
+                && value_contains(event, forbidden)
+        }) {
             return Err(ReplayError::continuation(
                 "Claude resume transport text remains after native-session cleanup",
             ));
@@ -2024,14 +2283,52 @@ fn required_event_uuid(event: &Value, context: &str) -> Result<String, ReplayErr
         .ok_or_else(|| ReplayError::continuation(format!("Claude {context} event lacks a UUID")))
 }
 
+fn valid_claude_resume_preamble(event: &Value, session_id: &str) -> bool {
+    let absent = |field: &str| event.get(field).filter(|value| !value.is_null()).is_none();
+    event.get("type").and_then(Value::as_str) == Some("atis-latch")
+        && event.get("sessionId").and_then(Value::as_str) == Some(session_id)
+        && event.get("atis").and_then(Value::as_str).is_some()
+        && absent("uuid")
+        && absent("parentUuid")
+        && absent("message")
+}
+
+fn valid_claude_reminder_entry(kind: &str, entry: &Value) -> bool {
+    // Legacy sessions stored reminder entries as plain non-empty strings;
+    // newer releases persist the TodoWrite/task objects verbatim.
+    if let Some(entry) = entry.as_str() {
+        return !entry.trim().is_empty();
+    }
+    let Some(entry) = entry.as_object() else {
+        return false;
+    };
+    let string = |field: &str| {
+        entry
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    match kind {
+        "todo_reminder" => string("content") && string("status"),
+        "task_reminder" => {
+            (string("id") || entry.get("id").is_some_and(Value::is_u64))
+                && string("subject")
+                && string("status")
+        }
+        _ => false,
+    }
+}
+
 fn valid_claude_resume_attachment(attachment: &Value) -> bool {
     match attachment.get("type").and_then(Value::as_str) {
-        Some("task_reminder") => {
-            attachment
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-                && attachment.get("itemCount").and_then(Value::as_u64) == Some(0)
+        Some(kind @ ("task_reminder" | "todo_reminder")) => {
+            let Some(content) = attachment.get("content").and_then(Value::as_array) else {
+                return false;
+            };
+            content
+                .iter()
+                .all(|entry| valid_claude_reminder_entry(kind, entry))
+                && attachment.get("itemCount").and_then(Value::as_u64) == Some(content.len() as u64)
         }
         Some("agent_listing_delta") => {
             let Some(added_lines) = attachment.get("addedLines").and_then(Value::as_array) else {
@@ -2054,14 +2351,48 @@ fn valid_claude_resume_attachment(attachment: &Value) -> bool {
                     .is_some_and(Vec::is_empty)
         }
         Some("skill_listing") => {
-            let Some(names) = attachment.get("names").and_then(Value::as_array) else {
-                return false;
-            };
+            let names = attachment.get("names").and_then(Value::as_array);
             attachment.get("isInitial").and_then(Value::as_bool) == Some(true)
                 && attachment.get("content").and_then(Value::as_str).is_some()
-                && names.iter().all(Value::is_string)
-                && attachment.get("skillCount").and_then(Value::as_u64) == Some(names.len() as u64)
+                && names.is_none_or(|names| {
+                    names.iter().all(Value::is_string)
+                        && attachment.get("skillCount").and_then(Value::as_u64)
+                            == Some(names.len() as u64)
+                })
         }
+        Some("total_tokens_reminder") => attachment
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.starts_with("<total_tokens>") && text.ends_with("</total_tokens>")
+            }),
+        Some("environment") => attachment.get("snapshot").is_some_and(Value::is_object),
+        Some("model") => {
+            attachment.get("identity").is_some_and(Value::is_object)
+                && attachment.get("text").and_then(Value::as_str).is_some()
+        }
+        Some("session_context") => attachment.get("context").is_some_and(Value::is_object),
+        Some("date") => attachment.get("date").and_then(Value::as_str).is_some(),
+        Some("remote_session_change") => {
+            attachment.get("commit").and_then(Value::as_str).is_some()
+                && attachment.get("pr").and_then(Value::as_str).is_some()
+                && attachment
+                    .get("sendUserFileHint")
+                    .and_then(Value::as_bool)
+                    .is_some()
+                && attachment
+                    .get("managedCommit")
+                    .and_then(Value::as_bool)
+                    .is_some()
+                && attachment
+                    .get("managedPr")
+                    .and_then(Value::as_bool)
+                    .is_some()
+        }
+        Some("prompt_snapshot") => attachment
+            .get("systemPrompt")
+            .and_then(Value::as_array)
+            .is_some_and(|prompt| !prompt.is_empty() && prompt.iter().all(Value::is_string)),
         _ => false,
     }
 }
@@ -2117,9 +2448,11 @@ mod tests {
 
     use super::{
         MAX_READ_OUTPUT_LINES, MAX_READ_SCAN_BYTES, READ_TRUNCATION_NOTICE,
-        claude_boundary_tool_use_ids, claude_canonical_messages, execute_claude_tool_with_policy,
+        append_claude_boundary_prompt, claude_boundary_tool_use_ids, claude_canonical_messages,
+        claude_session_artifacts, clean_claude_continuation, execute_claude_tool_with_policy,
         expected_claude_max_turn_exit, format_read_output, rebuild_claude, run_bash,
-        validate_claude_tool_policy, wildcard_match,
+        valid_claude_resume_attachment, valid_claude_resume_preamble, validate_claude_tool_policy,
+        wildcard_match,
     };
     use crate::adapter::{MAX_TOOL_OUTPUT_BYTES, RunContext, build_plan, run};
     use crate::api::{AgentKind, PlaybackRequest, ReplayErrorKind, ReplayMode};
@@ -2234,6 +2567,753 @@ mod tests {
             original_is_error: false,
             native: Value::Null,
         }
+    }
+
+    fn continuation_plan() -> ReplayPlan {
+        ReplayPlan {
+            agent: AgentKind::ClaudeCode,
+            source_path: PathBuf::from("source.jsonl"),
+            source_sha256: "sha".into(),
+            after_step: 1,
+            batches: Vec::new(),
+            prefix_model_turns: 1,
+            native: json!({
+                "events": [{
+                    "type": "user",
+                    "uuid": "boundary",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": "ok"}],
+                    },
+                    "sessionId": "native-session",
+                }],
+                "boundary_result_index": 0,
+                "session_id": "native-session",
+            }),
+            original_next_action: None,
+        }
+    }
+
+    fn attachment_event(uuid: &str, parent: &str, attachment: Value) -> Value {
+        json!({
+            "type": "attachment",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "attachment": attachment,
+            "version": "2.1.299",
+        })
+    }
+
+    #[test]
+    fn newer_resume_transport_cleans_without_continue_event() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let mut events = vec![
+            plan.native["events"][0].clone(),
+            json!({"type": "atis-latch", "atis": "", "sessionId": "native-session"}),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "boundary",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+        ];
+        let attachments = [
+            (
+                "environment",
+                json!({"type": "environment", "snapshot": {}}),
+            ),
+            (
+                "model",
+                json!({"type": "model", "identity": {}, "text": "You are powered by the model."}),
+            ),
+            (
+                "agent-listing",
+                json!({
+                    "type": "agent_listing_delta",
+                    "addedTypes": [],
+                    "addedLines": [],
+                    "removedTypes": [],
+                    "isInitial": true,
+                    "showConcurrencyNote": true,
+                }),
+            ),
+            (
+                "skill-listing",
+                json!({
+                    "type": "skill_listing",
+                    "content": "- skill",
+                    "names": [],
+                    "skillCount": 0,
+                    "isInitial": true,
+                }),
+            ),
+            (
+                "task-reminder",
+                json!({
+                    "type": "task_reminder",
+                    "content": [{
+                        "id": "1",
+                        "subject": "task one",
+                        "description": "",
+                        "status": "pending",
+                    }],
+                    "itemCount": 1,
+                }),
+            ),
+            (
+                "total-tokens",
+                json!({"type": "total_tokens_reminder", "text": "<total_tokens>10 tokens left</total_tokens>"}),
+            ),
+            (
+                "session-context",
+                json!({"type": "session_context", "context": {}}),
+            ),
+            ("date", json!({"type": "date", "date": "2026-01-01"})),
+            (
+                "remote-session-change",
+                json!({
+                    "type": "remote_session_change",
+                    "commit": "commit",
+                    "pr": "pr",
+                    "sendUserFileHint": false,
+                    "managedCommit": false,
+                    "managedPr": false,
+                }),
+            ),
+            (
+                "prompt-snapshot",
+                json!({"type": "prompt_snapshot", "systemPrompt": ["system"]}),
+            ),
+        ];
+        let mut parent = "nonce";
+        for (uuid, attachment) in attachments {
+            events.push(attachment_event(uuid, parent, attachment));
+            parent = uuid;
+        }
+        events.push(json!({
+            "type": "assistant",
+            "uuid": "real",
+            "parentUuid": parent,
+            "isSidechain": false,
+            "message": {
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "done"}],
+            },
+        }));
+        events.push(json!({
+            "type": "last-prompt",
+            "lastPrompt": nonce,
+            "leafUuid": "real",
+            "sessionId": "native-session",
+        }));
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let (cleaned, steps) = clean_claude_continuation(&plan, nonce, &raw, None).unwrap();
+        assert_eq!(steps, 1);
+        assert!(cleaned.contains("\"uuid\":\"boundary\""));
+        assert!(cleaned.contains("\"uuid\":\"real\""));
+        assert!(!cleaned.contains(nonce));
+        assert!(!cleaned.contains("No response requested."));
+    }
+
+    #[test]
+    fn legacy_attachment_shapes_clean_without_continue_event() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let events = vec![
+            plan.native["events"][0].clone(),
+            json!({"type": "atis-latch", "atis": "", "sessionId": "native-session"}),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "boundary",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+            attachment_event(
+                "skill-listing",
+                "nonce",
+                json!({
+                    "type": "skill_listing",
+                    "content": "- skill",
+                    "skillCount": 1,
+                    "isInitial": true,
+                }),
+            ),
+            attachment_event(
+                "todo-reminder",
+                "skill-listing",
+                json!({
+                    "type": "todo_reminder",
+                    "content": [{
+                        "content": "fix the bug",
+                        "status": "in_progress",
+                        "activeForm": "fixing the bug",
+                    }],
+                    "itemCount": 1,
+                }),
+            ),
+            json!({
+                "type": "assistant",
+                "uuid": "real",
+                "parentUuid": "todo-reminder",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": nonce,
+                "leafUuid": "real",
+                "sessionId": "native-session",
+            }),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let (cleaned, steps) = clean_claude_continuation(&plan, nonce, &raw, None).unwrap();
+        assert_eq!(steps, 1);
+        assert!(cleaned.contains("\"uuid\":\"boundary\""));
+        assert!(cleaned.contains("\"uuid\":\"real\""));
+        assert!(!cleaned.contains(nonce));
+        assert!(!cleaned.contains("fix the bug"));
+        assert!(!cleaned.contains("skill_listing"));
+        assert!(!cleaned.contains("- skill"));
+    }
+
+    #[test]
+    fn legacy_continue_envelope_cleans_with_string_reminders() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let events = vec![
+            plan.native["events"][0].clone(),
+            json!({"type": "atis-latch", "atis": "", "sessionId": "native-session"}),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "user",
+                "uuid": "continue",
+                "parentUuid": "boundary",
+                "isMeta": true,
+                "message": {"role": "user", "content": "Continue from where you left off."},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "continue",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+            attachment_event(
+                "todo-reminder",
+                "nonce",
+                json!({
+                    "type": "todo_reminder",
+                    "content": ["fix the bug"],
+                    "itemCount": 1,
+                }),
+            ),
+            json!({
+                "type": "assistant",
+                "uuid": "real",
+                "parentUuid": "todo-reminder",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": nonce,
+                "leafUuid": "real",
+                "sessionId": "native-session",
+            }),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let (cleaned, steps) = clean_claude_continuation(&plan, nonce, &raw, None).unwrap();
+        assert_eq!(steps, 1);
+        assert!(cleaned.contains("\"uuid\":\"boundary\""));
+        assert!(cleaned.contains("\"uuid\":\"real\""));
+        assert!(!cleaned.contains("Continue from where you left off."));
+        assert!(!cleaned.contains("fix the bug"));
+    }
+
+    #[test]
+    fn claude_session_artifacts_keep_prompt_out_of_reconstructed_prefix() {
+        let canonical = format!("{}\n", continuation_plan().native["events"][0]);
+        let (reconstructed, native) = claude_session_artifacts(
+            &canonical,
+            ReplayMode::ReplayAndContinue,
+            Some("Diagnostic hint: check the service."),
+        )
+        .unwrap();
+        assert!(!reconstructed.contains("pvisorBoundaryPrompt"));
+        assert_eq!(native.matches("pvisorBoundaryPrompt").count(), 1);
+
+        let (reconstructed, native) =
+            claude_session_artifacts(&canonical, ReplayMode::ReplayOnly, Some("ignored")).unwrap();
+        assert!(!reconstructed.contains("pvisorBoundaryPrompt"));
+        assert!(!native.contains("pvisorBoundaryPrompt"));
+    }
+
+    #[test]
+    fn boundary_prompt_is_written_to_native_session_but_not_canonical_messages() {
+        let canonical = [
+            json!({
+                "type": "user",
+                "uuid": "root",
+                "parentUuid": null,
+                "sessionId": "native-session",
+                "version": "2.1.220",
+                "message": {"role": "user", "content": "task"},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "assistant-1",
+                "parentUuid": "root",
+                "sessionId": "native-session",
+                "version": "2.1.220",
+                "message": {
+                    "id": "message-1",
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-1",
+                        "name": "Bash",
+                        "input": {},
+                    }],
+                },
+            }),
+            json!({
+                "type": "user",
+                "uuid": "boundary",
+                "parentUuid": "assistant-1",
+                "sourceToolAssistantUUID": "assistant-1",
+                "sessionId": "native-session",
+                "version": "2.1.220",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "content": "ok",
+                    }],
+                },
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let prompt = "Diagnostic hint: check the service before editing.";
+        let augmented = append_claude_boundary_prompt(&canonical, prompt).unwrap();
+        let events = augmented
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3]["pvisorBoundaryPrompt"], true);
+        assert_eq!(events[3]["parentUuid"], "boundary");
+        assert_eq!(events[3]["message"]["content"], prompt);
+
+        let base_messages = claude_canonical_messages(&canonical).unwrap();
+        assert_eq!(
+            base_messages,
+            claude_canonical_messages(&augmented).unwrap()
+        );
+        let manifest = ResumeTransportManifest::create(
+            "native-session",
+            vec!["call-1".into()],
+            base_messages,
+            "__SANDBOX_PLAYBACK_TEST_NONCE_0123456789__".into(),
+        )
+        .unwrap();
+        assert_eq!(manifest.canonical_message_count, 3);
+    }
+
+    #[test]
+    fn unknown_resume_preamble_and_attachment_are_rejected() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let events = [
+            plan.native["events"][0].clone(),
+            json!({"type": "mystery", "sessionId": "native-session"}),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "boundary",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "real",
+                "parentUuid": "nonce",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": nonce,
+                "leafUuid": "real",
+                "sessionId": "native-session",
+            }),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let error = clean_claude_continuation(&plan, nonce, &raw, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected event in Claude resume preamble")
+        );
+        assert!(!valid_claude_resume_attachment(&json!({"type": "mystery"})));
+        for kind in ["task_reminder", "todo_reminder"] {
+            assert!(valid_claude_resume_attachment(
+                &json!({"type": kind, "content": [], "itemCount": 0})
+            ));
+            assert!(
+                !valid_claude_resume_attachment(
+                    &json!({"type": kind, "content": ["legacy"], "itemCount": 0})
+                ),
+                "{kind} itemCount must match content length"
+            );
+            assert!(
+                !valid_claude_resume_attachment(
+                    &json!({"type": kind, "content": [7], "itemCount": 1})
+                ),
+                "{kind} entries must be strings or objects"
+            );
+        }
+        assert!(valid_claude_resume_attachment(&json!({
+            "type": "task_reminder",
+            "content": ["legacy string entry"],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "task_reminder",
+            "content": [""],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "todo_reminder",
+            "content": [" \n\t "],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "todo_reminder",
+            "content": [{"content": "", "status": "pending"}],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "task_reminder",
+            "content": [{"id": "1", "subject": "  ", "status": "pending"}],
+            "itemCount": 1,
+        })));
+        assert!(valid_claude_resume_attachment(&json!({
+            "type": "task_reminder",
+            "content": [{
+                "id": "1",
+                "subject": "task",
+                "description": "details",
+                "status": "in_progress",
+                "blocks": [],
+                "blockedBy": [],
+            }],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "task_reminder",
+            "content": [{"id": "1", "subject": "task"}],
+            "itemCount": 1,
+        })));
+        assert!(valid_claude_resume_attachment(&json!({
+            "type": "todo_reminder",
+            "content": [{
+                "content": "fix the bug",
+                "status": "in_progress",
+                "activeForm": "fixing the bug",
+            }],
+            "itemCount": 1,
+        })));
+        assert!(!valid_claude_resume_attachment(&json!({
+            "type": "todo_reminder",
+            "content": [{"content": "fix the bug"}],
+            "itemCount": 1,
+        })));
+        assert!(valid_claude_resume_attachment(&json!({
+            "type": "skill_listing",
+            "content": "- skill",
+            "isInitial": true,
+            "skillCount": 1,
+        })));
+        assert!(valid_claude_resume_preamble(
+            &json!({"type": "atis-latch", "sessionId": "native-session", "atis": ""}),
+            "native-session"
+        ));
+        assert!(!valid_claude_resume_preamble(
+            &json!({"type": "atis-latch", "sessionId": "other", "atis": ""}),
+            "native-session"
+        ));
+        assert!(!valid_claude_resume_preamble(
+            &json!({"type": "atis-latch", "sessionId": "native-session", "atis": "", "uuid": "x"}),
+            "native-session"
+        ));
+        assert!(valid_claude_resume_preamble(
+            &json!({
+                "type": "atis-latch",
+                "sessionId": "native-session",
+                "atis": "",
+                "uuid": null,
+                "parentUuid": null,
+                "message": null,
+            }),
+            "native-session"
+        ));
+        assert!(!valid_claude_resume_preamble(
+            &json!({"type": "atis-latch", "sessionId": "native-session", "atis": 1}),
+            "native-session"
+        ));
+    }
+
+    #[test]
+    fn unknown_resume_attachment_fails_native_cleanup() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let events = [
+            plan.native["events"][0].clone(),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "boundary",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+            attachment_event("mystery-attachment", "nonce", json!({"type": "mystery"})),
+            json!({
+                "type": "assistant",
+                "uuid": "real",
+                "parentUuid": "mystery-attachment",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": nonce,
+                "leafUuid": "real",
+                "sessionId": "native-session",
+            }),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let error = clean_claude_continuation(&plan, nonce, &raw, None).unwrap_err();
+        assert!(error.to_string().contains("unexpected attachment"));
+    }
+
+    #[test]
+    fn newer_resume_transport_preserves_native_boundary_prompt() {
+        let plan = continuation_plan();
+        let nonce = "resume-nonce";
+        let prompt = "Diagnostic hint: check the service before editing.";
+        let events = vec![
+            json!({
+                "type": "user",
+                "uuid": "old-boundary-prompt",
+                "parentUuid": null,
+                "message": {"role": "user", "content": "previous prompt"},
+                "pvisorBoundaryPrompt": true,
+            }),
+            plan.native["events"][0].clone(),
+            json!({
+                "type": "user",
+                "uuid": "boundary-prompt",
+                "parentUuid": "boundary",
+                "message": {"role": "user", "content": prompt},
+                "pvisorBoundaryPrompt": true,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": "native-session",
+                "content": nonce,
+            }),
+            json!({
+                "type": "queue-operation",
+                "operation": "dequeue",
+                "sessionId": "native-session",
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "no-response",
+                "parentUuid": "boundary-prompt",
+                "message": {"role": "assistant", "content": "No response requested."},
+            }),
+            json!({
+                "type": "user",
+                "uuid": "nonce",
+                "parentUuid": "no-response",
+                "message": {"role": "user", "content": nonce},
+            }),
+            attachment_event(
+                "skill-listing",
+                "nonce",
+                json!({
+                    "type": "skill_listing",
+                    "content": "- skill",
+                    "names": [],
+                    "skillCount": 0,
+                    "isInitial": true,
+                }),
+            ),
+            json!({
+                "type": "assistant",
+                "uuid": "real",
+                "parentUuid": "skill-listing",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                },
+            }),
+            json!({
+                "type": "last-prompt",
+                "lastPrompt": nonce,
+                "leafUuid": "real",
+                "sessionId": "native-session",
+            }),
+        ];
+        let raw = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+
+        let (cleaned, steps) = clean_claude_continuation(&plan, nonce, &raw, Some(prompt)).unwrap();
+        assert_eq!(steps, 1);
+        assert!(cleaned.contains("\"uuid\":\"boundary-prompt\""));
+        assert!(cleaned.contains(prompt));
+        assert!(!cleaned.contains(nonce));
     }
 
     #[test]
@@ -2353,9 +3433,23 @@ mod tests {
                     "subagent_type": "Explore",
                 }),
             ),
+            claude_tool_call(
+                "Agent",
+                json!({
+                    "description": "Run a subagent",
+                    "prompt": "Fix the task",
+                    "subagent_type": "general-purpose",
+                }),
+            ),
             claude_tool_call("TaskOutput", json!({"task_id": "task-1"})),
             claude_tool_call("TaskCreate", json!({"subject": "work"})),
+            claude_tool_call("TaskStop", json!({"task_id": "task-1"})),
             claude_tool_call("TodoWrite", json!({"todos": []})),
+            claude_tool_call(
+                "WebFetch",
+                json!({"url": "https://example.com", "prompt": "summarize"}),
+            ),
+            claude_tool_call("WebSearch", json!({"query": "pvisor replay"})),
         ] {
             let error = validate_claude_tool_policy(&call, false).unwrap_err();
             assert!(error.to_string().contains("--allow-stale-observations"));
@@ -2383,6 +3477,88 @@ mod tests {
         assert_eq!(
             observation.metadata.get("source_call_id"),
             Some(&json!(call.call_id))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::task_create(
+        "TaskCreate",
+        json!({"subject": "work"}),
+        "stale_task_state"
+    )]
+    #[case::task_stop(
+        "TaskStop",
+        json!({"task_id": "task-1"}),
+        "stale_task_state"
+    )]
+    #[case::task_update(
+        "TaskUpdate",
+        json!({"task_id": "task-1"}),
+        "stale_task_state"
+    )]
+    #[case::todo_write(
+        "TodoWrite",
+        json!({"todos": []}),
+        "stale_task_state"
+    )]
+    #[case::web_fetch(
+        "WebFetch",
+        json!({"url": "https://example.com", "prompt": "summarize"}),
+        "stale_source_observation"
+    )]
+    #[case::web_search(
+        "WebSearch",
+        json!({"query": "pvisor replay"}),
+        "stale_source_observation"
+    )]
+    fn stale_network_and_task_tools_reuse_source_observation(
+        #[case] name: &str,
+        #[case] arguments: Value,
+        #[case] reason: &str,
+    ) {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut call = claude_tool_call(name, arguments);
+        call.original_observation = json!("source observation");
+
+        validate_claude_tool_policy(&call, true).unwrap();
+        let observation =
+            execute_claude_tool_with_policy(&call, workspace.path(), true, None).unwrap();
+
+        assert_eq!(observation.content, call.original_observation);
+        assert!(!observation.is_error);
+        assert_eq!(observation.return_code, Some(0));
+        assert_eq!(
+            observation.metadata.get("degradation_reason"),
+            Some(&json!(reason))
+        );
+        assert_eq!(
+            observation.metadata.get("source_call_id"),
+            Some(&json!(call.call_id))
+        );
+    }
+
+    #[test]
+    fn non_explore_agent_requires_stale_opt_in() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut call = claude_tool_call(
+            "Agent",
+            json!({
+                "description": "Inspect code",
+                "prompt": "Find files",
+                "subagent_type": "general-purpose",
+            }),
+        );
+        let error = validate_claude_tool_policy(&call, false).unwrap_err();
+        assert!(error.to_string().contains("--allow-stale-observations"));
+
+        call.original_observation = json!("subagent result");
+        validate_claude_tool_policy(&call, true).unwrap();
+        let observation =
+            execute_claude_tool_with_policy(&call, workspace.path(), true, None).unwrap();
+        assert_eq!(observation.content, call.original_observation);
+        assert_eq!(
+            observation.metadata.get("degradation_reason"),
+            Some(&json!("stale_agent_side_effects"))
         );
     }
 

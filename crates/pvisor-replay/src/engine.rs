@@ -15,7 +15,9 @@ use crate::comparison::write_next_action;
 use crate::error::ResultExt;
 use crate::io::{atomic_write_json, canonicalize, sha256};
 use crate::journal::Journal;
-use crate::model::{ReplayOutcome, ReplayPlan};
+use crate::model::{
+    CLAUDE_CODE_VERSION_REQUIREMENT, ReplayOutcome, ReplayPlan, claude_code_version_supported,
+};
 
 fn execute_with_run_id(
     mut request: PlaybackRequest,
@@ -35,17 +37,28 @@ fn execute_with_run_id(
     let plan = build_plan(&request)?;
     validate_step_budget(request.mode, request.max_steps, plan.prefix_model_turns)?;
     let launch = resolve_launch_spec(&request)?;
-    if let Some(launch) = &launch
-        && launch.version != plan.agent.supported_version()
-    {
-        return Err(ReplayError::new(
-            ReplayErrorKind::UnsupportedVersion,
-            format!(
-                "trajectory version {:?} does not match agent version {:?}",
-                plan.agent.supported_version(),
-                launch.version
-            ),
-        ));
+    if let Some(launch) = &launch {
+        let version_matches = if plan.agent == AgentKind::ClaudeCode {
+            claude_code_version_supported(&launch.version)
+        } else {
+            launch.version == plan.agent.supported_version()
+        };
+        if !version_matches {
+            let requirement = if plan.agent == AgentKind::ClaudeCode {
+                CLAUDE_CODE_VERSION_REQUIREMENT.to_owned()
+            } else {
+                plan.agent.supported_version().to_owned()
+            };
+            return Err(ReplayError::new(
+                ReplayErrorKind::UnsupportedVersion,
+                format!(
+                    "runtime version {:?} is not supported for agent {}; supported versions: {}",
+                    launch.version,
+                    plan.agent.as_str(),
+                    requirement
+                ),
+            ));
+        }
     }
 
     let mut journal = Journal::open(&state_dir)?;

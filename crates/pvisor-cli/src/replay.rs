@@ -93,7 +93,7 @@ struct ReplayArgs {
     #[arg(long)]
     disable_thinking: bool,
 
-    /// Append one user message after the replayed boundary observation for the first live model request.
+    /// Append one user message after the replayed boundary observation and keep it in each live model request.
     #[arg(long, value_name = "TEXT")]
     boundary_user_prompt: Option<String>,
 

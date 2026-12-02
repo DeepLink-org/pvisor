@@ -47,7 +47,12 @@ through `api`; existing lifecycle and recovery tests use the same entry point.
 Outcome prompt metadata accepts a JSON object map, so scalar metadata cannot
 reach its insertion path. Adapter-specific fields remain intact; prompt facts
 retain their hash, Unicode character count, injection count and mode-specific
-reason without copying prompt text into the diagnostic record.
+reason without copying prompt text into the diagnostic record. Claude writes
+the boundary prompt into the native session used for resume and its bridge
+re-inserts the prompt after the boundary observation in every model request so
+the continuation history stays continuous. The result records one logical
+injection; `reconstructed-prefix.jsonl` stays boundary-only and
+`continued-session.jsonl` contains the prompt event.
 
 SDK observations are selected from the runner's configured path: Mini and Pi
 read separate observation files, while SWE reads its trajectory. Runner step
@@ -88,6 +93,24 @@ remain trajectory errors. `tests/claude_preparation.rs` checks exact prefixes,
 streamed/multi-call batches, result errors and source/router identity separation
 through the public API. Invalid source cases publish no run state and can be
 explicitly repaired when no prior state exists. No CLI or model is launched.
+
+Claude continuation accepts the compatible `2.1.119`, `2.1.154` or newer `2.1.x` resume transport.
+Resume cleanup accepts the 2.1.119 `skill_listing` shape (without `names`) and object
+`todo_reminder`/`task_reminder` attachments as well as the newer 2.1.267/2.1.299 attachment set.
+Older builds use a different wake-up envelope and
+are rejected during parsing or before launch;
+the result records the detected executable version.
+
+Under `--allow-stale-observations`, Claude task, web and Explore-agent calls
+reuse the recorded observation without execution; `WebFetch`, `WebSearch` and
+`TaskStop` follow the same stale path as the existing task tools. Reused
+observations are recorded as `stale` in `observation-comparison.json` and
+`replay-events.jsonl`, and make the result degraded. `TaskCreate`/`TaskStop`/
+`TaskUpdate`/`TodoWrite` use `stale_task_state`; non-Explore `Agent` calls require the stale flag and use
+`degradation_reason: stale_agent_side_effects` because their side effects are
+not reproduced; background `Bash` and unknown tools remain rejected. Private regressions cover the stale execution path;
+`tests/claude_preparation.rs` checks that the stale tools prepare without
+executing or touching the workspace.
 
 ## Pi trajectory preparation
 

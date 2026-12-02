@@ -738,7 +738,19 @@ OpenHands、mini-swe-agent、Pi agent、OpenCode、Codex 和 SWE-agent 使用环
 SandboxReplay 拥有的临时 bridge，因为它的原生 resume 传输会插入 wake-up
 消息。该 bridge 在转发模型请求前校验并去掉那份精确的 Resume Transport
 envelope。它不启用 pVisor Gateway、不捕获模型流量、也不持久化 bridge
-审计。
+审计。续跑要求 Claude Code `2.1.119`、`2.1.154` 或更新的 `2.1.x`；更旧的构建、
+其他版本线，或者不发送预期 resume nonce envelope 的构建，会在第一次上游请求前
+fail-closed。仓库测试覆盖 legacy attachment 集合（无 names 的 skill_listing、
+字符串和对象形式的 todo/task reminder），以及带 continue event 和不带
+continue event 的两种 native resume envelope；版本门禁覆盖 2.1.119、2.1.154、
+2.1.201、2.1.220 和 2.1.299。
+另外用真实二进制抽查了 2.1.170、2.1.190、2.1.198、2.1.210 和 2.1.267。其他 2.1.x 构建会被接受，但如果
+引入未知 envelope 事件或 attachment，仍可能在 prefix 工具已经执行后的
+continuation-session 清理阶段 fail-closed。Claude 在 bridge 看到请求之前会把
+已接受的 native attachment 转成 `<system-reminder>` 文本；pVisor 在 native
+cleanup 阶段移除结构化 attachment 事件。nonce 消息中除 nonce 外只允许
+`<system-reminder>` 文本；如果某个构建把 attachment 合并成裸文本或非 text
+块，会在第一次上游请求前 fail-closed。
 
 OpenCode 要求精确的 `1.17.7` runtime，轨迹格式为
 `opencode run --format=json` 的事件 JSONL；Codex 要求精确的 `0.149.0` runtime，
@@ -776,21 +788,40 @@ Replay 有三种模式。默认回放前缀并继续；`--replay-only` 执行前
 `--max-steps` 是包含已回放动作的总动作预算：`--after-step 30 --max-steps 50`
 最多留下 20 个续跑动作；replay-only 的预算必须覆盖前缀，续跑模式还必须
 至少留下一个实时动作。
-`--allow-stale-observations` 是显式的仅 Claude 逃生口，会把 v3 结果标为
-`degraded`。
+`--allow-stale-observations` 是显式的仅 Claude 逃生口。记录的前缀可以包含
+`Agent`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskOutput`、`TaskStop`、
+`TaskUpdate`、`TodoWrite`、`WebFetch` 和 `WebSearch`。这些调用不执行，直接复用
+原始 observation；每条复用的 observation 在 `observation-comparison.json` 和
+`replay-events.jsonl` 中记录为 `stale`，v3 结果变为 `degraded`。只读或不产生
+副作用的操作用 `stale_source_observation`；任务/todo 状态修改
+（`TaskCreate`、`TaskStop`、`TaskUpdate`、`TodoWrite`）用 `stale_task_state`；
+非 Explore 的 `Agent` 用 `stale_agent_side_effects`，表示子 Agent 的副作用
+没有被重放。fresh 工具
+（`Bash`、`Edit`、`Glob`、`Grep`、`MultiEdit`、`Read`、`Write`）会重新执行。
+其他工具名和带 `run_in_background` 的 `Bash` 仍在执行前被拒绝。`prepare_only`
+接受 stale 集合但不执行任何工具。
 
-`--boundary-user-prompt TEXT` 在最后一条新鲜 observation 之后、第一次 live
-模型推理之前追加一条用户消息。TOML 写法是 `replay.boundary_user_prompt`。
-prepare-only 和 replay-only 模式下它不参与推理；省略该选项则保持未修改的
-replay 边界。结构化结果和 replay journal 只存储注入状态、长度和 digest；
-Agent 原生的 prepared 或 continued 轨迹可以包含这条用户消息。配置提示词后
+`--boundary-user-prompt TEXT` 在 boundary observation 之后、live 模型推理之前
+追加一条用户消息。TOML 写法是 `replay.boundary_user_prompt`。pVisor 会把提示
+作为 boundary user event 写入供 Claude resume 使用的 native session；bridge 在
+每次模型请求中重新把它插到 boundary observation 之后，使续跑保持连续的模型历史。
+结构化结果仍只记录一次逻辑注入；`native/reconstructed-prefix.jsonl` 保持
+boundary-only，而 `native/continued-session.jsonl` 会包含这条 prompt event。
+replay prefix（active chain）中出现 boundary prompt marker 时，任何模式（包括
+prepare-only 和 replay-only）都不能再次把它作为新的 source prefix 使用；请使用
+原始轨迹，或选择 marker 之前的 boundary。省略该选项则保持未修改的 replay
+边界。结构化结果和 replay journal 只存储注入状态、长度和 digest；Agent 原生的
+prepared 或 continued 轨迹可以包含这条用户消息。配置提示词后
 `next-action-comparison.json` 的输入条件为 `boundary_user_prompt_appended`，
 此时文本相似度与工具一致性仅供观察，不能解释为相同输入下的回放一致性。
 
 结果 schema 是 `sandbox-playback.result/v3`：`phase` 为 `prepared`、
 `replayed` 或 `continued`；`quality` 为 `verified` 或 `degraded`；
 `agent_status` 区分 `not_started`、`completed`、`max_steps` 与 `failed`，
-另带 state/output 位置、artifacts 和可选结构化失败。失败结果保留已经生成的
+另带 state/output 位置、artifacts 和可选结构化失败。Claude 解析出 runtime 时，
+`agent.version` 报告实际检测到的可执行版本；prepare-only 记录 profile 版本。
+native format 为 `claude-code/native-jsonl-2.1.220`，profile 标识为
+`claude-code/2.1.220/native-resume-v1`。失败结果保留已经生成的
 日志和原生轨迹；即使 OpenHands 进程返回 0，只要控制器报告 fatal 状态，
 结果仍为失败。
 非 Claude 调用方使用 `prepare_only = true` 构造前缀，不执行 replay。

@@ -23,9 +23,11 @@
 
 Claude Code 使用原生 JSONL/UUID session。SandboxReplay 解析活动 parent UUID 链，重放前 N 个完整工具批次，将新 observation 写入重建 session，然后通过 `claude --resume` 启动续跑。
 
-Claude Code 的 resume transport 会在模型请求前插入临时消息，因此 SandboxReplay 启动一个仅供本次续跑使用的本地协议桥。该桥验证并删除准确匹配的临时 envelope，使第一次模型请求仍结束在 `O′N`。它不启用 pVisor Gateway，也不捕获或持久化模型流量。
+Claude Code 的 resume transport 会在模型请求前插入临时消息，因此 SandboxReplay 启动一个仅供本次续跑使用的本地协议桥。该桥验证并删除准确匹配的临时 envelope，使第一次模型请求的 prefix 仍结束在 `O′N`；配置 boundary prompt 时，提示会追加在其后。它不启用 pVisor Gateway，也不捕获或持久化模型流量。配置 boundary prompt 时，pVisor 会把它写入供 `claude --resume` 使用的 native session（不是 `native/reconstructed-prefix.jsonl`），bridge 再在每次模型请求中把它重新插到 `O′N` 之后，使模型历史保持连续；continued native session 会包含这条 prompt event，结构化结果仍只记录一次逻辑注入。续跑接受兼容的 Claude Code `2.1.119`、`2.1.154` 或更新 `2.1.x` resume transport；其他构建或版本线在启动前 fail-closed。
 
 异步子 Agent 的 `Agent` 与 `TaskOutput` 被视为 Claude Code 原生工具。恢复边界必须选在能够由原生 session 无歧义重建的位置。
+
+启用 `--allow-stale-observations` 时，记录中的 `Agent`、任务工具以及 `WebFetch`/`WebSearch` 不重新执行，直接复用原 observation；shell 和文件工具仍重新执行，复用 observation 与结果均标记为降级。stale `Agent` 需要该旗标；非 Explore 的 `Agent` 标记为 `stale_agent_side_effects`，表示子 Agent 的副作用没有被重放。后台 `Bash` 和未知工具仍不支持。
 
 ### OpenHands
 

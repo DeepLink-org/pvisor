@@ -11,6 +11,7 @@ use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
 use crate::api::{ReplayError, ReplayErrorKind};
 use crate::error::ResultExt;
 use crate::io::{canonicalize, read_regular_file};
+use crate::model::{CLAUDE_CODE_VERSION_REQUIREMENT, claude_code_version_supported};
 
 #[derive(Debug, Clone)]
 pub(crate) struct LaunchSpec {
@@ -59,13 +60,22 @@ pub(crate) fn resolve_launch_spec(
                     ),
                 ));
             }
-            if manifest.version != request.agent.supported_version() {
+            let declared_supported = if request.agent == AgentKind::ClaudeCode {
+                claude_code_version_supported(&manifest.version)
+            } else {
+                manifest.version == request.agent.supported_version()
+            };
+            if !declared_supported {
+                let requirement = if request.agent == AgentKind::ClaudeCode {
+                    CLAUDE_CODE_VERSION_REQUIREMENT.to_owned()
+                } else {
+                    request.agent.supported_version().to_owned()
+                };
                 return Err(ReplayError::new(
                     ReplayErrorKind::UnsupportedVersion,
                     format!(
                         "agent runtime declares {:?}; profile requires {}",
-                        manifest.version,
-                        request.agent.supported_version()
+                        manifest.version, requirement
                     ),
                 ));
             }
@@ -217,22 +227,57 @@ fn probe_version(agent: AgentKind, entrypoint: &Path) -> Result<String, ReplayEr
     } else {
         &output.stdout_tail
     });
-    let detected = parse_version(agent, &rendered);
-    let status_is_acceptable =
-        output.status.success() || (agent == AgentKind::MiniSweAgent && detected == Some(expected));
-    if !status_is_acceptable || detected != Some(expected) {
+    let detected = if agent == AgentKind::ClaudeCode {
+        parse_claude_version(&rendered)
+    } else {
+        parse_version(agent, &rendered).map(str::to_owned)
+    };
+    let requirement = if agent == AgentKind::ClaudeCode {
+        CLAUDE_CODE_VERSION_REQUIREMENT.to_owned()
+    } else {
+        expected.to_owned()
+    };
+    let Some(detected) = detected else {
         return Err(ReplayError::new(
             ReplayErrorKind::UnsupportedVersion,
             format!(
                 "{} profile requires {}, got {:?} from {}",
                 agent.as_str(),
-                expected,
+                requirement,
+                rendered.trim(),
+                entrypoint.display()
+            ),
+        ));
+    };
+    let accepted = if agent == AgentKind::ClaudeCode {
+        claude_code_version_supported(&detected)
+    } else {
+        detected == expected
+    };
+    let status_is_acceptable =
+        output.status.success() || (agent == AgentKind::MiniSweAgent && accepted);
+    if !status_is_acceptable || !accepted {
+        return Err(ReplayError::new(
+            ReplayErrorKind::UnsupportedVersion,
+            format!(
+                "{} profile requires {}, got {:?} from {}",
+                agent.as_str(),
+                requirement,
                 rendered.trim(),
                 entrypoint.display()
             ),
         ));
     }
-    Ok(expected.to_owned())
+    Ok(detected)
+}
+
+fn parse_claude_version(rendered: &str) -> Option<String> {
+    let mut lines = rendered.trim().lines();
+    let first = lines.next()?.trim();
+    if lines.next().is_some() {
+        return None;
+    }
+    Some(first.split_whitespace().next()?.to_owned())
 }
 
 fn parse_version(agent: AgentKind, rendered: &str) -> Option<&'static str> {
@@ -457,9 +502,11 @@ mod tests {
     use std::{fs, process::Command};
 
     use super::{
-        configure_mini_python_environment, mini_python_runtime, parse_version, resolve_launch_spec,
+        configure_mini_python_environment, mini_python_runtime, parse_claude_version,
+        parse_version, probe_version, resolve_launch_spec,
     };
     use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
+    use crate::model::claude_code_version_supported;
 
     #[test]
     fn mini_version_probe_accepts_exact_banner_before_config_noise() {
@@ -523,6 +570,134 @@ Loading global config from '/root/.config/mini-swe-agent/.env'";
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn claude_version_banner_accepts_compatible_transport_versions() {
+        assert_eq!(
+            parse_claude_version("2.1.201 (Claude Code)").as_deref(),
+            Some("2.1.201")
+        );
+        assert_eq!(
+            parse_claude_version("2.1.220 (Claude Code)").as_deref(),
+            Some("2.1.220")
+        );
+        assert_eq!(
+            parse_claude_version("2.1.71 (Claude Code)").as_deref(),
+            Some("2.1.71")
+        );
+        assert_eq!(parse_claude_version("2.1.220\nextra"), None);
+        assert!(claude_code_version_supported("2.1.119"));
+        assert!(claude_code_version_supported("2.1.154"));
+        assert!(claude_code_version_supported("2.1.220"));
+        assert!(claude_code_version_supported("2.1.299"));
+        assert!(!claude_code_version_supported("2.1.120"));
+        assert!(!claude_code_version_supported("2.1.153"));
+        assert!(!claude_code_version_supported("2.2.0"));
+        assert!(!claude_code_version_supported("2.1"));
+        assert!(!claude_code_version_supported("2.1.154.1"));
+        assert!(!claude_code_version_supported("v2.1.154"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_runtime_manifest_accepts_only_supported_versions() {
+        let root = tempfile::tempdir().unwrap();
+        for (version, accepted) in [
+            ("2.1.119", true),
+            ("2.1.154", true),
+            ("2.1.220", true),
+            ("2.1.299", true),
+            ("2.1.153", false),
+            ("2.2.0", false),
+        ] {
+            let runtime = root.path().join(version.replace('.', "_"));
+            fs::create_dir(&runtime).unwrap();
+            let entrypoint = runtime.join("claude");
+            fs::write(
+                &entrypoint,
+                format!("#!/bin/sh\nprintf '{version} (Claude Code)\\n'\n"),
+            )
+            .unwrap();
+            let mut permissions = fs::metadata(&entrypoint).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&entrypoint, permissions).unwrap();
+            fs::write(
+                runtime.join("sandbox-playback-agent.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": "sandbox-playback.agent-runtime/v1",
+                    "agent": "claude-code",
+                    "version": version,
+                    "entrypoint": "claude",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let request = PlaybackRequest {
+                agent: AgentKind::ClaudeCode,
+                trajectory: root.path().join("trajectory.jsonl"),
+                after_step: 1,
+                workspace: root.path().join("workspace"),
+                state_dir: root.path().join("state"),
+                output_dir: root.path().join("output"),
+                agent_entrypoint: None,
+                agent_runtime: Some(runtime),
+                disallowed_tools: Vec::new(),
+                trajectory_assets: None,
+                session_id: None,
+                max_steps: None,
+                mode: ReplayMode::ReplayOnly,
+                allow_stale_observations: false,
+                run_id: None,
+                disable_thinking: false,
+                boundary_user_prompt: None,
+            };
+            let result = resolve_launch_spec(&request);
+            assert_eq!(result.is_ok(), accepted, "{version}: {result:?}");
+            if accepted {
+                assert_eq!(result.unwrap().unwrap().version, version);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, crate::api::ReplayErrorKind::UnsupportedVersion);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("2.1.119 or 2.1.154 or newer 2.1.x"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_probe_rejects_old_resume_transport_versions() {
+        let root = tempfile::tempdir().unwrap();
+        for (banner, accepted) in [
+            ("2.1.119 (Claude Code)", true),
+            ("2.1.154 (Claude Code)", true),
+            ("2.1.201 (Claude Code)", true),
+            ("2.1.220 (Claude Code)", true),
+            ("2.1.299 (Claude Code)", true),
+            ("2.1.120 (Claude Code)", false),
+            ("2.1.153 (Claude Code)", false),
+            ("2.2.0 (Claude Code)", false),
+            ("2.1.71 (Claude Code)", false),
+        ] {
+            let entrypoint = root.path().join("claude");
+            fs::write(&entrypoint, format!("#!/bin/sh\nprintf '{banner}\\n'\n")).unwrap();
+            let mut permissions = fs::metadata(&entrypoint).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&entrypoint, permissions).unwrap();
+            let result = probe_version(AgentKind::ClaudeCode, &entrypoint);
+            assert_eq!(result.is_ok(), accepted, "{banner}: {result:?}");
+            if accepted {
+                assert_eq!(
+                    result.unwrap(),
+                    banner.split_whitespace().next().unwrap().to_owned()
+                );
+            }
+        }
+    }
 
     #[test]
     fn version_probes_require_exact_banners() {
