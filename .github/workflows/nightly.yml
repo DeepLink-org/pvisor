@@ -44,6 +44,90 @@ jobs:
       artifact_prefix: nightly
       local_version: ${{ needs.meta.outputs.local_version }}
 
+  trajectory-replay:
+    name: Terminal-Bench tool-call replay / Linux KVM / shard ${{ matrix.shard }}
+    needs: [meta, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: nightly-native
+          path: ${{ runner.temp }}/trajectory-dist
+      - name: Prepare rootless pVisor and KVM
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        shell: bash
+        run: |
+          archive="pvisor-$VERSION-linux-x86_64.tar.gz"
+          cd "$RUNNER_TEMP/trajectory-dist"
+          grep -F "  $archive" SHA256SUMS | sha256sum --check
+          mkdir "$RUNNER_TEMP/trajectory-runtime"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trajectory-runtime"
+          test -x "$RUNNER_TEMP/trajectory-runtime/bin/pvisor"
+          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --mount --net /bin/true
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+      - name: Replay every trajectory in the shard
+        env:
+          PVISOR_BIN: ${{ runner.temp }}/trajectory-runtime/bin/pvisor
+          PVISOR_GUEST_KERNEL: linux
+          WORK_ROOT: ${{ runner.temp }}/trajectory-replay
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          mkdir -p "$WORK_ROOT"
+          python3 examples/pvisor/09-trajectory-replay/corpus.py --shard "$SHARD" 2>&1 | tee "$WORK_ROOT/runner.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: terminal-bench-trajectory-replay-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/trajectory-replay/**/*.log
+            ${{ runner.temp }}/trajectory-replay/**/summary.json
+            ${{ runner.temp }}/trajectory-replay/**/replay.json
+            ${{ runner.temp }}/trajectory-replay/**/bundle.json
+          if-no-files-found: warn
+
+  report-trajectory-failure:
+    name: Report nightly trajectory regression
+    needs: trajectory-replay
+    if: ${{ !cancelled() && needs.trajectory-replay.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the regression issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          title="Nightly Terminal-Bench trajectory replay failed"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          body=$(printf 'Terminal-Bench trajectory replay failed on `%s`.\n\n[Workflow run and shard artifacts](%s)' "$GITHUB_SHA" "$run_url")
+          issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" |
+            jq -s -r --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first | .number // empty')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+
   publish:
     name: Publish nightly release
     needs: [meta, verify]

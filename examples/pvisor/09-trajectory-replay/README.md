@@ -28,7 +28,7 @@ unchanged host inputs, and the unmodified upstream `test_regex_matches_dates`
 passing against the generated `/app/regex.txt`. The test function runs directly
 under guest Python instead of downloading the upstream pytest/reporting wrapper.
 `replay.json` contains the live pane captures and reward; `bundle.json` and
-`vm.log` contain VM evidence. The required Linux/KVM CI uses the same trial runner.
+`vm.log` contain VM evidence. The nightly Linux/KVM regression uses the same trial runner.
 
 ## Complete 100-trial corpus
 
@@ -39,9 +39,14 @@ PVISOR_BIN="$PWD/target/debug/pvisor" python3 examples/pvisor/09-trajectory-repl
 ```
 
 `cohort.txt` pins the 100 sampled trajectories (25 tasks, four trials each) from
-the same board submission and the matching Linux/amd64 image digests. The CI
-gate runs all four SHA-256(trial ID) modulo 4 shards (29, 22, 24 and 25 trials);
-within each shard, trials run sequentially in fresh offline VMs. `--pilot`
+the same board submission and the matching Linux/amd64 image digests. The
+[nightly workflow](../../../.github/workflows/nightly.yml) runs all four
+SHA-256(trial ID) modulo 4 shards (29, 22, 24 and 25 trials) daily at 03:00 UTC
+and on manual dispatch from `main`. Replay does not gate PR CI or nightly publishing.
+If any shard fails, the workflow opens an issue with a link to the run and
+artifacts, or comments on the existing open issue.
+
+Within each shard, trials run sequentially in fresh offline VMs. `--pilot`
 selects three short trials, and `--trial TRIAL_ID` reruns an individual failure.
 The gate checks ordered call IDs, dispatch outcomes, VM exit and unchanged host
 inputs. It does not require a successful original solve or compare all terminal
