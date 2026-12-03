@@ -73,11 +73,16 @@ flock -w 1800 9
 if ! docker image inspect "$builder_image" >/dev/null 2>&1; then builder_image_existed=false; fi
 docker buildx create --driver docker-container --driver-opt "image=$builder_image" --name "$builder"
 builder_created=true
-timeout 15m docker buildx build --builder "$builder" --platform linux/amd64 --progress plain \
+if ! timeout 15m docker buildx build --builder "$builder" --platform linux/amd64 --progress plain \
     --output type=tar,dest=- - 2>"$record/build.log" <<EOF | tar --extract --no-same-owner -C "$rootfs"
 FROM $image
 RUN if ! command -v tmux || ! command -v python3; then apt-get update && apt-get install -y --no-install-recommends tmux \$(command -v python3 >/dev/null || echo python3) && rm -rf /var/lib/apt/lists/*; fi
 EOF
+then
+    echo "$trial: could not prepare rootfs from $image; see $record/build.log" >&2
+    grep -Ei -m 5 'ERROR:|Too Many Requests' "$record/build.log" >&2 || true
+    exit 1
+fi
 release_builder
 exec 9>&-
 

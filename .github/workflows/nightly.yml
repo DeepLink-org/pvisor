@@ -82,6 +82,20 @@ jobs:
           unshare --user --map-root-user --mount --net /bin/true
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+      - name: Authenticate image pulls when Docker Hub credentials are configured
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" && -z "$DOCKERHUB_TOKEN" ]]; then
+            exit 0
+          fi
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "Set both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN for authenticated pulls." >&2
+            exit 1
+          fi
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
       - name: Replay every trajectory in the shard
         env:
           PVISOR_BIN: ${{ runner.temp }}/trajectory-runtime/bin/pvisor

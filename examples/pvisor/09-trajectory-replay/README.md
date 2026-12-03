@@ -67,3 +67,7 @@ that builder, its cache, and any newly pulled builder image before starting the
 VM, then discards the rootfs and VM stage after collection. It never prunes
 shared Docker resources. Call records, VM and build logs, and a summary of
 per-trial results remain under `WORK_ROOT` (default `.work/`).
+
+Nightly uses anonymous Docker Hub pulls by default. To use authenticated pulls,
+configure the repository variable `DOCKERHUB_USERNAME` and the repository secret
+`DOCKERHUB_TOKEN` with a read-only Docker Hub access token.
