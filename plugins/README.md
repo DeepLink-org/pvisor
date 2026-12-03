@@ -48,7 +48,7 @@ python -m pip install pvisor-sandbox
 pvisor --version
 ```
 
-Follow the [installation guide](https://deeplink-org.github.io/pvisor/start/installation/)
+Follow the [installation guide](https://deeplinknext.github.io/pVisor/start/installation/)
 for platform prerequisites. Launch your Agent host with `pvisor` on its PATH.
 Desktop apps may not inherit your terminal PATH; set `PVISOR_PLUGIN_BINARY` in
 the host environment to the absolute installed CLI path if needed. The plugin

@@ -39,8 +39,8 @@ external change; evidence that misreports installed controls.
 Out of scope: limits that the documentation already states, such as
 cooperative host proxies being bypassable, kernel vulnerabilities, side
 channels, and misuse of credentials that were explicitly granted. See
-[security overview](https://deeplink-org.github.io/pvisor/zh/security/) and
-[known limitations](https://deeplink-org.github.io/pvisor/zh/security/known-limitations/).
+[security overview](https://deeplinknext.github.io/pVisor/zh/security/) and
+[known limitations](https://deeplinknext.github.io/pVisor/zh/security/known-limitations/).
 
 ## Supported versions
 
@@ -54,4 +54,4 @@ Security fixes target the latest release and `main`.
 [私密漏洞报告](https://github.com/DeepLink-org/pvisor/security/advisories/new)提交，
 附上版本、平台、执行器、复现步骤，以及你预期的边界和实际越过的地方。我们的目标是
 3 个工作日内确认收到，10 个工作日内给出初步评估。范围与流程见
-[漏洞披露政策](https://deeplink-org.github.io/pvisor/zh/security/disclosure/)。
+[漏洞披露政策](https://deeplinknext.github.io/pVisor/zh/security/disclosure/)。

@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://deeplink-org.github.io/pvisor/sitemap.xml
+Sitemap: https://deeplinknext.github.io/pVisor/sitemap.xml

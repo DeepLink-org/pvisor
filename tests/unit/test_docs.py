@@ -316,7 +316,7 @@ class DocsTests(unittest.TestCase):
             "zensical.zh.toml",
             "zensical.en.toml",
         }
-        published_root = "https://deeplink-org.github.io/pvisor/"
+        published_root = "https://deeplinknext.github.io/pVisor/"
         expected_sections = {
             "zh": [
                 "首页",

@@ -69,7 +69,7 @@ def homebrew_formula(version: str, repository: str, archives: dict[str, Path]) -
     return f'''# Generated from the verified release wheels; do not edit checksums by hand.
 class Pvisor < Formula
   desc "Sandbox for coding agents with staged, reviewable file changes"
-  homepage "https://deeplink-org.github.io/pvisor/"
+  homepage "https://deeplinknext.github.io/pVisor/"
   version "{version}"
   license "Apache-2.0"
 

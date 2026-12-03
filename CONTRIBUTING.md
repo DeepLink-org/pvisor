@@ -1,7 +1,7 @@
 # Contributing to PolicyVisor
 
 Thanks for helping. This page is the short version; the full guide is
-[community/contributing](https://deeplink-org.github.io/pvisor/community/contributing/).
+[community/contributing](https://deeplinknext.github.io/pVisor/community/contributing/).
 
 ## Before you start
 
@@ -47,7 +47,7 @@ mise run lint             # clippy and ruff
 mise run docs-build       # build and check the documentation site
 ```
 
-See [development](https://deeplink-org.github.io/pvisor/community/development/)
+See [development](https://deeplinknext.github.io/pVisor/community/development/)
 for platform setup (FUSE/macFUSE, KVM/HVF, OCI runtimes).
 
 ### Local tool overrides
@@ -99,7 +99,7 @@ Run `mise run cases -- --suite stage` for the STAGE specifications and
 `mise run test-spec-fixtures` for native parsing, preservation and resource
 contracts. Scrut has no digest-review mechanism; pending an explicit maintainer
 decision, `--require-reviewed` fails closed and historical approval records stay
-unchanged. Details: [testing](https://deeplink-org.github.io/pvisor/community/testing/).
+unchanged. Details: [testing](https://deeplinknext.github.io/pVisor/community/testing/).
 
 ## Pull requests
 

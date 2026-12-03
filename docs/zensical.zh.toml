@@ -2,14 +2,14 @@
 [project]
 site_name = "PolicyVisor"
 site_description = "面向 Agent 工作负载的容器运行时。每个容器使用独立内核，多个 VM 可共享重复内存页，惰性镜像让工具不必等完整下载即可启动。"
-site_url = "https://deeplink-org.github.io/pvisor/zh/"
+site_url = "https://deeplinknext.github.io/pVisor/zh/"
 docs_dir = "src/zh"
 watch = ["src/zh/benchmarks"]
 site_dir = "site/zh"
 cache_dir = ".cache/zh"
 dev_addr = "127.0.0.1:3000"
-repo_name = "DeepLink-org/pvisor"
-repo_url = "https://github.com/DeepLink-org/pvisor"
+repo_name = "DeepLinkNext/pVisor"
+repo_url = "https://github.com/DeepLinkNext/pVisor"
 extra_css = ["assets/stylesheets/extra.css"]
 extra_javascript = ["assets/javascripts/alternate.js"]
 
@@ -248,12 +248,12 @@ property = "G-C92RYZYG96"
 
 [[project.extra.alternate]]
 name = "English"
-link = "https://deeplink-org.github.io/pvisor/"
+link = "https://deeplinknext.github.io/pVisor/"
 lang = "en"
 
 [[project.extra.alternate]]
 name = "中文"
-link = "https://deeplink-org.github.io/pvisor/zh/"
+link = "https://deeplinknext.github.io/pVisor/zh/"
 lang = "zh"
 
 [project.markdown_extensions."admonition"]

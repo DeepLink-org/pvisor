@@ -4,7 +4,7 @@ Harness (DSH), or Codex. Use the registry release, not a source checkout.
 1. Detect OS, architecture, Node version and installed Agent hosts. Node.js
    22.19+ is required. Host staging supports Linux x64 and macOS arm64. Check
    FUSE/FSKit and namespace prerequisites from the pVisor installation guide:
-   https://deeplink-org.github.io/pvisor/start/installation/
+   https://deeplinknext.github.io/pVisor/start/installation/
    Do not infer working staging from successful package installation.
 2. Confirm that pvisor-agent-plugins is published on npm. The first release may
    still be pending: report that blocker rather than inventing success.

@@ -8,10 +8,10 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-[Try staged edits](https://deeplink-org.github.io/pvisor/start/first-run/#agent-style) · [Install](https://deeplink-org.github.io/pvisor/start/installation/) · [Documentation](https://deeplink-org.github.io/pvisor/) · [Examples](examples/pvisor/README.md) · [中文文档](https://deeplink-org.github.io/pvisor/zh/)
+[Try staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style) · [Install](https://deeplinknext.github.io/pVisor/start/installation/) · [Documentation](https://deeplinknext.github.io/pVisor/) · [Examples](examples/pvisor/README.md) · [中文文档](https://deeplinknext.github.io/pVisor/zh/)
 
 [![CI](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml)
-[![Documentation](https://img.shields.io/badge/docs-latest-blue)](https://deeplink-org.github.io/pvisor/)
+[![Documentation](https://img.shields.io/badge/docs-latest-blue)](https://deeplinknext.github.io/pVisor/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 </div>
@@ -28,8 +28,8 @@ On Linux, mount a project with `:stage` to keep file changes out of your working
 
 Choose what to try:
 
-- [Review staged edits](https://deeplink-org.github.io/pvisor/start/first-run/#agent-style): use a local shell to create two candidate files and keep one. No model account or VM image is needed.
-- [Run a container](https://deeplink-org.github.io/pvisor/start/first-run/#docker-style): start a separate Linux VM from an image and run a command.
+- [Review staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style): use a local shell to create two candidate files and keep one. No model account or VM image is needed.
+- [Run a container](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style): start a separate Linux VM from an image and run a command.
 
 ### 1. Install the CLI
 
@@ -42,7 +42,7 @@ python -m pip install pvisor-sandbox
 pvisor --version
 ```
 
-[Installation](https://deeplink-org.github.io/pvisor/start/installation/) covers
+[Installation](https://deeplinknext.github.io/pVisor/start/installation/) covers
 Homebrew, native packages, and the platform checks for each example.
 
 ### 2. Try the CLI
@@ -58,7 +58,7 @@ pvisor run --rm alpine:3.20 echo hello
 
 Expect `hello`. The command runs in a separate Linux VM and removes its container
 after exit. First use downloads the image. Follow the
-[Docker walkthrough](https://deeplink-org.github.io/pvisor/start/first-run/#docker-style)
+[Docker walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style)
 to keep a sandbox running, execute another command, inspect it, and clean up.
 The experimental command subset includes image-based
 [`pvisor compose`](crates/pvisor-cli/README.md#compose-command-profile-experimental);
@@ -93,16 +93,16 @@ cat hello.txt
 
 Expect `Hello from pVisor`. The greeting is now in your project; the notes were discarded.
 `last` selects the latest Session in this workspace. The
-[staged task walkthrough](https://deeplink-org.github.io/pvisor/start/first-run/#agent-style)
+[staged task walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style)
 checks the original directory, staged view, and final file state at each step.
 No model account or VM image is needed for this Host example.
 
 ### 3. Complete a task with your agent
 
-After the staged-edit demo, [connect the agent or script you already use](https://deeplink-org.github.io/pvisor/guides/agents/).
+After the staged-edit demo, [connect the agent or script you already use](https://deeplinknext.github.io/pVisor/guides/agents/).
 Start with a small task in your own project, review the diff, then apply the
 files you want or discard the stage. For a practice project, follow the
-[Claude Code repair tutorial](https://deeplink-org.github.io/pvisor/guides/agents/claude-code/#repair-task).
+[Claude Code repair tutorial](https://deeplinknext.github.io/pVisor/guides/agents/claude-code/#repair-task).
 
 > Developer preview: approval-free agent operation still needs validation
 > for cloud models and approval behavior. The agent guide lists the recorded
@@ -111,7 +111,7 @@ files you want or discard the stage. For a practice project, follow the
 `--safe` fails if required controls cannot be installed. Ordinary Host Sessions write
 through by default. File acceptance does not undo remote API calls, database
 writes, charges, or previously applied files. See
-[security boundaries](https://deeplink-org.github.io/pvisor/security/).
+[security boundaries](https://deeplinknext.github.io/pVisor/security/).
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
 
@@ -156,9 +156,9 @@ Capabilities depend on the interface, executor, and platform.
 
 These interfaces have separate lifecycle and capability contracts. Daemon APIs do not expose native Session stage/apply semantics. Container staged
 binds have their own review/apply/drop contract. Start with the
-[VM tool-execution tutorial](https://deeplink-org.github.io/pvisor/start/infrastructure/)
+[VM tool-execution tutorial](https://deeplinknext.github.io/pVisor/start/infrastructure/)
 for a caller-script example, or consult the
-[integration matrix](https://deeplink-org.github.io/pvisor/guides/infrastructure/integration/).
+[integration matrix](https://deeplinknext.github.io/pVisor/guides/infrastructure/integration/).
 
 ### Try the experimental Rust guest kernel
 
@@ -179,12 +179,12 @@ more RAM. Snapshot and restore are not supported. See the
 ## Documentation
 
 - [pVisor 0.4.0 release notes](docs/src/en/community/changelog.md#v040)
-- [Installation](https://deeplink-org.github.io/pvisor/start/installation/): prepare and verify your environment
-- [First run](https://deeplink-org.github.io/pvisor/start/first-run/): run a container or review a staged task from launch to cleanup
-- [Agent guides](https://deeplink-org.github.io/pvisor/guides/agents/): command setup, credentials, and network access
-- [CLI reference](https://deeplink-org.github.io/pvisor/reference/cli/): commands and configuration
-- [Benchmarks](https://deeplink-org.github.io/pvisor/benchmarks/): measured workloads and conditions
-- [Architecture](https://deeplink-org.github.io/pvisor/design/architecture/): execution mechanisms and ownership
+- [Installation](https://deeplinknext.github.io/pVisor/start/installation/): prepare and verify your environment
+- [First run](https://deeplinknext.github.io/pVisor/start/first-run/): run a container or review a staged task from launch to cleanup
+- [Agent guides](https://deeplinknext.github.io/pVisor/guides/agents/): command setup, credentials, and network access
+- [CLI reference](https://deeplinknext.github.io/pVisor/reference/cli/): commands and configuration
+- [Benchmarks](https://deeplinknext.github.io/pVisor/benchmarks/): measured workloads and conditions
+- [Architecture](https://deeplinknext.github.io/pVisor/design/architecture/): execution mechanisms and ownership
 
 ## Contributing
 
