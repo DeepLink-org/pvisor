@@ -18,7 +18,9 @@ class DensityGateTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
-        self.cohort, self.events, self.output = (root / n for n in ("cohort.json", "events", "gate"))
+        self.cohort, self.events, self.output = (
+            root / n for n in ("cohort.json", "events", "gate")
+        )
         self.cohort.write_text(json.dumps({"cohort": [{"task": "a"}, {"task": "b"}]}))
         self.event("prepared", task="a")
         self.event("prepared", task="b")
@@ -26,8 +28,11 @@ class DensityGateTests(unittest.TestCase):
         self.group.mkdir()
         (root / "cgroup.controllers").write_text("memory")
         for name, value in {
-            "memory.max": "1000", "memory.swap.max": "0", "memory.events": "oom_kill 0",
-            "memory.current": "700", "memory.reclaim": "",
+            "memory.max": "1000",
+            "memory.swap.max": "0",
+            "memory.events": "oom_kill 0",
+            "memory.current": "700",
+            "memory.reclaim": "",
         }.items():
             (self.group / name).write_text(value)
         self.stat(500)
@@ -45,8 +50,16 @@ class DensityGateTests(unittest.TestCase):
             print(json.dumps({"kind": kind, "t": time.monotonic(), **kwargs}), file=stream)
 
     def run_gate(self, action, *extra):
-        argv = [action, "--cohort", str(self.cohort), "--events", str(self.events),
-                "--output", str(self.output), *extra]
+        argv = [
+            action,
+            "--cohort",
+            str(self.cohort),
+            "--events",
+            str(self.events),
+            "--output",
+            str(self.output),
+            *extra,
+        ]
         if action == "start":
             argv += ["--cgroup", str(self.group), "--volume", "/test-mount"]
         with contextlib.redirect_stdout(io.StringIO()) as stdout:

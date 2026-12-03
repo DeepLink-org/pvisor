@@ -17,7 +17,11 @@ def barrier_identity(cohort, events, *, auditing):
     data = cohort.read_bytes()
     tasks = [entry["task"] for entry in json.loads(data)["cohort"]]
     expected = set(tasks)
-    if not expected or len(expected) != len(tasks) or not all(isinstance(t, str) and t for t in tasks):
+    if (
+        not expected
+        or len(expected) != len(tasks)
+        or not all(isinstance(t, str) and t for t in tasks)
+    ):
         raise ValueError("expected a nonempty cohort of unique task names")
     prepared = {}
     start = None
@@ -125,7 +129,9 @@ def start(args):
     group = args.cgroup.resolve(strict=True)
     # Reserving the directory before reclaim also rejects competing supervisors.
     args.output.mkdir()
-    report = dict(**identity, policy=args.cache_policy, group=str(group), began=time.monotonic(), ok=False)
+    report = dict(
+        **identity, policy=args.cache_policy, group=str(group), began=time.monotonic(), ok=False
+    )
     try:
         if report["prepared_at"] > report["began"]:
             raise ValueError("readiness timestamps must use this host's monotonic clock")
@@ -141,15 +147,22 @@ def start(args):
         pending.replace(args.output / "cache-gate.json")
     with args.events.open("a") as stream:
         opened = time.monotonic()
-        stream.write(json.dumps(dict(kind="window_start", t=opened, participants=identity["participants"])) + "\n")
+        stream.write(
+            json.dumps(dict(kind="window_start", t=opened, participants=identity["participants"]))
+            + "\n"
+        )
     print(opened)
 
 
 def verify(args):
     identity, start = barrier_identity(args.cohort, args.events, auditing=True)
     report = json.loads((args.output / "cache-gate.json").read_bytes())
-    if (report["ok"] is not True or report["policy"] != args.cache_policy
-            or any(report[k] != v for k, v in identity.items()) or start is None):
+    if (
+        report["ok"] is not True
+        or report["policy"] != args.cache_policy
+        or any(report[k] != v for k, v in identity.items())
+        or start is None
+    ):
         raise ValueError("missing, failed or mismatched cache gate")
     order = [identity["prepared_at"], report["began"], report["before_sync"]["t"]]
     if report["before_sync"]["oom_kill"] != report["after"]["oom_kill"]:
@@ -158,9 +171,13 @@ def verify(args):
         before, after = report["before_reclaim"]["stat"], report["after"]["stat"]
         budget = clean_file_budget(before)
         outcomes = ("accepted", "partial") if budget else ("no_eligible_file_charge",)
-        if (report["swappiness"] != 0 or not report["sync_mount"]
-                or report["requested_bytes"] != budget or report["reclaim_result"] not in outcomes
-                or before["file"] - after["file"] != report["file_reduction_bytes"]):
+        if (
+            report["swappiness"] != 0
+            or not report["sync_mount"]
+            or report["requested_bytes"] != budget
+            or report["reclaim_result"] not in outcomes
+            or before["file"] - after["file"] != report["file_reduction_bytes"]
+        ):
             raise ValueError("invalid reclaim evidence")
         order.append(report["before_reclaim"]["t"])
     elif report["reclaim_result"] != "skipped":
@@ -177,7 +194,9 @@ def main(argv=None):
         p = commands.add_parser(command)
         p.add_argument("--cohort", type=Path, required=True)
         p.add_argument("--events", type=Path, required=True)
-        p.add_argument("--output", type=Path, required=True, help="gate evidence directory (fresh for start)")
+        p.add_argument(
+            "--output", type=Path, required=True, help="gate evidence directory (fresh for start)"
+        )
         p.add_argument("--cache-policy", choices=("reclaim", "natural"), default="reclaim")
         if command == "start":
             p.add_argument("--cgroup", type=Path, required=True)
