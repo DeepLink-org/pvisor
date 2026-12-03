@@ -729,6 +729,11 @@ clock conversion 或 wake latch，不能自动卸载，也不证明 Linux runque
 
 ## Overlay protocol correctness
 
+The injected-file adapter looks up names by parent with borrowed names and
+shared access. Ordinary LOOKUP misses and RELEASE do not take the virtual
+namespace write lock. A one-shot LOOKUP rechecks and removes its name under
+exclusive access, and the flat snapshot representation is unchanged.
+
 On Linux private/virtual-metadata overlays, MKNOD for ordinary files and Unix
 socket nodes uses the same host-owner backing policy as CREATE/MKDIR. It records
 the guest creator, parent setgid inheritance, type and masked mode in the existing
@@ -1493,7 +1498,8 @@ FUSE header 只解码一次；INIT/DESTROY 独占 session guard。
 
 descriptor plan 在认领时校验全部输入、输出范围与累计长度；header
 按捕获地址读入固定大小对象，不构造临时 Reader/Writer。执行线程仅为
-body 与 reply 建立一次借用 consumer，不重新读取 opcode。队列主动
+body 与 reply 建立一次借用 consumer，不重新读取 opcode。每方向最多两个
+描述符的 plan 使用内联存储；更长的链保留完整地址并回退到堆存储。队列主动
 drain 时保持 guest kick 通知关闭，仅在空队列时 enable/recheck 后休眠；
 控制线程独立检查长操作和 backlog，因此仍可救援正在执行的 owner。
 

@@ -37,6 +37,7 @@ use crate::devices::virtio::linux_errno;
 
 type Inode = u64;
 type Handle = u64;
+type VirtualNames = HashMap<Inode, HashMap<CString, Inode>>;
 
 /// Sentinel handle returned for all virtual file opens. This works because
 /// virtual file operations dispatch on inode, not handle — there is no
@@ -50,9 +51,8 @@ const VIRTUAL_TIMEOUT: Duration = Duration::MAX;
 /// Overlay that injects virtual inodes into an inner `FileSystem`.
 pub struct AugmentFs<T> {
     inner: T,
-    /// Maps (parent_inode, name) → child inode number. One-shot entries
-    /// are removed on first lookup so the file can only be opened once.
-    name_to_inode: RwLock<HashMap<(Inode, CString), Inode>>,
+    /// One-shot names are removed on their first lookup.
+    name_to_inode: RwLock<VirtualNames>,
     /// Maps virtual inode number → (mode, inode data). One-shot entries are
     /// removed from this map on release.
     inodes: RwLock<HashMap<Inode, VirtualEntry>>,
@@ -87,12 +87,15 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
         parent: Inode,
         entries: Vec<VirtualDirEntry>,
         inode_alloc: &InodeAllocator,
-        name_to_inode: &mut HashMap<(Inode, CString), Inode>,
+        name_to_inode: &mut VirtualNames,
         inodes: &mut HashMap<Inode, VirtualEntry>,
     ) {
         for entry in entries {
             let ino = inode_alloc.next();
-            name_to_inode.insert((parent, entry.name), ino);
+            name_to_inode
+                .entry(parent)
+                .or_default()
+                .insert(entry.name, ino);
 
             // Recurse into directory children before moving the node.
             if let VirtualEntryContent::Dir { children } = entry.entry.content {
@@ -115,6 +118,29 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
 
     fn is_virtual(&self, inode: Inode) -> bool {
         self.inodes.read().unwrap().contains_key(&inode)
+    }
+
+    fn virtual_lookup(
+        &self,
+        names: &VirtualNames,
+        parent: Inode,
+        name: &CStr,
+    ) -> Option<(Entry, bool)> {
+        let &inode = names.get(&parent)?.get(name)?;
+        let inodes = self.inodes.read().unwrap();
+        let vnode = inodes.get(&inode)?;
+        let (attr, timeout) = Self::virtual_stat(inode, vnode);
+        Some((
+            Entry {
+                inode,
+                generation: 0,
+                attr,
+                attr_flags: 0,
+                attr_timeout: timeout,
+                entry_timeout: timeout,
+            },
+            vnode.one_shot,
+        ))
     }
 
     fn virtual_stat(ino: Inode, vnode: &VirtualEntry) -> (bindings::stat64, Duration) {
@@ -159,7 +185,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
             .read()
             .unwrap()
             .iter()
-            .map(|((parent, name), inode)| (*parent, name.to_bytes().to_vec(), *inode))
+            .flat_map(|(&parent, names)| {
+                names
+                    .iter()
+                    .map(move |(name, &inode)| (parent, name.to_bytes().to_vec(), inode))
+            })
             .collect();
         let inodes = self
             .inodes
@@ -224,23 +254,33 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         }
         drop(current);
         let original_names = self.name_to_inode.read().unwrap();
-        let mut restored_names = HashMap::new();
+        let mut restored_names = VirtualNames::new();
         for (parent, name, inode) in names {
             let name =
                 CString::new(name.as_slice()).map_err(|_| invalid("invalid virtual name"))?;
-            let key = (*parent, name);
             if !restored_inodes.contains_key(inode)
-                || original_names.get(&key) != Some(inode)
-                || restored_names.insert(key, *inode).is_some()
+                || original_names
+                    .get(parent)
+                    .and_then(|names| names.get(name.as_c_str()))
+                    != Some(inode)
+                || restored_names
+                    .entry(*parent)
+                    .or_default()
+                    .insert(name, *inode)
+                    .is_some()
             {
                 return Err(invalid("virtual name configuration mismatch"));
             }
         }
-        if original_names.iter().any(|(name, inode)| {
-            restored_inodes
-                .get(inode)
-                .is_some_and(|entry| !entry.one_shot)
-                && !restored_names.contains_key(name)
+        if original_names.iter().any(|(parent, names)| {
+            names.iter().any(|(name, inode)| {
+                restored_inodes
+                    .get(inode)
+                    .is_some_and(|entry| !entry.one_shot)
+                    && !restored_names
+                        .get(parent)
+                        .is_some_and(|names| names.contains_key(name))
+            })
         }) {
             return Err(invalid("persistent virtual name removed"));
         }
@@ -272,28 +312,22 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let key = (parent, CString::from(name));
-        {
+        let found = self.virtual_lookup(&self.name_to_inode.read().unwrap(), parent, name);
+        if let Some((entry, one_shot)) = found {
+            if !one_shot {
+                return Ok(entry);
+            }
+            // Recheck after acquiring exclusive access: a concurrent lookup or
+            // release may already have consumed the name.
             let mut names = self.name_to_inode.write().unwrap();
-            if let Some(&inode) = names.get(&key) {
-                let inodes = self.inodes.read().unwrap();
-                if let Some(vnode) = inodes.get(&inode) {
-                    let one_shot = vnode.one_shot;
-                    let (st, timeout) = Self::virtual_stat(inode, vnode);
-
-                    if one_shot {
-                        names.remove(&key);
+            if let Some((entry, one_shot)) = self.virtual_lookup(&names, parent, name) {
+                if let (true, Some(children)) = (one_shot, names.get_mut(&parent)) {
+                    children.remove(name);
+                    if children.is_empty() {
+                        names.remove(&parent);
                     }
-
-                    return Ok(Entry {
-                        inode,
-                        generation: 0,
-                        attr: st,
-                        attr_flags: 0,
-                        attr_timeout: timeout,
-                        entry_timeout: timeout,
-                    });
                 }
+                return Ok(entry);
             }
         }
         self.inner.lookup(ctx, parent, name)
@@ -306,7 +340,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     }
 
     fn batch_forget(&self, ctx: Context, mut requests: Vec<(Inode, u64)>) {
-        requests.retain(|(ino, _)| !self.is_virtual(*ino));
+        {
+            let inodes = self.inodes.read().unwrap();
+            requests.retain(|(ino, _)| !inodes.contains_key(ino));
+        }
         self.inner.batch_forget(ctx, requests);
     }
 
@@ -380,8 +417,13 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
-        let key = (parent, CString::from(name));
-        if self.name_to_inode.read().unwrap().contains_key(&key) {
+        if self
+            .name_to_inode
+            .read()
+            .unwrap()
+            .get(&parent)
+            .is_some_and(|names| names.contains_key(name))
+        {
             return Err(linux_errno::eexist());
         }
         self.inner.mkdir(ctx, parent, name, mode, umask, extensions)
@@ -579,13 +621,25 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         flock_release: bool,
         lock_owner: Option<u64>,
     ) -> io::Result<()> {
-        {
+        let virtual_kind = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .map(|node| node.one_shot);
+        if virtual_kind == Some(false) {
+            return Ok(());
+        }
+        if virtual_kind == Some(true) {
             let mut names = self.name_to_inode.write().unwrap();
             let mut inodes = self.inodes.write().unwrap();
             if let Some(vnode) = inodes.get(&inode) {
                 if vnode.one_shot {
                     inodes.remove(&inode);
-                    names.retain(|_, child| *child != inode);
+                    names.retain(|_, children| {
+                        children.retain(|_, child| *child != inode);
+                        !children.is_empty()
+                    });
                 }
                 return Ok(());
             }
@@ -648,11 +702,13 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
 
     fn synthetic_entries(&self, inode: Inode) -> Vec<(Vec<u8>, Entry)> {
         let names = self.name_to_inode.read().unwrap();
+        let Some(children) = names.get(&inode) else {
+            return Vec::new();
+        };
         let inodes = self.inodes.read().unwrap();
-        let mut found: Vec<(Vec<u8>, Inode)> = names
+        let mut found: Vec<(Vec<u8>, Inode)> = children
             .iter()
-            .filter(|((parent, _), _)| *parent == inode)
-            .map(|((_, name), ino)| (name.to_bytes().to_vec(), *ino))
+            .map(|(name, ino)| (name.to_bytes().to_vec(), *ino))
             .collect();
         found.sort_by(|left, right| left.0.cmp(&right.0));
         found
@@ -876,5 +932,91 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{filesystem::root_context, null_fs::NullFs};
+    use super::*;
+
+    fn persistent_file() -> VirtualDirEntry {
+        VirtualDirEntry {
+            name: c"file".to_owned(),
+            entry: VirtualEntry {
+                mode: 0o444,
+                one_shot: false,
+                content: VirtualEntryContent::File { data: Arc::from([]) },
+            },
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::persistent(c"file", true)]
+    #[case::backing_miss(c"absent", false)]
+    fn lookup_and_ordinary_release_do_not_need_virtual_name_write_access(
+        #[case] name: &CStr,
+        #[case] found: bool,
+    ) {
+        let fs = AugmentFs::new(NullFs, &InodeAllocator::new(), vec![persistent_file()]);
+        let names = fs.name_to_inode.read().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let fs = &fs;
+            scope.spawn(move || {
+                let ctx = root_context();
+                let lookup = fs.lookup(ctx, fuse::ROOT_ID, name);
+                let release = fs.release(ctx, fuse::ROOT_ID, 0, 0, false, false, None);
+                send.send((lookup, release)).unwrap();
+            });
+            let result = recv.recv_timeout(Duration::from_secs(2));
+            drop(names);
+            let (lookup, release) = result.unwrap();
+            if found {
+                assert_eq!(lookup.unwrap().entry_timeout, VIRTUAL_TIMEOUT);
+            } else {
+                assert_eq!(lookup.err().unwrap().raw_os_error(), Some(libc::ENOENT));
+            }
+            assert_eq!(
+                release.unwrap_err().raw_os_error(),
+                Some(bindings::LINUX_ENOSYS)
+            );
+        });
+    }
+
+    #[rstest::rstest]
+    fn equal_names_under_different_parents_roundtrip_through_snapshot() {
+        let fixture = || {
+            AugmentFs::new(
+                NullFs,
+                &InodeAllocator::new(),
+                vec![
+                    persistent_file(),
+                    VirtualDirEntry {
+                        name: c"dir".to_owned(),
+                        entry: VirtualEntry {
+                            mode: 0o555,
+                            one_shot: false,
+                            content: VirtualEntryContent::Dir {
+                                children: vec![persistent_file()],
+                            },
+                        },
+                    },
+                ],
+            )
+        };
+        let fs = fixture();
+        let ctx = root_context();
+        let outer = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
+        let parent = fs.lookup(ctx, fuse::ROOT_ID, c"dir").unwrap().inode;
+        let inner = fs.lookup(ctx, parent, c"file").unwrap().inode;
+        assert_ne!(outer, inner);
+        let restored = fixture();
+        restored.restore_state(&fs.capture_state().unwrap()).unwrap();
+        assert_eq!(restored.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode, outer);
+        let children = restored.synthetic_entries(parent);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].0, b"file");
+        assert_eq!(children[0].1.inode, inner);
     }
 }
