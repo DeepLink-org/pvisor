@@ -3,7 +3,7 @@ set -euo pipefail
 
 example=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 pvisor=$(realpath "$(command -v "${PVISOR_BIN:-pvisor}")")
-record=$1 trace_sha=$2 image=$3 memory=$4 mode=$5
+record=$1 trace_sha=$2 image=$3 cpus=$4 memory=$5 mode=$6
 trial=${record##*/}
 workspace=$record/workspace
 stage=$record/stage
@@ -85,7 +85,7 @@ rc=0
 (
     cd "$workspace"
     "$pvisor" spawn --executor vm --rootfs "$rootfs" --overlaynet off \
-        --cpu 1 --memory "$memory" --timeout "${deadline}s" --stdio inherit \
+        --cpu "$cpus" --memory "$memory" --timeout "${deadline}s" --stdio inherit \
         --overlayfs-max-size 64MiB --stage "$stage" --mount "$workspace:stage" \
         -- /bin/bash -c 'exec python3 replay.py "$@"' bash "${guest_args[@]}"
 ) > "$record/vm.log" 2>&1 || rc=$?

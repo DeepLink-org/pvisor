@@ -58,6 +58,6 @@ CouchDB、RabbitMQ 和 Prometheus/Grafana 镜像执行 HTTP/API、WebDAV、S3、
 ## 真实 Agent 轨迹回放
 
 [09-trajectory-replay](09-trajectory-replay) 在同一 Linux/KVM 来宾终端中回放
-每条 Terminal-Bench 轨迹的全部工具调用，不调用模型。每日回归将固定的 100 条轨迹
-哈希分成四片，并用上游测试验收 `regex-log` 参考用例。失败时自动登记 issue，
+每条 Terminal-Bench 轨迹的全部工具调用，不调用模型。每日回归将指定榜单提交的全部
+445 条轨迹哈希分成十片，并用上游测试验收 `regex-log` 参考用例。失败时自动登记 issue，
 不阻塞 PR CI。

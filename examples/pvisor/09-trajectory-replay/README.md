@@ -30,7 +30,7 @@ under guest Python instead of downloading the upstream pytest/reporting wrapper.
 `replay.json` contains the live pane captures and reward; `bundle.json` and
 `vm.log` contain VM evidence. The nightly Linux/KVM regression uses the same trial runner.
 
-## Complete 100-trial corpus
+## Complete 445-trial corpus
 
 ```bash
 python3 examples/pvisor/09-trajectory-replay/corpus.py --list
@@ -38,11 +38,13 @@ PVISOR_BIN="$PWD/target/debug/pvisor" python3 examples/pvisor/09-trajectory-repl
 PVISOR_BIN="$PWD/target/debug/pvisor" python3 examples/pvisor/09-trajectory-replay/corpus.py --shard 0
 ```
 
-`cohort.txt` pins the 100 sampled trajectories (25 tasks, four trials each) from
-the same board submission and the matching Linux/amd64 image digests. The
-[nightly workflow](../../../.github/workflows/nightly.yml) runs all four
-SHA-256(trial ID) modulo 4 shards (29, 22, 24 and 25 trials) daily at 03:00 UTC
-and on manual dispatch from `main`. Replay does not gate PR CI or nightly publishing.
+`cohort.txt` pins all 445 trajectories (89 tasks, five trials each) in the linked
+leaderboard submission, along with the matching Linux/amd64 image digests and
+task CPU and RAM settings. It does not include other leaderboard submissions.
+The [nightly workflow](../../../.github/workflows/nightly.yml) runs ten shards
+daily at 03:00 UTC and on manual dispatch from `main`. Each trial is assigned by
+`SHA-256("130:" + trial ID) % 10`; the fixed seed balances recorded wait time.
+Replay does not gate PR CI or nightly publishing.
 If any shard fails, the workflow opens an issue with a link to the run and
 artifacts, or comments on the existing open issue.
 
@@ -55,7 +57,7 @@ them. Only `regex-log__YjNkvGj` runs the upstream verifier.
 
 Empty keystrokes are waits, the observed control-key tokens are sent to tmux as
 keys, and a trace that ends without a completion handshake is not rewritten.
-Unknown tools or unsupported key bytes fail validation before execution. Only
+Unknown tools or NUL bytes in terminal input fail validation before execution. Only
 bounded fresh pane excerpts are retained per call.
 
 The runner requires a local Docker daemon with Buildx and 12 GiB of free space on

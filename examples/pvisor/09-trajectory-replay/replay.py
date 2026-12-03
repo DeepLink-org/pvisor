@@ -28,7 +28,7 @@ def load_calls(trajectory):
                 keys, duration = args["keystrokes"], args["duration"]
                 if (
                     isinstance(keys, str)
-                    and all(c in "\n\r\t\x03\x08" or c.isprintable() for c in keys)
+                    and "\0" not in keys
                     and type(duration) in (int, float)
                     and math.isfinite(duration)
                     and 0 <= duration <= 60
