@@ -784,37 +784,36 @@ impl Store {
                 .path()
                 .join(crate::runtime::session_execution::STATE)
                 .is_file()
+                && let Some(instance) = self.observe_instance_by_id(&id)?
             {
-                // Unlocked startup observers may scan while another owner
-                // auto-removes its own record. Only disappearance is benign;
-                // malformed records and other I/O failures remain errors.
-                let Some(mut instance) = self.load_instance::<CachedImage>(&id)? else {
-                    continue;
-                };
-                ensure!(
-                    instance.schema == 1 && valid_container_id(&instance.id),
-                    "unknown container record"
-                );
-                if (matches!(instance.state.as_str(), "running" | "restarting")
-                    || instance.state == "starting"
-                        && crate::unix_now_ms().saturating_sub(instance.started_ms) > 30_000)
-                    && !self.active(&instance)?
-                {
-                    instance.state = "exited".into();
-                    // An unlocked observer can read the old running projection
-                    // just before orderly completion releases the owner lease.
-                    // Prefer that generation's committed receipt to a crash guess.
-                    instance.exit_code = Some(
-                        self.completion(&instance)?
-                            .map_or(137, |completion| completion.code),
-                    );
-                }
                 instances.push(instance);
             }
         }
         instances.sort_by_key(|i| std::cmp::Reverse(i.created_ms));
         Ok(instances)
     }
+
+    fn observe_instance_by_id(&self, id: &str) -> anyhow::Result<Option<Instance>> {
+        ensure!(valid_container_id(id), "invalid container ID");
+        let Some(mut instance) = self.load_instance::<CachedImage>(id)? else {
+            return Ok(None);
+        };
+        ensure!(instance.schema == 1, "unknown container record");
+        if (matches!(instance.state.as_str(), "running" | "restarting")
+            || instance.state == "starting"
+                && crate::unix_now_ms().saturating_sub(instance.started_ms) > 30_000)
+            && !self.active(&instance)?
+        {
+            instance.state = "exited".into();
+            // The owner can commit its receipt and release its lease after we read the record.
+            instance.exit_code = Some(
+                self.completion(&instance)?
+                    .map_or(137, |completion| completion.code),
+            );
+        }
+        Ok(Some(instance))
+    }
+
     fn active(&self, instance: &Instance) -> anyhow::Result<bool> {
         if !self.directory(&instance.id).exists() {
             return Ok(false);
@@ -2305,7 +2304,9 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
         )?;
         return Ok(true);
     }
-    let instance = store.resolve(args[3].to_str().context("invalid ID")?)?;
+    let instance = store
+        .observe_instance_by_id(args[3].to_str().context("invalid ID")?)?
+        .context("container Session disappeared")?;
     ensure!(
         instance.generation == args[4].to_str().context("invalid generation")?,
         "stale container generation"
@@ -2454,7 +2455,9 @@ fn owner(store: &Store, mut instance: Instance) -> anyhow::Result<()> {
     validate_owner_lease(&lock, &directory.join("owner.lock"))?;
     {
         let _guard = store.lock()?;
-        let current = store.resolve(&instance.id)?;
+        let current = store
+            .observe_instance_by_id(&instance.id)?
+            .context("container Session disappeared")?;
         ensure!(
             current.generation == instance.generation && current.state == "starting",
             "stale owner admission"
@@ -4845,6 +4848,32 @@ mod tests {
         assert_eq!(completed.exit_code, Some(17));
         assert!(!store.directory(&instance.id).join("owner.lock").exists());
     }
+    #[rstest::rstest]
+    fn docker_startup_observes_only_its_instance() {
+        let (_temporary, store, _) = fixture();
+        let target = store.create(request()).unwrap();
+        let unrelated = store.directory(&"a".repeat(64));
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("instance.json"), b"invalid").unwrap();
+
+        let observed = store.observe_instance_by_id(&target.id).unwrap().unwrap();
+        assert_eq!(observed.generation, target.generation);
+        assert!(store.resolve(&target.id).is_err());
+        assert!(store.observe_instance_by_id("../instances").is_err());
+        assert!(
+            store
+                .observe_instance_by_id(&"b".repeat(64))
+                .unwrap()
+                .is_none()
+        );
+
+        let state = store
+            .directory(&target.id)
+            .join(crate::runtime::session_execution::STATE);
+        fs::write(state, b"invalid").unwrap();
+        assert!(store.observe_instance_by_id(&target.id).is_err());
+    }
+
     #[test]
     fn docker_resolve_survives_concurrent_removal_of_other_records() {
         let (_temporary, store, _) = fixture();
