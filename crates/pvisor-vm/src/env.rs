@@ -43,9 +43,9 @@ pub(crate) mod fs {
     impl QueueHandoff {
         fn parse(setting: Option<&std::ffi::OsStr>) -> io::Result<Self> {
             match setting.map(OsStrExt::as_bytes) {
-                None | Some(b"auto") => Ok(Self::Auto),
+                None | Some(b"1") => Ok(Self::Forced),
+                Some(b"auto") => Ok(Self::Auto),
                 Some(b"0") => Ok(Self::Off),
-                Some(b"1") => Ok(Self::Forced),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("{QUEUE_HANDOFF} must be auto, 0 or 1"),

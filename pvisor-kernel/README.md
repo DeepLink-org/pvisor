@@ -676,8 +676,8 @@ thread-directed delivery. See the [syscall and pipe comparison](../benchmark/evi
 
 ### KVM metadata acceptance
 
-On Linux x86_64/KVM, validate `newfstatat` against host mutations in the
-default mode and with the inline path disabled:
+On Linux x86_64/KVM, validate `newfstatat` against host mutations with inline
+metadata enabled and disabled. This probe disables handoff to isolate inline dispatch:
 
 ```sh
 cc -static -O2 pvisor-kernel/tests/stat_visibility.c -o target/native-stat-visibility
