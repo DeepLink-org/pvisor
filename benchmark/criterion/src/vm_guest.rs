@@ -187,12 +187,20 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
     ];
     let destination = batch.join("paired-diagnostic");
     fs::create_dir(&destination)?;
+    let mut read_challenges = Vec::new();
     for (backend, name, metric, cpus) in vm_matrix::cells().filter(|(b, ..)| *b != REFERENCE) {
         let row = rows
             .iter()
             .find(|row| row["condition"] == name)
             .with_context(|| format!("missing comparison row: {name}"))?;
         let passed = row["passed"].as_bool().context("missing gate verdict")?;
+        if !passed
+            && backend == "rust-native"
+            && cpus == 1
+            && matches!(metric.as_str(), "disk-warm-read" | "disk-shuffled-read")
+        {
+            read_challenges.push(metric.clone());
+        }
         if passed && name != "linux-tmpfs-shuffled-overwrite" {
             continue;
         }
@@ -230,6 +238,12 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
     if let Some(probe) = std::env::var_os("PVISOR_BENCH_HANDOFF_PROBE") {
         handoff::compare(&batch.join("handoff"), &arms[1].1, &PathBuf::from(probe))?;
     }
+    let reads: Vec<_> = read_challenges.iter().map(String::as_str).collect();
+    handoff::diagnose_reads(
+        &batch.join("paired-read-handoff"),
+        [&arms[0].1, &arms[1].1],
+        &reads,
+    )?;
     Ok(())
 }
 
