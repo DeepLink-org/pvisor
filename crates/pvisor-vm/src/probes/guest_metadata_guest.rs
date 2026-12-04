@@ -2219,6 +2219,24 @@ fn main() {
         check_review_flush();
         return;
     }
+    if mode == "stage-upper-flush" {
+        let lower = File::open("/stage-input").unwrap();
+        assert_eq!(pread_bytes(&lower, 5), b"lower");
+        close_checked(lower);
+        let upper = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open("/stage-input")
+            .unwrap();
+        upper.write_all_at(b"upper", 0).unwrap();
+        upper.sync_all().unwrap();
+        close_checked(upper);
+        let upper = File::open("/stage-input").unwrap();
+        assert_eq!(pread_bytes(&upper, 5), b"upper");
+        close_checked(upper);
+        println!("GUEST_METADATA_PASS {mode}");
+        return;
+    }
     if mode == "review-attrs" {
         check_review_attrs();
         return;

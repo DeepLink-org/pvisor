@@ -1409,7 +1409,7 @@ impl OverlayFs {
 
     /// Runtime-only preference, configured once before INIT. A negotiated
     /// session retains all guest close barriers and skips only a qualified
-    /// native read-only lower descriptor's backend FLUSH. Snapshots of such
+    /// native read-only descriptor's backend FLUSH. Snapshots of such
     /// sessions are rejected rather than persisting a new contract implicitly.
     pub(super) fn configure_readonly_flush_elision(
         &mut self,
@@ -1428,16 +1428,21 @@ impl OverlayFs {
             && guest_cache
             && !dax
             && self.snapshot_config.semantics == passthrough::PermissionSemantics::LinuxComplete
-            && self
-                .snapshot_config
-                .lower_mutability
-                .contains(&pvisor_overlay_core::LayerMutability::Immutable);
+            && (self.has_private_stage()
+                || self
+                    .snapshot_config
+                    .lower_mutability
+                    .contains(&pvisor_overlay_core::LayerMutability::Immutable));
         self.readonly_flush_elision_configured = true;
         self.profile
             .add("readonly_flush_elision_requested", u64::from(requested));
         self.profile.add("readonly_flush_elision_enabled", 0);
         self.profile.add("readonly_flush_elision_open_flags", 0);
         Ok(())
+    }
+
+    fn has_private_stage(&self) -> bool {
+        self.snapshot_config.apply_target.is_some() && self.snapshot_config.preimage_dir.is_some()
     }
 
     /// Configure the private independent-lower-data protocol before INIT.
@@ -3219,7 +3224,7 @@ impl OverlayFs {
         #[cfg(target_os = "linux")]
         let want_flush = self.readonly_flush_elision_active.load(Ordering::Relaxed)
             && readonly
-            && immutable_regular;
+            && (immutable_regular || (layer.0 == 0 && self.has_private_stage()));
         #[cfg(target_os = "linux")]
         if !share_data
             && want_flush
@@ -3945,6 +3950,7 @@ impl FileSystem for OverlayFs {
             options |= FsOptions::PVISOR_HANDLE_CACHE;
         }
         let local_flush = self.readonly_flush_elision
+            && !self.host_writeback
             && capable.contains(FsOptions::PVISOR_LOCAL_FLUSH)
             && !options.intersects(
                 FsOptions::WRITEBACK_CACHE
@@ -10645,6 +10651,57 @@ mod tests {
         }
         assert_eq!(std::fs::read(lower.join("file")).unwrap(), b"lower");
         assert!(fs.handles.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::ordinary_overlay(false, false)]
+    #[case::stage(true, false)]
+    #[case::host_writeback(true, true)]
+    fn local_flush_for_stage_is_confined_to_readonly_upper_handles(
+        #[case] stage: bool,
+        #[case] host_writeback: bool,
+    ) {
+        let temp = tempfile::tempdir_in("/dev/shm").unwrap();
+        let lower = temp.path().join("lower");
+        let upper = temp.path().join("upper");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("input"), b"original").unwrap();
+        let mut config = parent_cache_config(temp.path());
+        config.lower_mutability = vec![pvisor_overlay_core::LayerMutability::Mutable];
+        if stage {
+            let journal = temp.path().join("preimages");
+            pvisor_overlay_core::stage::begin(
+                &journal,
+                pvisor_overlay_core::stage::StageDurability::Checkpoint,
+            )
+            .unwrap();
+            config.apply_target = Some(lower.to_str().unwrap().into());
+            config.preimage_dir = Some(journal.to_str().unwrap().into());
+        }
+        let mut fs =
+            OverlayFs::build_with_writeback(config, Arc::new(InodeAllocator::new()), false, Some("0"))
+                .unwrap();
+        fs.configure_host_writeback(host_writeback, false).unwrap();
+        fs.configure_readonly_flush_elision(true, true, false).unwrap();
+        let negotiated = fs.init(FsOptions::PVISOR_LOCAL_FLUSH).unwrap();
+        let qualified = stage && !host_writeback;
+        assert_eq!(negotiated.contains(FsOptions::PVISOR_LOCAL_FLUSH), qualified);
+        let ctx = root_context();
+        let inode = fs.lookup(ctx, fuse::ROOT_ID, c"input").unwrap().inode;
+        for (flags, expected) in [
+            (libc::O_RDONLY, false),
+            (libc::O_RDWR, false),
+            (libc::O_RDONLY, qualified),
+        ] {
+            let (handle, opts) = fs.open(ctx, inode, false, flags as u32).unwrap();
+            assert_eq!(opts.contains(OpenOptions::PVISOR_LOCAL_FLUSH), expected);
+            assert!(!opts.contains(OpenOptions::KEEP_CACHE));
+            fs.release(ctx, inode, flags as u32, handle.unwrap(), false, false, None)
+                .unwrap();
+        }
+        assert_eq!(std::fs::read(lower.join("input")).unwrap(), b"original");
+        assert_eq!(std::fs::read(upper.join("input")).unwrap(), b"original");
     }
 
     #[cfg(target_os = "linux")]

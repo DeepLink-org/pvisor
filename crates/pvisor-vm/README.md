@@ -870,13 +870,14 @@ unset or `0` keeps the existing path. Other values fail before filesystem owner
 construction. Host and patched guest negotiate `FsOptions::PVISOR_LOCAL_FLUSH`
 (INIT bit 43); qualified OPENs return `OpenOptions::PVISOR_LOCAL_FLUSH` (bit 29).
 Old guests do not negotiate it and keep ordinary FLUSH, including snapshots.
-It requires guest cache, LinuxComplete permissions, no DAX window, an explicitly
-Immutable physical lower and no negotiated writeback or remote POSIX/flock locks.
-Mixed views qualify each selected lower separately; upper and Mutable-lower
-opens never receive this per-open flag.
+It requires guest cache, LinuxComplete permissions, no DAX window, no
+host-owned or negotiated guest writeback, and no remote POSIX/flock locks.
+Each OPEN qualifies its selected backing: an explicitly Immutable physical lower,
+or the exclusively owned upper of a stage configured with an apply target and
+a preimage journal. Mutable lowers and other uppers retain ordinary FLUSH.
 
 Normal Core resolution, authorization, baseline observations and native OPEN
-still run. Only a read-only, non-privilege-changing regular-file lower open can
+still run. Only a read-only, non-privilege-changing regular-file open can
 qualify. The actual pinned native descriptor must be O_RDONLY and regular; its
 fstatfs must report EXT (EXT2/3/4 share `0xef53`), XFS, Btrfs or tmpfs. Unknown
 and remote native filesystems retain FLUSH. This tests the actual native
@@ -913,6 +914,13 @@ close checks (eight); lower close with an upper writer, local flock duplication
 and lifetime, and mmap readability after close (three). Both probe mounts are
 unmounted at the end. Existing `review-pages` cases remain separate evidence;
 FLUSH elision makes no claim to repair their data-mapping behavior.
+
+The `stage-upper-flush` guest metadata probe uses a live lower and a journaled
+stage. Run it with Linux firmware and `PVISOR_FS_PROFILE=1`, switching
+`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0/1` between fresh VMs. It reads and closes
+the lower, copies it up through a writable open, syncs the write, and reads and
+closes the upper. Compare final protocol counters: only the upper read-only
+close should lose its `FLUSH`; `FSYNC` and `RELEASE` must remain.
 
 The preference adds no serialized cache object or handle field. Restore keeps
 the existing backing identity/content checks and guest RAM pages. Future OPENs
