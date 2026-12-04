@@ -259,6 +259,43 @@ mise run test-py -- discover -s benchmark/tests -p test_resource_sampler.py
 mise run test-py -- discover -s benchmark/tests -p test_wait_timing.py
 ```
 
+## Opening a fixed-cohort density replay window
+
+Use `density_gate.py` at the all-ready barrier for both AgentEnv and pVisor
+in a B-SWE-RESIDENT-ENG density comparison. The default policy reclaims
+startup file cache once. Set `--cache-policy natural` on both commands and
+both backends to measure with the startup cache retained.
+
+The cohort manifest contains `{"cohort":[{"task":"a"},{"task":"b"}]}`.
+The deployment controller appends one `{"kind":"prepared","task":"a","t":...}`
+event per VM after guest initialization, flushes the journal, and parks the
+workers. Use host monotonic seconds throughout. While all workers are parked,
+call the shared window entry once and check its exit status:
+
+```sh
+gate=benchmark/replay/density_gate.py
+common=(--cohort "$cohort" --events "$events" --output "$run_dir/cache-gate")
+window_start=$(python3 "$gate" start "${common[@]}" --cgroup "$run_cgroup" --volume "$run_mount") || exit 1
+# Wake the parked workers using window_start as their common clock origin.
+```
+
+The controller supplies the dedicated cgroup v2 directory containing the VMs
+and their helpers, a finite memory limit, zero swap, and the dedicated mounted
+experiment filesystem. The supervisor needs permission to write `memory.reclaim`.
+Only this entry writes `window_start`. Use a fresh evidence directory for each
+arm. After replay, verify the gate before reporting the window:
+
+```sh
+python3 "$gate" verify "${common[@]}"
+```
+
+The default syncs the experiment filesystem, then writes a clean-file byte
+estimate to the run's `memory.reclaim` with `swappiness=0`. Linux can reclaim
+part of the request and return `EAGAIN`. The evidence records the outcome,
+requested bytes, timing, and before/after counters. A hard error leaves the
+window closed. Keep reporting file and total memory throughout replay so pages
+brought back by the workload count toward density.
+
 ## E3 single-trajectory validation on OpenSandbox
 
 For an opt-in B-SWE-RESIDENT-ENG engineering check, use a non-pooled Kubernetes OpenSandbox deployment with a Kata Firecracker
