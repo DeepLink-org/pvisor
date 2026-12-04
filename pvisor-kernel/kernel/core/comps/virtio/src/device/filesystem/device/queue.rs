@@ -210,9 +210,24 @@ impl FsRequestQueue {
                 // Arm first; pop_used/can_pop fences before rereading used.idx.
                 inner.queue.enable_callback();
             }
-            let used = inner.queue.pop_used().ok();
-            if poll && matches!(self.mode, SubmitMode::Auto { .. }) {
+            let mut used = inner.queue.pop_used().ok();
+            if poll
+                && let SubmitMode::Auto {
+                    inline_metadata, ..
+                } = self.mode
+            {
                 inner.burst.record(used.is_some());
+                // An unclaimed metadata request can complete on this vCPU even
+                // if the worker was descheduled. A worker-owned request keeps
+                // its normal completion path with interrupts already armed.
+                if used.is_none()
+                    && inline_metadata
+                    && metadata
+                    && !deferred
+                    && inner.queue.notify_inline_metadata()
+                {
+                    used = inner.queue.pop_used().ok();
+                }
             }
             Some(used.map(|(used, len)| {
                 debug_assert_eq!(used, token);

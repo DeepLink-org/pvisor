@@ -643,6 +643,33 @@ mod tests {
     }
 
     #[test]
+    fn inline_retry_completes_kickless_metadata_once() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let high = VirtQueue::new(GuestAddress(0), &mem, 8);
+        let first = VirtQueue::new(GuestAddress(0x400), &mem, 8);
+        fill(&first, &mem, 0x4000, &[Opcode::Write, Opcode::Getattr]);
+        first.avail.idx.set(1);
+        let mut ring = first.create_queue();
+        ring.fs_handoff = QueueHandoff::Auto;
+        let runtime = runtime(mem.clone(), vec![high.create_queue(), ring]);
+        let request = runtime.take(REQ_INDEX, REQ_INDEX).unwrap();
+        assert_eq!(first.used.flags.get(), 1);
+        runtime.publish(request, 16);
+        runtime.lanes[REQ_INDEX]
+            .busy
+            .store(false, Ordering::Release);
+
+        // The guest submitted while kicks were suppressed, then retried via MMIO.
+        first.avail.idx.set(2);
+        assert!(runtime.try_metadata(REQ_INDEX));
+        assert_eq!(first.used.idx.get(), 2);
+        assert!(!runtime.try_metadata(REQ_INDEX));
+        assert!(runtime.take(REQ_INDEX, REQ_INDEX).is_none());
+        assert_eq!(first.used.idx.get(), 2);
+        assert_eq!(first.used.flags.get(), 0);
+    }
+
+    #[test]
     fn multiqueue_inline_waits_for_stolen_completion_on_target_ring_only() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let high = VirtQueue::new(GuestAddress(0), &mem, 8);
