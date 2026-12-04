@@ -710,6 +710,10 @@ checks an open fd across rename, an inotify watch, and a nested tmpfs mount
 while the directory cache is under pressure. A separate 512-name scan compares
 `LOOKUP` and `GETATTR` counts for `newfstatat`, default `statx` and its two
 explicit synchronization modes at zero TTL.
+The nested scan also checks that walking one extra directory costs a `LOOKUP`
+but not a second `GETATTR` per file: the same walk uses the directory lookup
+reply for its search-permission check. No observation crosses a mount change
+or is retained for a later syscall.
 These are correctness checks, not timing gates.
 
 ### KVM memory acceptance

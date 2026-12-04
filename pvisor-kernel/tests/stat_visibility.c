@@ -53,17 +53,18 @@ static void expect_stat(int dirfd, const char *path, int flags, off_t size, mode
 static int scan_metadata(const char *method)
 {
     assert(chdir("/files") == 0);
+    int nested = !strcmp(method, "nested");
     int flags = AT_SYMLINK_NOFOLLOW;
     if (!strcmp(method, "force"))
         flags |= AT_STATX_FORCE_SYNC;
     else if (!strcmp(method, "dont"))
         flags |= AT_STATX_DONT_SYNC;
     else
-        assert(!strcmp(method, "statx") || !strcmp(method, "fstatat"));
+        assert(nested || !strcmp(method, "statx") || !strcmp(method, "fstatat"));
     for (int i = 0; i < 512; ++i) {
         char path[32];
-        snprintf(path, sizeof(path), "f%d", i);
-        if (!strcmp(method, "fstatat"))
+        snprintf(path, sizeof(path), nested ? "nested/f%d" : "f%d", i);
+        if (nested || !strcmp(method, "fstatat"))
             expect_fstatat(AT_FDCWD, path, flags, i % 7, S_IFREG | 0644);
         else
             expect_statx(AT_FDCWD, path, flags, i % 7, S_IFREG | 0644);

@@ -35,11 +35,14 @@ def profiled_probe(binary, root, log, *args):
 
 def check_statx_requests(binary, guest, output):
     counts = {}
-    for method in ("fstatat", "statx", "force", "dont"):
+    for method in ("fstatat", "statx", "force", "dont", "nested"):
         with tempfile.TemporaryDirectory(dir=output) as directory:
             root = Path(directory)
             files = root / "files"
             files.mkdir()
+            if method == "nested":
+                files /= "nested"
+                files.mkdir()
             for i in range(512):
                 file = files / f"f{i}"
                 file.write_bytes(b"x" * (i % 7))
@@ -58,7 +61,12 @@ def check_statx_requests(binary, guest, output):
     for method, (lookup, getattr_) in counts.items():
         # At zero TTL the explicit sync modes still fetch attributes after the walk.
         extra = 512 if method in ("force", "dont") else 0
-        if lookup < 512 or abs(lookup - lookups) > 8 or abs(getattr_ - attrs - extra) > 8:
+        extra_lookup = 512 if method == "nested" else 0
+        if (
+            lookup < 512
+            or abs(lookup - lookups - extra_lookup) > 8
+            or abs(getattr_ - attrs - extra) > 8
+        ):
             raise RuntimeError(f"unexpected metadata scan counts (LOOKUP, GETATTR): {counts}")
     print(f"PASS: metadata scans (LOOKUP, GETATTR): {counts}", flush=True)
 
