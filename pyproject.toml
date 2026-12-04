@@ -23,8 +23,8 @@ dev = [
 [project.urls]
 Homepage = "https://deeplinknext.github.io/pVisor/"
 Documentation = "https://deeplinknext.github.io/pVisor/"
-Repository = "https://github.com/DeepLink-org/pvisor"
-Issues = "https://github.com/DeepLink-org/pvisor/issues"
+Repository = "https://github.com/DeepLinkNext/pVisor"
+Issues = "https://github.com/DeepLinkNext/pVisor/issues"
 
 [tool.uv.dependency-groups]
 dev = { requires-python = ">=3.12" }

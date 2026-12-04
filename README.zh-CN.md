@@ -10,7 +10,7 @@
 
 [试用文件暂存](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style) · [安装](https://deeplinknext.github.io/pVisor/zh/start/installation/) · [文档](https://deeplinknext.github.io/pVisor/zh/) · [示例](examples/pvisor/README.md) · [英文文档](https://deeplinknext.github.io/pVisor/)
 
-[![CI](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml)
+[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml)
 [![文档](https://img.shields.io/badge/docs-latest-blue)](https://deeplinknext.github.io/pVisor/zh/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -172,7 +172,7 @@ PVISOR_GUEST_KERNEL=rust-native pvisor run --rm --cpus 2 --memory 512m alpine:3.
 ## 参与开发
 
 按 [CONTRIBUTING.md](CONTRIBUTING.md)配置工具链并运行相应检查。
-使用 [Discussions](https://github.com/DeepLink-org/pvisor/discussions)讨论问题，
+使用 [Discussions](https://github.com/DeepLinkNext/pVisor/discussions)讨论问题，
 通过 [SECURITY.md](SECURITY.md)报告安全漏洞。
 
 ## 许可证

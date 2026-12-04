@@ -10,7 +10,7 @@
 
 [Try staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style) · [Install](https://deeplinknext.github.io/pVisor/start/installation/) · [Documentation](https://deeplinknext.github.io/pVisor/) · [Examples](examples/pvisor/README.md) · [中文文档](https://deeplinknext.github.io/pVisor/zh/)
 
-[![CI](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLink-org/pvisor/actions/workflows/ci.yml)
+[![CI](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepLinkNext/pVisor/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-latest-blue)](https://deeplinknext.github.io/pVisor/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -189,7 +189,7 @@ more RAM. Snapshot and restore are not supported. See the
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to set up the toolchain and run targeted
-checks. Ask questions in [Discussions](https://github.com/DeepLink-org/pvisor/discussions)
+checks. Ask questions in [Discussions](https://github.com/DeepLinkNext/pVisor/discussions)
 and report vulnerabilities through [SECURITY.md](SECURITY.md).
 
 ## License

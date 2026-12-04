@@ -47,6 +47,10 @@ It is not an Agent framework, an OCI runtime, or an operating system.
 
 OverlayFS, OverlayNet, Gateway, and AgentCtl are pVisor runtime drivers.
 
+For Linux safe Host Sessions, live workspace mounts that would sit under a
+projected HOME or XDG state root use a private temporary mount directory.
+Session records and staged writes remain in their configured storage.
+
 ### Session authority capacity
 
 Every persisted Session is bounded to the reader's 64 MiB limit; an oversized
