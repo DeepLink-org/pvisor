@@ -90,6 +90,72 @@ def check_exclusive_create(binary, guest, output):
                 raise RuntimeError(f"wrong file contents or mode: {path}")
 
 
+def check_open_metadata(binary, guest, output):
+    counts = {}
+    for mode in ("readonly", "direct", "truncate"):
+        with tempfile.TemporaryDirectory(dir=output) as directory:
+            root = Path(directory)
+            files = root / "files"
+            files.mkdir()
+            for i in range(128):
+                (files / f"f{i}").write_bytes(b"old")
+            shutil.copy2(guest, root / "probe")
+            log = output / f"open-{mode}.stderr.log"
+            result = profiled_probe(binary, root, log, "--open-metadata", mode)
+            if result.returncode != 0 or result.stdout != b"OPEN_METADATA_OK\n":
+                raise RuntimeError(f"open {mode}: exit {result.returncode}; see {log}")
+            profile = log.read_text()
+            counts[mode] = {
+                op: stat_visibility.final_counter(profile, "virtio-fs-protocol", op)
+                for op in ("LOOKUP", "GETATTR", "OPEN", "SETATTR")
+            }
+            expected = b"" if mode == "truncate" else b"old"
+            if any((files / f"f{i}").read_bytes() != expected for i in range(128)):
+                raise RuntimeError(f"open {mode}: unexpected host content")
+    read, direct, truncate = (counts[mode] for mode in ("readonly", "direct", "truncate"))
+    if (
+        direct["GETATTR"] - read["GETATTR"] != 128
+        or direct["SETATTR"] != read["SETATTR"]
+        or truncate["SETATTR"] - read["SETATTR"] != 128
+        or read["LOOKUP"] != truncate["LOOKUP"]
+        or read["LOOKUP"] != direct["LOOKUP"]
+        or read["OPEN"] != truncate["OPEN"]
+        or read["OPEN"] != direct["OPEN"]
+    ):
+        raise RuntimeError(f"unexpected open request counts: {counts}")
+    print(f"PASS: open metadata counts: {counts}", flush=True)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        (root / "subject").write_bytes(b"old")
+        (root / "link").symlink_to("subject")
+        shutil.copy2(guest, root / "probe")
+        log = output / "open-visibility.stderr.log"
+        result = profiled_probe(binary, root, log, "--open-visibility")
+        if result.returncode != 0 or result.stdout != b"OPEN_VISIBILITY_OK\n":
+            raise RuntimeError(f"open visibility: exit {result.returncode}; see {log}")
+
+
+def check_remove_metadata(binary, guest, output):
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        for name, mode in (("removable", 0o755), ("protected", 0o555)):
+            parent = root / name
+            (parent / "dir").mkdir(parents=True)
+            (parent / "file").write_bytes(b"keep")
+            parent.chmod(mode)
+        shutil.copy2(guest, root / "probe")
+        log = output / "remove-metadata.stderr.log"
+        result = profiled_probe(binary, root, log, "--remove-metadata")
+        if result.returncode != 0 or result.stdout != b"REMOVE_METADATA_OK\n":
+            raise RuntimeError(f"remove metadata: exit {result.returncode}; see {log}")
+        if (
+            any((root / "removable").iterdir())
+            or (root / "protected/file").read_bytes() != b"keep"
+            or not (root / "protected/dir").is_dir()
+        ):
+            raise RuntimeError("remove metadata: unexpected host namespace")
+
+
 def run_wide(binary, guest, output, count):
     with tempfile.TemporaryDirectory(dir=output) as directory:
         root = Path(directory)
@@ -170,6 +236,8 @@ def main():
     stat = args.stat_guest.resolve(strict=True)
     check_statx_requests(vm, stat, output)
     check_exclusive_create(vm, stat, output)
+    check_open_metadata(vm, stat, output)
+    check_remove_metadata(vm, stat, output)
     small, large = (run_wide(vm, stat, output, n) for n in (1024, 4096))
     expected = 2 * (4096 - 1024)
     if abs((large - small) - expected) > 32:

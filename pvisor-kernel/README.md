@@ -718,6 +718,16 @@ The exclusive-create probe checks that `open(O_CREAT | O_EXCL)` uses FUSE
 `CREATE` rather than separate `MKNOD` and `OPEN` calls, and verifies mode,
 content, and an existing file's non-truncation. `ENOSYS` falls back to the
 separate operations; other server errors propagate.
+Exclusive create reuses the parent attributes from the same walk and lets
+atomic `CREATE` decide absence when no positive dentry appeared. The fallback
+still checks absence before creating separately.
+The removal probe checks trailing-slash errors and a non-writable parent.
+`unlink` and `rmdir` can use attributes from the same parent path walk for
+the permission check; post-unlink link count and notification behavior are unchanged.
+The open probe compares buffered, direct and truncating open request counts,
+symlink following, and permission denial after a mode change. Ordinary buffered
+regular-file opens use the terminal lookup's observation for the access check;
+truncation and direct I/O still use the ordinary permission lookup.
 These are correctness checks, not timing gates.
 
 ### KVM memory acceptance

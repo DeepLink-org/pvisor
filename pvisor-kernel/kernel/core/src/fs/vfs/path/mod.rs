@@ -86,25 +86,32 @@ impl Path {
         Ok(Self::new(self.mount.clone(), new_child_dentry))
     }
 
-    pub(crate) fn create_open_child(&self, name: &str, args: OpenArgs) -> Result<InodeHandle> {
+    fn create_open_child(
+        &self,
+        name: &str,
+        args: OpenArgs,
+        parent_observed: Option<Metadata>,
+    ) -> Result<InodeHandle> {
         let directory = self.dentry.as_dir_dentry_or_err()?;
-        self.check_dir_entry_mutation()?;
-        let (child, opened) = directory.create_child_with(name, || {
-            let inode = directory.inode();
-            if args.creation_flags.contains(CreationFlags::O_EXCL)
-                && let Some(result) = inode.create_exclusive_open(
-                    name,
-                    args.inode_mode,
-                    args.access_mode,
-                    args.status_flags,
-                )
-            {
-                return result.map(|(inode, file)| (inode, Some(file)));
+        self.check_dir_entry_mutation_observed(parent_observed)?;
+        let inode = directory.inode();
+        let exclusive = args.creation_flags.contains(CreationFlags::O_EXCL);
+        let atomic_open = || {
+            inode.create_exclusive_open(name, args.inode_mode, args.access_mode, args.status_flags)
+        };
+        let (child, opened) = match exclusive
+            .then(|| directory.try_atomic_create_child(name, atomic_open))
+            .transpose()?
+            .flatten()
+        {
+            Some((child, opened)) => (child, Some(opened)),
+            None => {
+                let child = directory.create_child(name, || {
+                    inode.create(&directory, name, InodeType::File, args.inode_mode)
+                })?;
+                (child, None)
             }
-            inode
-                .create(&directory, name, InodeType::File, args.inode_mode)
-                .map(|inode| (inode, None))
-        })?;
+        };
         crate::fs::vfs::notify::on_create(self, || name.to_string());
         let path = Self::new(self.mount.clone(), child);
         match opened {
@@ -199,6 +206,14 @@ impl Path {
     ///
     /// Returns an `InodeHandle` on success.
     pub(crate) fn open(&self, open_args: OpenArgs) -> Result<InodeHandle> {
+        self.open_observed(open_args, None)
+    }
+
+    pub(crate) fn open_observed(
+        &self,
+        open_args: OpenArgs,
+        observed: Option<Metadata>,
+    ) -> Result<InodeHandle> {
         let inode = self.inode().as_ref();
         let inode_type = inode.type_();
         let creation_flags = &open_args.creation_flags;
@@ -236,7 +251,15 @@ impl Path {
             self.resize(0)?;
         }
 
-        InodeHandle::new(self.clone(), open_args.access_mode, *status_flags)
+        let observed = if inode_type.is_regular_file()
+            && !creation_flags.contains(CreationFlags::O_TRUNC)
+            && !status_flags.contains(StatusFlags::O_DIRECT)
+        {
+            observed
+        } else {
+            None
+        };
+        InodeHandle::new_observed(self.clone(), open_args.access_mode, *status_flags, observed)
     }
 
     /// Gets the parent `Path` within the same mount.
@@ -350,9 +373,13 @@ impl Path {
 
     /// Checks whether a directory entry may be modified in this directory.
     fn check_dir_entry_mutation(&self) -> Result<()> {
+        self.check_dir_entry_mutation_observed(None)
+    }
+
+    fn check_dir_entry_mutation_observed(&self, observed: Option<Metadata>) -> Result<()> {
         self.check_mount_writable()?;
         self.inode()
-            .check_permission(Permission::MAY_WRITE | Permission::MAY_EXEC)
+            .check_permission_observed(Permission::MAY_WRITE | Permission::MAY_EXEC, observed)
     }
 
     /// Checks whether an inode may be used as the source of a hard link.
@@ -813,16 +840,16 @@ impl Path {
     }
 
     /// Unlinks a name from the `Path`.
-    pub(crate) fn unlink(&self, name: &str) -> Result<()> {
+    pub(crate) fn unlink(&self, name: &str, parent_observed: Option<Metadata>) -> Result<()> {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
-        self.check_dir_entry_mutation()?;
+        self.check_dir_entry_mutation_observed(parent_observed)?;
         dir_dentry.unlink(name)
     }
 
     /// Removes a directory by `rmdir()` the inner inode.
-    pub(crate) fn rmdir(&self, name: &str) -> Result<()> {
+    pub(crate) fn rmdir(&self, name: &str, parent_observed: Option<Metadata>) -> Result<()> {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
-        self.check_dir_entry_mutation()?;
+        self.check_dir_entry_mutation_observed(parent_observed)?;
         dir_dentry.rmdir(name)
     }
 

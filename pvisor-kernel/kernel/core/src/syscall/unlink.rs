@@ -26,7 +26,7 @@ pub(super) fn sys_unlinkat(
     debug!("dirfd = {}, path = {:?}", dirfd, path_name);
 
     let path_name = path_name.to_string_lossy();
-    let (dir_path, name) = {
+    let (dir_path, name, parent_observed) = {
         let (parent_path_name, target_name) = path_name
             .split_dirname_and_basename()
             .map_err(SplitPathError::reject_root_as_is_dir)?;
@@ -35,7 +35,8 @@ pub(super) fn sys_unlinkat(
         let path_resolver = fs_ref.resolver().read();
 
         let parent_fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;
-        let dir_path = path_resolver.lookup(&parent_fs_path)?;
+        let (dir_path, parent_observed) =
+            path_resolver.lookup_with_metadata(&parent_fs_path, true)?;
 
         // A trailing slash makes the unlink fail in one of two ways:
         // `dir/` with `EISDIR`, `file/` with `ENOTDIR`.
@@ -51,10 +52,10 @@ pub(super) fn sys_unlinkat(
             }
         }
 
-        (dir_path, target_name)
+        (dir_path, target_name, parent_observed)
     };
 
-    dir_path.unlink(name)?;
+    dir_path.unlink(name, parent_observed)?;
     Ok(SyscallReturn::Return(0))
 }
 

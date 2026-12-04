@@ -93,6 +93,52 @@ static int create_exclusive(void)
     return 0;
 }
 
+static int open_metadata(const char *mode)
+{
+    int trunc = !strcmp(mode, "truncate");
+    int direct = !strcmp(mode, "direct");
+    assert(trunc || direct || !strcmp(mode, "readonly"));
+    for (int i = 0; i < 128; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "/files/f%d", i);
+        int fd = open(name, trunc ? O_WRONLY | O_TRUNC : (direct ? O_DIRECT : O_RDONLY));
+        assert(fd >= 0);
+        assert(close(fd) == 0);
+    }
+    puts("OPEN_METADATA_OK");
+    return 0;
+}
+
+static int open_visibility(void)
+{
+    assert(open("/link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    int fd = open("/link", O_RDONLY);
+    char value[3];
+    assert(fd >= 0 && read(fd, value, sizeof(value)) == 3 && memcmp(value, "old", 3) == 0);
+    assert(close(fd) == 0);
+    assert(chmod("/subject", 0600) == 0);
+    assert(setgid(65534) == 0 && setuid(65534) == 0);
+    assert(open("/link", O_RDONLY) == -1 && errno == EACCES);
+    assert(open("/subject", O_RDONLY) == -1 && errno == EACCES);
+    puts("OPEN_VISIBILITY_OK");
+    return 0;
+}
+
+static int remove_metadata(void)
+{
+    assert(unlink("/removable/file/") == -1 && errno == ENOTDIR);
+    assert(unlink("/removable/dir/") == -1 && errno == EISDIR);
+    assert(unlink("/removable/file") == 0);
+    assert(rmdir("/removable/dir") == 0);
+    if (geteuid() == 0) {
+        assert(setgid(65534) == 0 && setuid(65534) == 0);
+        assert(unlink("/protected/file") == -1 && errno == EACCES);
+        assert(rmdir("/protected/dir") == -1 && errno == EACCES);
+    }
+    puts("REMOVE_METADATA_OK");
+    return 0;
+}
+
 static void expect_read(int fd, off_t offset, const char *expected)
 {
     unsigned char bytes[16], want[sizeof(bytes)];
@@ -194,6 +240,12 @@ static int wide_directory(unsigned count)
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--open-metadata") == 0)
+        return open_metadata(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--open-visibility") == 0)
+        return open_visibility();
+    if (argc == 2 && strcmp(argv[1], "--remove-metadata") == 0)
+        return remove_metadata();
     if (argc == 2 && strcmp(argv[1], "--exclusive-create") == 0)
         return create_exclusive();
     if (argc == 3 && strcmp(argv[1], "--scan") == 0)
