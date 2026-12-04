@@ -202,7 +202,7 @@ impl FsRequestQueue {
                     return Some(None);
                 }
                 for _ in 0..512 {
-                    if inner.queue.can_pop() {
+                    if inner.queue.used_progress_hint() {
                         break;
                     }
                     core::hint::spin_loop();

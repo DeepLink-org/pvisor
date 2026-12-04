@@ -21,11 +21,15 @@ pub(super) fn diagnose_reads(dir: &Path, arms: [&Subjects; 2], metrics: &[&str])
          |---|---|---:|---:|---:|---|---|\n",
     );
     for &metric in metrics {
-        for (mode_idx, mode) in ["auto", "0"].into_iter().enumerate() {
-            let mut times = [Vec::new(), Vec::new()];
-            let mut changes = Vec::new();
-            let mut counts = [String::new(), String::new()];
-            for block in 0..=16u32 {
+        let mut samples = [const { [Vec::new(), Vec::new()] }; MODES.len()];
+        let mut deltas = [const { Vec::new() }; MODES.len()];
+        let mut counters_by_mode = [const { [String::new(), String::new()] }; MODES.len()];
+        let mut rng = Rng(21341);
+        for block in 0..=16u32 {
+            let mut order = [0, 1, 2];
+            rng.shuffle(&mut order);
+            for mode_idx in order {
+                let mode = MODES[mode_idx];
                 let first = (block.count_ones() as usize + mode_idx) % 2;
                 let mut trial = [0.0; 2];
                 let profiling = block == 16;
@@ -57,17 +61,23 @@ pub(super) fn diagnose_reads(dir: &Path, arms: [&Subjects; 2], metrics: &[&str])
                             })
                             .context("no final dispatch profile")?["measurements"];
                         let units = |k: &str| counters[k]["units"].as_u64().unwrap_or(0);
-                        let negotiated = units("handoff_auto_queues") != 0;
-                        counts[index] = format!(
+                        let negotiated =
+                            match (units("handoff_auto_queues"), units("handoff_forced_queues")) {
+                                (0, 0) => "off/fallback",
+                                (1.., 0) if mode == "auto" => "auto",
+                                (0, 1..) if mode == "1" => "forced",
+                                _ => anyhow::bail!("unexpected handoff mode for {metric}: {mode}"),
+                            };
+                        counters_by_mode[mode_idx][index] = format!(
                             "{}/{}/{} ({})",
                             units("handoff_hit"),
                             units("handoff_miss"),
                             units("vcpu_inline_metadata"),
-                            if negotiated { "auto" } else { "off/fallback" }
+                            negotiated
                         );
                     } else {
                         trial[index] = elapsed.as_secs_f64() * 1000.0;
-                        times[index].push(trial[index]);
+                        samples[mode_idx][index].push(trial[index]);
                         save(
                             logs.join("result.json"),
                             &json!({"guest_ns": elapsed.as_nanos()}),
@@ -75,9 +85,16 @@ pub(super) fn diagnose_reads(dir: &Path, arms: [&Subjects; 2], metrics: &[&str])
                     }
                 }
                 if !profiling {
-                    changes.push(100.0 * (trial[1] / trial[0] - 1.0));
+                    deltas[mode_idx].push(100.0 * (trial[1] / trial[0] - 1.0));
                 }
             }
+        }
+        for (((mode, times), changes), counts) in MODES
+            .into_iter()
+            .zip(samples)
+            .zip(deltas)
+            .zip(counters_by_mode)
+        {
             let median = |mut samples: Vec<f64>| {
                 samples.sort_by(f64::total_cmp);
                 (samples[7] + samples[8]) / 2.0

@@ -207,8 +207,9 @@ On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
 defaults to `auto`. A request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
 the same queue can instead poll the used ring briefly; repeated misses back
-off. `0` disables handoff; `1` forces the bounded polling policy, not hardware
-eligibility. Neither mode buffers writes across syscalls. See the
+off. The poll samples only the used cursor. The guest rearms interrupts before
+the synchronized completion read. `0` disables handoff; `1` forces the bounded
+polling policy, not hardware eligibility. Neither mode buffers writes across syscalls. See the
 [transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
 
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM
