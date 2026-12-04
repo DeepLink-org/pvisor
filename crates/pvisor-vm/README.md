@@ -1522,7 +1522,9 @@ Rust native 单 vCPU 在现代 `pVis` MMIO 上选择；两端还须选 bit 22 �
 `VERSION_1`，不选 `EVENT_IDX`。不识别 bit 20 的 guest 不会误入强制模式。
 `auto` 在空闲后的首个请求走原路径（包括已协商的内联 metadata）。同队列上相邻的
 `LOOKUP`、`GETATTR` 或 `WRITE` 提交间隔不超过 100 µs，且没有其他在途请求时，
-guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询下一项。连续两次
+guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询下一项。
+宿主轮询只读 available 游标，不持队列锁；实际取请求仍使用原有通知复查和同步。
+`PVISOR_FS_PROFILE=1` 分别记录命中和未命中的等待。连续两次
 未等到完成，接下来八个相邻请求退回普通路径；空闲间隔重置历史。
 写确认、缓存期限和 `fsync` 不变；时间窗口不是对宿主调度延迟的保证。
 见[边界与复现](../../benchmark/evidence/native-queue-handoff.md)。

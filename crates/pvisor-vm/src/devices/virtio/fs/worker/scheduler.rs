@@ -348,6 +348,7 @@ impl Runtime {
         let mut ring = lane.ring.lock().unwrap();
         ring.add_used(&self.execution.mem, request.index, len as u32)
             .unwrap();
+        let mut handoff = None;
         if notify {
             let irq = ring.needs_notification(&self.execution.mem).unwrap();
             if irq {
@@ -366,9 +367,7 @@ impl Runtime {
                 x if x == Opcode::Getattr as u32 || x == Opcode::Lookup as u32 || x == Opcode::Write as u32)
             {
                 // take() left kicks disabled. A miss returns to normal arm/recheck.
-                let hit = ring.poll_next_avail(&self.execution.mem);
-                self.profile
-                    .add(if hit { "handoff_hit" } else { "handoff_miss" }, 1);
+                handoff = Some(ring.avail_poll_hint());
             }
         } else {
             lane.inline_active.store(false, Ordering::Relaxed);
@@ -380,6 +379,20 @@ impl Runtime {
         // The request owns its RAM lease through used-ring publication.
         drop(ring);
         drop(request);
+        if let Some(hint) = handoff {
+            let started = self.profile.timestamp();
+            let hit = hint.poll(&self.execution.mem);
+            self.profile.record_since(
+                if hit {
+                    "handoff_hit_wait"
+                } else {
+                    "handoff_miss_wait"
+                },
+                started,
+            );
+            self.profile
+                .add(if hit { "handoff_hit" } else { "handoff_miss" }, 1);
+        }
     }
 }
 

@@ -372,6 +372,24 @@ impl QueueSnapshot {
     }
 }
 
+pub(super) struct AvailPollHint {
+    address: GuestAddress,
+    expected: u16,
+}
+
+impl AvailPollHint {
+    pub(super) fn poll(self, mem: &GuestMemoryMmap) -> bool {
+        let _lease = super::memory_gate::access_ranges(mem, &[(self.address.raw_value(), 2)]);
+        for _ in 0..512 {
+            if mem.load::<u16>(self.address, Ordering::Relaxed).unwrap() != self.expected {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 /// A virtio queue's parameters.
 pub struct Queue {
@@ -677,17 +695,12 @@ impl Queue {
         self.set_notification(mem, false)
     }
 
-    /// One bounded window per serviced request; admission still arms and rechecks.
-    pub(super) fn poll_next_avail(&self, mem: &GuestMemoryMmap) -> bool {
-        let _lease = self.memory_access(mem);
-        let address = self.avail_ring.checked_add(2).unwrap();
-        for _ in 0..512 {
-            if mem.load::<u16>(address, Ordering::Acquire).unwrap() != self.next_avail.0 {
-                return true;
-            }
-            std::hint::spin_loop();
+    /// Returns a cursor-only hint which does not borrow the queue lock.
+    pub(super) fn avail_poll_hint(&self) -> AvailPollHint {
+        AvailPollHint {
+            address: self.avail_ring.checked_add(2).unwrap(),
+            expected: self.next_avail.0,
         }
-        false
     }
 
     pub fn needs_notification(&mut self, mem: &GuestMemoryMmap) -> Result<bool, Error> {
