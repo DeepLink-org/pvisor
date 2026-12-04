@@ -4,9 +4,9 @@ set -euo pipefail
 example=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 pvisor=$(realpath "$(command -v "${PVISOR_BIN:-pvisor}")")
 record=$1 trace_sha=$2 image=$3 cpus=$4 memory=$5 mode=$6
+memory="${memory%GiB}g"
 trial=${record##*/}
 workspace=$record/workspace
-stage=$record/stage
 mkdir "$workspace"
 
 check_space() {
@@ -19,16 +19,19 @@ check_space() {
 }
 
 check_space "$record"
-check_space "$(docker info --format '{{.DockerRootDir}}')"
+download() {
+    curl -fsSL --retry 2 --retry-all-errors --retry-max-time 180 --max-time 90 "$1" -o "$2"
+}
 base=https://huggingface.co/datasets/harborframework/terminal-bench-2-leaderboard/resolve/572b2614be2c0cb2527e14f5b1e4026f1072e6c1
 job=submissions/terminal-bench/2.0/terminus-2__AfterQuery-GPT-OSS-20B/new-s30-k5-dragon
-curl -fsSL --retry 2 --max-time 90 "$base/$job/$trial/agent/trajectory.json" -o "$workspace/trajectory.json"
+download "$base/$job/$trial/agent/trajectory.json" "$workspace/trajectory.json"
 printf '%s  %s\n' "$trace_sha" "$workspace/trajectory.json" | sha256sum --check
 cp "$example/replay.py" "$workspace/"
+sha256sum "$workspace/replay.py" > "$record/runner.sha256"
 guest_args=(--calls-only)
 if [[ "$mode" == grade ]]; then
     task=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2/69671fbaac6d67a7ef0dfec016cc38a64ef7a77c/regex-log
-    curl -fsSL --retry 2 --max-time 90 "$task/tests/test_outputs.py" -o "$workspace/test_outputs.py"
+    download "$task/tests/test_outputs.py" "$workspace/test_outputs.py"
     printf '%s  %s\n' \
         345c3bd09ab6f6fe8c8361a58c0a47bf0a13b3fcb38a5ac7824e44ff855e8f72 \
         "$workspace/test_outputs.py" | sha256sum --check
@@ -46,67 +49,80 @@ print(math.ceil(sum(c["arguments"].get("duration", 0) for c in calls)) + 180 + l
 PY
 )
 
-rootfs=$(mktemp -d "$record/rootfs.XXXXXX")
-builder="pvisor-replay-${rootfs##*.}"
-builder_image=moby/buildkit:buildx-stable-1
-builder_created=false
-builder_image_existed=true
-release_builder() {
-    docker buildx rm "$builder" || return 1
-    builder_created=false
-    if [[ "$builder_image_existed" == false ]] && docker image inspect "$builder_image" >/dev/null 2>&1; then
-        docker image rm "$builder_image" || return 1
-    fi
-}
+private=$(mktemp -d "$record/runtime.XXXXXX")
+export PVISOR_DOCKER_HOME="$private/containers"
+export PVISOR_IMAGE_STORE="$private/images"
+export PVISOR_RUN_HOME="$private/runs"
+export XDG_CACHE_HOME="$private/cache"
+prepared=terminal-bench-replay:local
+container=trajectory
+launch_attempted=false
 cleanup() {
     local rc=$?
-    rm -rf -- "$rootfs" || rc=1
-    if [[ "$builder_created" == true ]]; then release_builder || rc=1; fi
+    if [[ "$launch_attempted" == true ]] &&
+        "$pvisor" container inspect "$container" >/dev/null 2>&1; then
+        if ! "$pvisor" rm -f "$container"; then
+            echo "$trial: container cleanup failed; private state retained at $private" >&2
+            exit 1
+        fi
+    fi
+    rm -rf -- "$private" || rc=1
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# Local shards can share the daemon's BuildKit image tag.
-exec 9>"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/pvisor-replay-buildkit-$UID.lock"
-flock -w 1800 9
-if ! docker image inspect "$builder_image" >/dev/null 2>&1; then builder_image_existed=false; fi
-docker buildx create --driver docker-container --driver-opt "image=$builder_image" --name "$builder"
-builder_created=true
-if ! timeout 15m docker buildx build --builder "$builder" --platform linux/amd64 --progress plain \
-    --output type=tar,dest=- - 2>"$record/build.log" <<EOF | tar --extract --no-same-owner -C "$rootfs"
+context=$private/context
+# Keep build inputs disjoint from the private runtime stores.
+mkdir "$context"
+cat > "$context/Dockerfile" <<EOF
 FROM $image
-RUN if ! command -v tmux || ! command -v python3; then apt-get update && apt-get install -y --no-install-recommends tmux \$(command -v python3 >/dev/null || echo python3) && rm -rf /var/lib/apt/lists/*; fi
+RUN set -e; packages=""; \
+    for tool in tmux python3 script; do \
+        if ! command -v "\$tool" >/dev/null; then \
+            case "\$tool" in script) tool=util-linux ;; esac; \
+            packages="\$packages \$tool"; \
+        fi; \
+    done; \
+    if [ -n "\$packages" ]; then \
+        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \$packages && rm -rf /var/lib/apt/lists/*; \
+    fi
 EOF
-then
-    echo "$trial: could not prepare rootfs from $image; see $record/build.log" >&2
-    grep -Ei -m 5 'ERROR:|Too Many Requests' "$record/build.log" >&2 || true
+for attempt in 1 2 3; do
+    pull_log="$record/pull-$attempt.log"
+    if timeout --kill-after=15s 15m "$pvisor" image pull "$image" >"$pull_log" 2>&1; then
+        break
+    fi
+    echo "$trial: image pull failed (attempt $attempt); see $pull_log" >&2
+    if (( attempt == 3 )) ||
+        ! grep -Eiq 'EOF|connection reset|TLS handshake timeout|i/o timeout|temporary failure|502 Bad Gateway|503 Service Unavailable' "$pull_log" ||
+        grep -Eiq '429 Too Many Requests|toomanyrequests' "$pull_log"; then
+        exit 1
+    fi
+    sleep "$((attempt * 5))"
+done
+if ! timeout --kill-after=15s 15m "$pvisor" image build --platform linux/amd64 \
+    --memory "$memory" --timeout 600 --tag "$prepared" "$context" >"$record/build.log" 2>&1; then
+    echo "$trial: image build failed; see $record/build.log" >&2
     exit 1
 fi
-release_builder
-exec 9>&-
 
 rc=0
-(
-    cd "$workspace"
-    "$pvisor" spawn --executor vm --rootfs "$rootfs" --overlaynet off \
-        --cpu "$cpus" --memory "$memory" --timeout "${deadline}s" --stdio inherit \
-        --overlayfs-max-size 64MiB --stage "$stage" --mount "$workspace:stage" \
-        -- /bin/bash -c 'exec python3 replay.py "$@"' bash "${guest_args[@]}"
-) > "$record/vm.log" 2>&1 || rc=$?
-
-if "$pvisor" status --review --json "$stage" > "$record/bundle.json"; then
-    "$pvisor" inspect "$stage" -- cat replay.json > "$record/replay.json" || rc=1
-    "$pvisor" drop "$stage" || rc=1
-else
-    rc=1
-fi
+launch_attempted=true
+timeout --kill-after=15s "${deadline}s" "$pvisor" run --name "$container" --network none \
+    --cpus "$cpus" --memory "$memory" --no-healthcheck \
+    --volume "$workspace:/pvisor-replay-input:ro" --entrypoint /bin/bash "$prepared" \
+    -c 'exec python3 /pvisor-replay-input/replay.py --workspace /pvisor-replay-input \
+        --output /tmp/pvisor-replay-result.json "$@"' bash "${guest_args[@]}" \
+    >"$record/vm.log" 2>&1 || rc=$?
+"$pvisor" container inspect "$container" >"$record/container.json" || rc=1
+"$pvisor" cp "$container:/tmp/pvisor-replay-result.json" "$record/replay.json" || rc=1
 if (( rc != 0 )); then
     echo "$trial: replay failed; see $record" >&2
     exit "$rc"
 fi
 printf '%s  %s\n' "$trace_sha" "$workspace/trajectory.json" | sha256sum --check
-cmp "$example/replay.py" "$workspace/replay.py"
+sha256sum --check "$record/runner.sha256"
 python3 - "$record" "$mode" <<'PY'
 import json
 import sys
@@ -116,23 +132,23 @@ root = Path(sys.argv[1])
 graded = sys.argv[2] == "grade"
 trace = json.loads((root / "workspace/trajectory.json").read_text())
 replay = json.loads((root / "replay.json").read_text())
-bundle = json.loads((root / "bundle.json").read_text())["run"]
+state = json.loads((root / "container.json").read_text())[0]["State"]
 expected = []
-confirmations = 0
-for step in trace["steps"]:
+last_confirmation_turn = None
+for turn, step in enumerate(step for step in trace["steps"] if step["source"] == "agent"):
     for call in step.get("tool_calls") or []:
         name = call["function_name"]
         if name == "mark_task_complete":
-            confirmations += 1
-            outcome = "confirmation_requested" if confirmations == 1 else "completed"
+            outcome = "completed" if last_confirmation_turn == turn - 1 else "confirmation_requested"
+            last_confirmation_turn = turn
         else:
-            confirmations = 0
+            last_confirmation_turn = None
             outcome = "executed" if call["arguments"]["keystrokes"] else "waited"
         expected.append((step["step_id"], call["tool_call_id"], name, outcome))
 actual = [(c["step_id"], c["tool_call_id"], c["function_name"], c["outcome"]) for c in replay["calls"]]
 if (
     actual != expected
-    or (bundle["state"], bundle["exit_code"]) != ("completed", 0)
+    or (state["Status"], state["ExitCode"]) != ("exited", 0)
     or (root / "workspace/replay.json").exists()
     or (graded and replay["reward"] != 1)
 ):
