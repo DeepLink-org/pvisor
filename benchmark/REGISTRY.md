@@ -947,6 +947,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **持续批传输补充：** 每方向 32 MiB（12 方向共 384 MiB），新 worker 相同于两臂，额外采集 guest `/proc/net/snmp` 的 TCP 重传增量。3 对预热与 30 对正式样本独立成批，控制程序在计时和 CPU 窗口外采集计数，不与 4 MiB 样本合并，也不以延长采样直到显著的方式挑选结果。
 - **系统调用批量化：** 以已有 read-ahead/gather-write 优化为基线，仅增加 VMM stream TX gather、Linux peer `sendmmsg/recvmmsg`，保持帧协议、32 帧上限、socket 预算及拥塞丢弃语义。沿用三个默认负载、3 次预热和 30 对正式样本；独立 profile 同时记录 mmsg 调用和成功 message 数，区分“循环排空”和真正系统调用批量化。报告为 `benchmark/peer/PACKET_BATCH_REPORT.md`；其他并行修改不进入冻结候选，失败批次不补选或合并。
 - **批量化版本重测 Docker：** 冻结当前批量 I/O 制品，重新与四 Docker bridge 容器按上述默认三个负载、3 对预热和 30 对随机配对测量。使用新专用网络、相同静态 worker/预算、持续干扰门禁；一次正式批次，错误停止，不用旧 Docker 样本补齐。新报告 `benchmark/peer/FOUR_NODE_BATCHED_DOCKER_REPORT.md` 与旧报告分开保留，不由跨批次差异推算优化百分比。
+- **两 VM 共享 ring 对照 Firecracker（独立工程子实验）：** 比较同宿主 pVisor Rust native 的共享 ring/自动 KVM doorbell 与 Firecracker/Linux 的 virtio-net/TAP bridge，报告 256 B 热连接 RPC、双向各 32 MiB 顺序持续流的有效吞吐及双 VMM 进程 CPU。每端 1 vCPU / 256 MiB guest RAM、固定不同物理核、同一静态 `AF_INET` worker；不把 guest RAM 当作宿主 cgroup 上限。Firecracker bridge 放在临时 user/network namespace，记录实际 MTU、卸载和固件身份，不调宿主网络。单独预检后每负载 3 对预热和 30 对随机交替，失败停止、无慢样本剔除；同轮差值 bootstrap 95% CI，保留完整性、原始样本和制品摘要。此子实验不复用上述四节点 JSON 入口或历史样本，不宣称纯协议栈归因、生产容量或隔离等价。
 
 ### B-PEER-CHAOS-ENG：持续流量中的四实例故障隔离与恢复 {#b-peer-chaos-eng}
 
@@ -1197,6 +1198,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **#212 后续：** [可变文件的请求与确认](evidence/native-file-handoff.md) 对照标量和散读、精确写入、宿主 RAM 屏障与显式新树发布；不更改原门禁或为 `:rw` 延迟确认。
 - **物理核心准入：** [队列交接](evidence/native-queue-handoff.md)用同核 SMT 线程与不同核心分别核验协商。在仅允许同一物理核心的条件下，比较两版均请求交接时的热读与写加同步；不改变三后端门禁。
 - **自动交接诊断：** 使用同一候选制品，比较 `0` / `1` / `auto` 在连续读写、间歇读上的时间与 CPU 成本；另用 profile 确认协商，回退不得计作成功启用。独立于原 45 项矩阵。
+- **两版读路径归因：** 单 vCPU Rust native 热读或乱序读超过顺序阈值时，在同一 runner 上做 16 个区组，每组以固定种子打乱 `auto`、`1`、`0` 的顺序，各模式内两版本的先后平衡。用单独的 VM 采集两版实际协商与交接/内联计数；证据不参与门禁判定。
 - **[Rust native idle arm 诊断](evidence/native-idle-arm.md)：** 同一宿主和内嵌 guest 制品、同一静态 stdin fixture，Linux x86_64/KVM、1 vCPU/256 MiB。三组为周期 tick（关闭 handoff）、ABI v2 的 50 ms 重试（`PVISOR_DIAG_NATIVE_IDLE_WAKE=0`）和注册 LAPIC 唤醒。先验证唤醒和退出；各组用 fresh VM，固定 CPU affinity，随机交替，按 ready 后 1 秒的整个 runner CPU 时间、arm 到 pause ACK 的延迟分别报告。保留冻结制品摘要和全部样本；不据此推断真实 Agent 完成时间、P99、RAM 或并发容量。
 - **[Rust native wall-clock deadline 诊断](evidence/native-wall-deadline.md)：** 同一制品在 Linux x86_64/KVM、1 vCPU 上随机交替启用／关闭 APIC deadline，两臂均不启用 idle handoff。检查 `timerfd` 和 futex 正确性，分别记录空闲硬件中断、忙时定时器 softirq 和 200 µs `timerfd` 唤醒超时量。不替代默认路径的 45 项门禁；以同一候选另跑一次开启 deadline 的矩阵，单独判定。
 - **[Rust native 短阻塞诊断](evidence/native-short-io.md)：** 固定 Linux x86_64/KVM 单 vCPU，均启用 wall-clock deadline，交替比较 idle 重编程优化前后与按需 worker／抢占 deadline。检查 `timerfd`、管道往返和间隔 1 ms 的热读；分别记录 guest 延迟与整个 runner CPU 时间，不以中断数代替 APIC 写次数，不改默认门禁。

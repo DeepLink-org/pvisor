@@ -92,6 +92,22 @@ impl MuxerRxQ {
 
 pub fn rx_to_pkt(cid: u64, rx: MuxerRx, pkt: &mut VsockPacket) {
     match rx {
+        MuxerRx::ShutdownWrite {
+            local_port,
+            peer_port,
+            fwd_cnt,
+        } => {
+            pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+                .set_src_cid(uapi::VSOCK_HOST_CID)
+                .set_dst_cid(cid)
+                .set_src_port(local_port)
+                .set_dst_port(peer_port)
+                .set_len(0)
+                .set_type(uapi::VSOCK_TYPE_STREAM)
+                .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
+                .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
+                .set_fwd_cnt(fwd_cnt);
+        }
         MuxerRx::Reset {
             local_port,
             peer_port,

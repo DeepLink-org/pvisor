@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// A uniquely owned vsock listener handle; dropping it will close the listener.
-pub(in vsock) struct Listener {
+pub(in crate::net::socket) struct Listener {
     inner: Arc<ListenerInner>,
 }
 
@@ -27,7 +27,7 @@ impl Listener {
     }
 
     /// Accepts one pending connection.
-    pub(in vsock) fn try_accept(&self) -> Result<Connection> {
+    pub(in crate::net::socket) fn try_accept(&self) -> Result<Connection> {
         self.inner.pop_incoming().map(Connection::new)
     }
 
@@ -42,7 +42,7 @@ impl Listener {
     }
 
     /// Returns the currently observable I/O readiness for the listener.
-    pub(in vsock) fn check_io_events(&self) -> IoEvents {
+    pub(in crate::net::socket) fn check_io_events(&self) -> IoEvents {
         self.inner.check_io_events()
     }
 }

@@ -88,7 +88,23 @@ impl TxQueue {
     /// Tries to submit `packet` to the inflight queue immediately, or returns a guard for
     /// submitting the packet to the pending queue.
     pub fn try_send(&mut self, packet: TxPacket) -> Result<(), TxPendingGuard<'_>> {
-        if !self.pending.is_empty() || self.queue.available_desc() == 0 {
+        self.submit(packet, true)
+    }
+
+    /// Submits a burst of already-available packets and notifies the device once.
+    pub fn send_burst<R>(&mut self, submit: impl FnOnce(&mut TxBurst<'_>) -> R) -> R {
+        submit(&mut TxBurst {
+            queue: self,
+            submitted: false,
+        })
+    }
+
+    fn can_submit(&self) -> bool {
+        self.pending.is_empty() && self.queue.available_desc() > 0
+    }
+
+    fn submit(&mut self, packet: TxPacket, notify: bool) -> Result<(), TxPendingGuard<'_>> {
+        if !self.can_submit() {
             return Err(TxPendingGuard {
                 queue: self,
                 packet,
@@ -100,7 +116,9 @@ impl TxQueue {
         debug_assert!(self.inflight[token as usize].is_none());
         self.inflight[token as usize] = Some(packet);
 
-        self.notify_if_needed();
+        if notify {
+            self.notify_if_needed();
+        }
 
         Ok(())
     }
@@ -108,6 +126,28 @@ impl TxQueue {
     fn notify_if_needed(&mut self) {
         if self.queue.should_notify() {
             self.queue.notify();
+        }
+    }
+}
+
+/// Batches transmit notifications until the end of a submission burst.
+pub struct TxBurst<'a> {
+    queue: &'a mut TxQueue,
+    submitted: bool,
+}
+
+impl TxBurst<'_> {
+    /// Submits an available descriptor, or returns a guard for deferred submission.
+    pub fn try_send(&mut self, packet: TxPacket) -> Result<(), TxPendingGuard<'_>> {
+        self.submitted |= self.queue.can_submit();
+        self.queue.submit(packet, false)
+    }
+}
+
+impl Drop for TxBurst<'_> {
+    fn drop(&mut self) {
+        if self.submitted {
+            self.queue.notify_if_needed();
         }
     }
 }
@@ -172,10 +212,22 @@ impl RxQueue {
         })
     }
 
+    /// Delivers ready packets, then notifies the device once for replenished descriptors.
+    pub fn drain(&mut self, mut consume: impl FnMut(RxPacket)) {
+        let mut replenished = false;
+        while let Some(packet) = self.recv() {
+            replenished = true;
+            consume(packet);
+        }
+        if replenished {
+            self.notify_if_needed();
+        }
+    }
+
     /// Returns the next received packet, if any.
     ///
     /// Packets shorter than the mandatory header are discarded before they reach the caller.
-    pub fn recv(&mut self) -> Option<RxPacket> {
+    fn recv(&mut self) -> Option<RxPacket> {
         if self.pending.is_none() {
             self.pending = RxPacket::new_builder().ok();
         }
@@ -196,8 +248,6 @@ impl RxQueue {
         let new_token = self.queue.add_output_bufs(&[new_buffer.inner()]).unwrap();
         debug_assert_eq!(new_token, token);
         self.buffers.put_at(new_token as usize, new_buffer);
-
-        self.notify_if_needed();
 
         Some(buffer.build(len as usize))
     }

@@ -398,6 +398,57 @@ impl<B: Backend> Builder<B> {
                 std::env::var_os("PVISOR_DIAG_NATIVE_TICKLESS").as_deref(),
                 std::env::var_os("PVISOR_DIAG_NATIVE_WALL_DEADLINE").as_deref(),
             ));
+            if let Some(value) = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_INET") {
+                use std::{fmt::Write as _, net::SocketAddrV4};
+                let invalid = || {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid native direct IPv4 route")
+                };
+                let value = value.to_str().ok_or_else(invalid)?;
+                let (role, endpoints) = value.split_once(',').ok_or_else(invalid)?;
+                let (local, remote) = endpoints.split_once(',').ok_or_else(invalid)?;
+                let local = local.parse::<SocketAddrV4>().map_err(|_| invalid())?;
+                let remote = remote.parse::<SocketAddrV4>().map_err(|_| invalid())?;
+                let listen = match role {
+                    "listen" => true,
+                    "connect" => false,
+                    _ => return Err(invalid()),
+                };
+                use crate::devices::virtio::vsock::DIRECT_INET_PORT;
+                if [local, remote].iter().any(|endpoint| {
+                    endpoint.port() == 0 || !endpoint.ip().is_private()
+                }) || !self.vsock_ports.get(&DIRECT_INET_PORT).is_some_and(|(_, is_listener)| *is_listener == listen)
+                {
+                    return Err(invalid());
+                }
+                write!(prolog, " pvisor_direct_inet={role},{local},{remote}").unwrap();
+                if std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some() {
+                    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                        || self.resources.ram_backing.is_some()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "native direct ring requires Linux x86_64 with private guest RAM",
+                        ));
+                    }
+                    let ring = crate::vmm::ram::open_direct_ring()?;
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    {
+                        if self.resources.split_irqchip
+                            || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "shared ring requires the KVM irqchip and no device memory windows",
+                            ));
+                        }
+                        self.resources.direct_ring_bells = Some(
+                            crate::vmm::direct_ring_bells::DirectRingBells::pair(&ring, listen)?,
+                        );
+                    }
+                    self.resources.direct_ring = Some(ring);
+                    prolog.push_str(" pvisor_direct_ring=1");
+                }
+            }
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
                 && std::env::var_os("PVISOR_DIAG_NATIVE_TIMER_STATS").as_deref()
                     == Some(std::ffi::OsStr::new("1"))

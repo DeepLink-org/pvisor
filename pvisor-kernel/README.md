@@ -134,6 +134,8 @@ The VMM copies the image into ordinary guest RAM and reserves the FDT tail.
 Linux ARM KVM hosts without GICv3 fail explicitly for this kernel.
 Captured task streams use raw virtio-serial character devices, separate from
 the primary TTY. PID 1 discovers their names under `/sys/class/virtio-ports`.
+Control sends poll the completion cursor and only synchronize with the device
+when consuming a completion.
 The default console is `hvc0`; `console=ttyS0` selects a serial console when
 available. `/dev/console`, `/dev/tty` and PTYs remain available. Graphical VTs,
 framebuffer devices and evdev are not built. An unsupported or unavailable
@@ -145,6 +147,16 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 `/proc/net/tcp` exposes IPv4 listeners; it does not enumerate established
 connections or provide real queue and timer statistics.
 Do not treat this as Linux syscall or workload compatibility.
+
+The [direct IPv4 stream probe](../crates/pvisor-vm/README.md#experimental-direct-ipv4-stream)
+exercises one host-paired IPv4 tuple over an internal virtio stream. It leaves
+the application socket family and addresses unchanged and does not enable
+direct routing for ordinary workloads.
+
+The virtio stream driver notifies the device once per ready send burst and
+once after replenishing a receive burst. It does not wait for additional
+payload to fill a burst. Standalone control submissions still notify
+immediately, subject to the device's notification suppression flag.
 
 ### Single-vCPU idle handoff
 
@@ -197,8 +209,11 @@ On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
 defaults to `auto`. A request after an idle gap still uses inline metadata
 when available, or ordinary worker notification. Closely spaced requests on
 the same queue can instead poll the used ring briefly; repeated misses back
-off. `0` disables handoff; `1` forces the bounded polling policy, not hardware
-eligibility. Neither mode buffers writes across syscalls. See the
+off. The poll samples only the used cursor. The guest rearms interrupts before
+the synchronized completion read. On an `auto` miss, eligible metadata can
+still complete inline if no worker has claimed it. `0` disables handoff; `1`
+forces the bounded polling policy, not hardware eligibility. Neither mode
+buffers writes across syscalls. See the
 [transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
 
 **IRQ read-to-ack.** For a Rust native guest on Linux x86_64/KVM, the VMM

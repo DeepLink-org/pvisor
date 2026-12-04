@@ -94,7 +94,7 @@ impl ConsoleControl {
             .map_err(|_| VirtioDeviceError::InvalidQueueArgs)?;
         queue.notify();
         for _ in 0..10_000_000 {
-            if queue.pop_used().is_ok() {
+            if queue.used_progress_hint() && queue.pop_used().is_ok() {
                 return Ok(());
             }
             spin_loop();

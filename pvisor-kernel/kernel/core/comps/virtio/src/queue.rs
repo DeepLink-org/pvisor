@@ -371,6 +371,12 @@ impl VirtQueue {
         // Read barrier.
         fence(Ordering::SeqCst);
 
+        self.used_progress_hint()
+    }
+
+    /// Samples the device cursor without reading any completion data.
+    /// Callers must still use `pop_used` to synchronize and consume a reply.
+    pub(crate) fn used_progress_hint(&self) -> bool {
         self.last_used_idx != field_ptr!(&self.used, UsedRing, idx).read_once().unwrap()
     }
 

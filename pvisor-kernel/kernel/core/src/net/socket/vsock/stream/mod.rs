@@ -248,6 +248,9 @@ impl SocketPrivate for VsockStreamSocket {
 impl Socket for VsockStreamSocket {
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let addr = VsockSocketAddr::try_from(socket_addr)?;
+        if addr.port == super::DIRECT_INET_PORT {
+            return_errno!(Errno::EACCES);
+        }
 
         let mut state = self.lock_updated_state();
         let State::Init(init_stream) = state.as_mut() else {
@@ -259,6 +262,9 @@ impl Socket for VsockStreamSocket {
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
         let remote_addr = VsockSocketAddr::try_from(socket_addr)?;
+        if remote_addr.port == super::DIRECT_INET_PORT {
+            return_errno!(Errno::EACCES);
+        }
 
         if let Some(result) = self.start_connect(remote_addr) {
             return result;

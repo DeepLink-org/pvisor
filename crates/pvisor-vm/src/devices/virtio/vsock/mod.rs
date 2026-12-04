@@ -22,6 +22,7 @@ mod unix;
 
 pub use self::defs::uapi::VIRTIO_ID_VSOCK as TYPE_VSOCK;
 pub use self::defs::TsiFlags;
+pub(crate) use self::defs::DIRECT_INET_PORT;
 pub use self::device::Vsock;
 pub use self::muxer::VsockSnapshot;
 
@@ -75,6 +76,7 @@ mod defs {
     pub const MUXER_RXQ_SIZE: usize = 256;
 
     pub const CONN_TX_BUF_SIZE: usize = 8 * 1024 * 1024;
+    pub const DIRECT_INET_PORT: u32 = 0x5056_4950;
     pub const SOCK_STREAM: u16 = 1;
     pub const SOCK_DGRAM: u16 = 2;
 

@@ -16,6 +16,7 @@ pub(crate) fn init() {
     route::init();
     socket::netlink::init();
     socket::vsock::init();
+    socket::ip::init_direct_ring();
 }
 
 /// Lazy init should be called after spawning init thread.

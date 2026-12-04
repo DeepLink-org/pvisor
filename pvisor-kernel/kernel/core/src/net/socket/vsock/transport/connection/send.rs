@@ -28,7 +28,7 @@ impl Connection {
     ///
     /// The method respects both peer receive credit and the connection's pending-byte budget. It
     /// may return `EAGAIN` when either resource is exhausted.
-    pub(in vsock) fn try_send(
+    pub(in crate::net::socket) fn try_send(
         &mut self,
         reader: &mut dyn MultiRead,
         _flags: SendFlags,
@@ -136,29 +136,27 @@ impl Connection {
         let mut num_bytes = 0;
         let mut num_bytes_in_pending = 0;
 
-        for packet_opt in packet_pool.iter_mut() {
-            let Some(packet_builder) = packet_opt.take() else {
-                break;
-            };
+        tx.send_burst(|burst| {
+            for packet_opt in packet_pool.iter_mut() {
+                let Some(packet_builder) = packet_opt.take() else {
+                    break;
+                };
 
-            let nbytes = packet_builder.payload_len();
-            let packet = state.make_tx_packet(&self.inner, packet_builder);
+                let nbytes = packet_builder.payload_len();
+                let packet = state.make_tx_packet(&self.inner, packet_builder);
 
-            match tx.try_send(packet) {
-                Ok(()) => (),
-                Err(pending) => {
+                if let Err(pending) = burst.try_send(packet) {
                     let completion = ReleasePendingBytes {
                         connection: (*self.inner).clone(),
                         bytes: nbytes,
                     };
                     pending.push_pending(Some(Box::new(completion)));
-
                     num_bytes_in_pending += nbytes;
                 }
-            }
 
-            num_bytes += nbytes;
-        }
+                num_bytes += nbytes;
+            }
+        });
 
         let old_pending_bytes = self
             .inner

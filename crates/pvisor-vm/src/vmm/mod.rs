@@ -16,6 +16,8 @@ pub(crate) mod branch_ram;
 pub mod builder;
 pub(crate) mod device_manager;
 pub mod ram;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct_ring_bells;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.

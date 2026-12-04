@@ -6,15 +6,20 @@ use aster_bigtcp::{
     wire::IpEndpoint,
 };
 
-use super::{connected::ConnectedStream, observer::StreamObserver};
+use super::{connected::ConnectedStream, direct::Route, observer::StreamObserver};
 use crate::{
     events::IoEvents,
-    net::iface::{BoundTcpPort, Iface, TcpListener},
+    net::{
+        iface::{BoundTcpPort, Iface, TcpListener},
+        socket::vsock::{self, DirectConnection, DirectListener},
+    },
     prelude::*,
+    process::signal::Pollee,
 };
 
 pub(super) struct ListenStream {
     tcp_listener: TcpListener,
+    direct: Option<(Route, DirectListener)>,
 }
 
 impl ListenStream {
@@ -23,12 +28,27 @@ impl ListenStream {
         backlog: usize,
         option: &RawTcpOption,
         observer: StreamObserver,
+        pollee: &Pollee,
     ) -> Result<Self, (BoundTcpPort, Error)> {
         const SOMAXCONN: usize = 4096;
         let max_conn = SOMAXCONN.min(backlog);
 
+        let endpoint = bound_port.endpoint();
+        let direct = if let Some(route) =
+            Route::configured().filter(|route| route.server && endpoint == route.local)
+        {
+            match vsock::direct_listen(max_conn, pollee) {
+                Ok(listener) => Some((route, listener)),
+                Err(err) => return Err((bound_port, err)),
+            }
+        } else {
+            None
+        };
         match TcpListener::new_listen(bound_port, max_conn, option, observer) {
-            Ok(tcp_listener) => Ok(Self { tcp_listener }),
+            Ok(tcp_listener) => Ok(Self {
+                tcp_listener,
+                direct,
+            }),
             Err((bound_port, ListenError::AddressInUse)) => Err((
                 bound_port,
                 Error::with_message(Errno::EADDRINUSE, "listener key conflicts"),
@@ -36,6 +56,17 @@ impl ListenStream {
             Err((_, err)) => {
                 unreachable!("`new_listen` fails with {:?}, which should not happen", err)
             }
+        }
+    }
+
+    pub(super) fn try_accept_direct(&self) -> Result<Option<(Route, DirectConnection)>> {
+        let Some((route, listener)) = &self.direct else {
+            return Ok(None);
+        };
+        match listener.try_accept() {
+            Ok(connection) => Ok(Some((*route, connection))),
+            Err(err) if err.error() == Errno::EAGAIN => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -56,7 +87,11 @@ impl ListenStream {
     }
 
     pub(super) fn check_io_events(&self) -> IoEvents {
-        let can_accept = self.tcp_listener.can_accept();
+        let can_accept = self.tcp_listener.can_accept()
+            || self
+                .direct
+                .as_ref()
+                .is_some_and(|(_, listener)| listener.check_io_events().contains(IoEvents::IN));
 
         // If network packets come in simultaneously, the socket state may change in the middle.
         // However, the current pollee implementation should be able to handle this race condition.

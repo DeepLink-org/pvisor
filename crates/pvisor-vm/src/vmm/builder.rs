@@ -859,6 +859,13 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         };
         intc = Arc::new(Mutex::new(IrqChipDevice::new(ioapic)));
 
+        #[cfg(target_os = "linux")]
+        if let Some(bells) = &vm_resources.direct_ring_bells {
+            bells
+                .register(vm.fd())
+                .map_err(StartMicrovmError::CreateKvmIrqChip)?;
+        }
+
         attach_legacy_devices(
             &vm,
             vm_resources.split_irqchip,
@@ -1871,6 +1878,12 @@ pub fn create_guest_memory_for_arch<A: crate::backend::Architecture>(
         }
     };
 
+    let guest_mem = if let Some(file) = &vm_resources.direct_ring {
+        crate::vmm::ram::map_direct_ring(guest_mem, file.clone())
+            .map_err(|error| StartMicrovmError::GuestMemoryMmap(error.to_string()))?
+    } else {
+        guest_mem
+    };
     let (guest_mem, entry_addr, initrd_config, cmdline) =
         load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
 

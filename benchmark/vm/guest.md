@@ -122,6 +122,10 @@ VMM 和固件哈希，在新 VM 中交替执行 16 对试次；先后顺序在�
 `PVISOR_BENCH_REVISION_BUILDS` 指向 CI 下载的两个 `benchmark-build-*` 目录，
 其他输入路径与测量相同。未通过项的配对变化下四分位不超过阈值时门禁通过，否则失败；
 `comparison.sequential.json` 保留原始顺序结果，`paired-diagnostic/` 保存全部原始试次。
+若单 vCPU Rust native 热读或乱序读触发复核，`paired-read-handoff/` 另保存同一
+runner 上两版在 `auto`、`1` 和 `0` 下的各 16 对试次；每组随机交替模式，
+并用独立 VM 记录交接协商、
+命中、未命中和内联次数。该诊断不参与门禁判定。
 
 **同一候选的 handoff 对照。** 在上述批次首次执行 `--diagnose` 前另设：
 

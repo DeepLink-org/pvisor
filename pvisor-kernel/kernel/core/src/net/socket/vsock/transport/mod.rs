@@ -27,8 +27,9 @@ mod timer;
 
 use core::time::Duration;
 
-pub(super) use connection::{Connection, connect::ConnectResult};
-pub(super) use listener::Listener;
+pub(in crate::net::socket) use connection::Connection;
+pub(in crate::net::socket) use connection::connect::ConnectResult;
+pub(in crate::net::socket) use listener::Listener;
 pub(super) use port::BoundPort;
 
 // Reference: <https://elixir.bootlin.com/linux/v6.16.8/source/net/vmw_vsock/af_vsock.c#L136>
