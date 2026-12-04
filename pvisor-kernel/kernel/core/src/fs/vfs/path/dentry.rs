@@ -401,15 +401,27 @@ impl DirDentry<'_> {
         name: &str,
         create_inode_fn: impl FnOnce() -> Result<Arc<dyn Inode>>,
     ) -> Result<Arc<Dentry>> {
+        self.create_child_with(name, || create_inode_fn().map(|inode| (inode, ())))
+            .map(|(child, ())| child)
+    }
+
+    pub(super) fn create_child_with<T>(
+        &self,
+        name: &str,
+        create_inode_fn: impl FnOnce() -> Result<(Arc<dyn Inode>, T)>,
+    ) -> Result<(Arc<Dentry>, T)> {
         let children = self.validate_child_absent(name)?;
-        let new_inode = create_inode_fn()?;
+        let (new_inode, extra) = create_inode_fn()?;
         let mut children = children.upgrade();
         let new_child = Dentry::new(
             new_inode,
             DentryOptions::Named((String::from(name), self.this())),
         );
 
-        Ok(self.insert_positive_child(&mut children, name, new_child))
+        Ok((
+            self.insert_positive_child(&mut children, name, new_child),
+            extra,
+        ))
     }
 
     /// Validates that `name` is absent and keeps that result stable for creation.

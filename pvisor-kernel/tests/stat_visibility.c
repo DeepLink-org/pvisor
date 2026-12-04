@@ -73,6 +73,26 @@ static int scan_metadata(const char *method)
     return 0;
 }
 
+static int create_exclusive(void)
+{
+    mode_t previous = umask(0027);
+    for (int i = 0; i < 32; ++i) {
+        char path[32];
+        snprintf(path, sizeof(path), "exclusive-%d", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0666);
+        assert(fd >= 0);
+        assert(write(fd, "new", 3) == 3);
+        assert(open(path, O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 0666) == -1);
+        assert(errno == EEXIST);
+        struct stat st;
+        assert(fstat(fd, &st) == 0 && st.st_size == 3 && (st.st_mode & 0777) == 0640);
+        assert(close(fd) == 0);
+    }
+    umask(previous);
+    puts("EXCLUSIVE_CREATE_OK");
+    return 0;
+}
+
 static void expect_read(int fd, off_t offset, const char *expected)
 {
     unsigned char bytes[16], want[sizeof(bytes)];
@@ -174,6 +194,8 @@ static int wide_directory(unsigned count)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--exclusive-create") == 0)
+        return create_exclusive();
     if (argc == 3 && strcmp(argv[1], "--scan") == 0)
         return scan_metadata(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--wide-dir") == 0)

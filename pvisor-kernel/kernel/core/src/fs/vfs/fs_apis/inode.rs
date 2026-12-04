@@ -478,6 +478,17 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Err(Error::new(Errno::ENOTDIR))
     }
 
+    /// Creates and opens a new regular file atomically, or declines before mutation.
+    fn create_exclusive_open(
+        &self,
+        name: &str,
+        mode: InodeMode,
+        access: AccessMode,
+        flags: StatusFlags,
+    ) -> Option<Result<(Arc<dyn Inode>, Box<dyn PerOpenFileOps>)>> {
+        None
+    }
+
     /// Creates a symbolic-link child inode.
     fn create_symlink(
         &self,

@@ -714,6 +714,10 @@ The nested scan also checks that walking one extra directory costs a `LOOKUP`
 but not a second `GETATTR` per file: the same walk uses the directory lookup
 reply for its search-permission check. No observation crosses a mount change
 or is retained for a later syscall.
+The exclusive-create probe checks that `open(O_CREAT | O_EXCL)` uses FUSE
+`CREATE` rather than separate `MKNOD` and `OPEN` calls, and verifies mode,
+content, and an existing file's non-truncation. `ENOSYS` falls back to the
+separate operations; other server errors propagate.
 These are correctness checks, not timing gates.
 
 ### KVM memory acceptance

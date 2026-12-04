@@ -78,11 +78,25 @@ impl InodeHandle {
                 .transpose()?
         };
 
-        Ok(Self {
+        Ok(Self::from_open_file(
+            path,
+            access_mode,
+            status_flags,
+            open_file,
+        ))
+    }
+
+    pub(in crate::fs) fn from_open_file(
+        path: Path,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        open_file: Option<Box<dyn PerOpenFileOps>>,
+    ) -> Self {
+        Self {
             open_file,
             offset: Mutex::new(0),
             common: FileCommon::new(path, access_mode, status_flags),
-        })
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {

@@ -19,6 +19,7 @@ use aster_fuse::{
     DirentType, EntryReply, FUSE_ROOT_ID, FuseGeneration, FuseNodeId, FuseOpenFlags, LookupCount,
     ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid,
     ops::{
+        create::{CreateOperation, CreateReq},
         link::{LinkOperation, LinkReq},
         mkdir::{MkdirOperation, MkdirReq},
         mknod::{MknodOperation, MknodReq},
@@ -36,13 +37,16 @@ use device_id::DeviceId;
 pub(super) use metadata::metadata_from_attr;
 
 use super::{
+    file::{CachePolicy, VirtioFsFile},
     fs::VirtioFs,
     open_handle::{OpenHandles, VirtioFsOpenHandle},
     valid_until,
 };
 use crate::{
     fs::{
-        file::{AccessMode, InodeMode, InodeType, PerOpenFileOps, StatusFlags, SyncMode},
+        file::{
+            AccessMode, CreationFlags, InodeMode, InodeType, PerOpenFileOps, StatusFlags, SyncMode,
+        },
         utils::DirentVisitor,
         vfs::{
             file_system::FileSystem,
@@ -501,6 +505,56 @@ impl Inode for VirtioFsInode {
         fs.insert_inode_to_cache(&child);
 
         Ok(child)
+    }
+
+    fn create_exclusive_open(
+        &self,
+        name: &str,
+        mode: InodeMode,
+        access: AccessMode,
+        flags: StatusFlags,
+    ) -> Option<Result<(Arc<dyn Inode>, Box<dyn PerOpenFileOps>)>> {
+        let fs = self.fs_ref();
+        let wire_flags =
+            access as u32 | flags.bits() | (CreationFlags::O_CREAT | CreationFlags::O_EXCL).bits();
+        let mode = InodeType::File as u32 | u32::from(mode.bits());
+        let reply = fs.session().do_fuse_op(
+            self.nodeid(),
+            CreateOperation::new(CreateReq::new(wire_flags, mode), name),
+        );
+        let (entry, open) = match reply.map_err(Error::from) {
+            Ok(reply) => reply,
+            Err(err) if err.error() == Errno::ENOSYS => return None,
+            Err(err) => return Some(Err(err)),
+        };
+        let inode = VirtioFsInode::new_from_entry_reply(entry, &fs);
+        let handle = VirtioFsOpenHandle::new(
+            open.fh(),
+            inode.nodeid(),
+            access,
+            flags,
+            open.open_flags(),
+            inode.fs.clone(),
+            ReleaseOptions::new(ReleaseKind::File, ReleaseFlags::RELEASE_FLUSH),
+        );
+        if inode.type_() != InodeType::File {
+            return Some(Err(Error::with_message(
+                Errno::EIO,
+                "virtiofs CREATE did not return a regular file",
+            )));
+        }
+        let policy = if flags.contains(StatusFlags::O_DIRECT)
+            || open.open_flags().contains(FuseOpenFlags::FOPEN_DIRECT_IO)
+        {
+            CachePolicy::Direct
+        } else {
+            inode.open_handles.insert(&handle);
+            CachePolicy::Cached
+        };
+        fs.insert_inode_to_cache(&inode);
+        self.expire_attr_cache();
+        let file = Box::new(VirtioFsFile::new(inode.clone(), handle, policy));
+        Some(Ok((inode, file)))
     }
 
     fn create_symlink(

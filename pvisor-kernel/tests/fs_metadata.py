@@ -71,6 +71,25 @@ def check_statx_requests(binary, guest, output):
     print(f"PASS: metadata scans (LOOKUP, GETATTR): {counts}", flush=True)
 
 
+def check_exclusive_create(binary, guest, output):
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        shutil.copy2(guest, root / "probe")
+        log = output / "exclusive-create.stderr.log"
+        result = profiled_probe(binary, root, log, "--exclusive-create")
+        if result.returncode != 0 or result.stdout != b"EXCLUSIVE_CREATE_OK\n":
+            raise RuntimeError(f"exclusive create: exit {result.returncode}; see {log}")
+        profile = log.read_text()
+        creates = stat_visibility.final_counter(profile, "virtio-fs-protocol", "CREATE")
+        mknods = stat_visibility.final_counter(profile, "virtio-fs-protocol", "MKNOD")
+        if creates != 32 or mknods != 0:
+            raise RuntimeError(f"expected 32 CREATE and no MKNOD, got {creates}/{mknods}")
+        for i in range(32):
+            path = root / f"exclusive-{i}"
+            if path.read_bytes() != b"new" or path.stat().st_mode & 0o777 != 0o640:
+                raise RuntimeError(f"wrong file contents or mode: {path}")
+
+
 def run_wide(binary, guest, output, count):
     with tempfile.TemporaryDirectory(dir=output) as directory:
         root = Path(directory)
@@ -150,6 +169,7 @@ def main():
     vm = args.vm_api.resolve(strict=True)
     stat = args.stat_guest.resolve(strict=True)
     check_statx_requests(vm, stat, output)
+    check_exclusive_create(vm, stat, output)
     small, large = (run_wide(vm, stat, output, n) for n in (1024, 4096))
     expected = 2 * (4096 - 1024)
     if abs((large - small) - expected) > 32:

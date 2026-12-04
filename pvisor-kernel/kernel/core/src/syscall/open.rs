@@ -5,8 +5,7 @@ use crate::{
     fs,
     fs::{
         file::{
-            AccessMode, CreationFlags, FileLike, InodeHandle, InodeMode, InodeType, OpenArgs,
-            StatusFlags,
+            AccessMode, CreationFlags, FileLike, InodeHandle, InodeMode, OpenArgs, StatusFlags,
             file_table::{FdFlags, RawFileDesc},
         },
         vfs::{
@@ -115,15 +114,7 @@ fn do_open(
             }
 
             let (parent, tail_name) = result.into_parent_and_basename();
-            let new_path = parent.new_child(&tail_name, InodeType::File, open_args.inode_mode)?;
-            fs::vfs::notify::on_create(&parent, || tail_name.clone());
-
-            // Don't check access mode for newly created file.
-            Arc::new(InodeHandle::new_unchecked_access(
-                new_path,
-                open_args.access_mode,
-                open_args.status_flags,
-            )?)
+            Arc::new(parent.create_open_child(&tail_name, open_args)?)
         }
     };
 

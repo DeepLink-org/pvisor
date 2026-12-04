@@ -86,6 +86,38 @@ impl Path {
         Ok(Self::new(self.mount.clone(), new_child_dentry))
     }
 
+    pub(crate) fn create_open_child(&self, name: &str, args: OpenArgs) -> Result<InodeHandle> {
+        let directory = self.dentry.as_dir_dentry_or_err()?;
+        self.check_dir_entry_mutation()?;
+        let (child, opened) = directory.create_child_with(name, || {
+            let inode = directory.inode();
+            if args.creation_flags.contains(CreationFlags::O_EXCL)
+                && let Some(result) = inode.create_exclusive_open(
+                    name,
+                    args.inode_mode,
+                    args.access_mode,
+                    args.status_flags,
+                )
+            {
+                return result.map(|(inode, file)| (inode, Some(file)));
+            }
+            inode
+                .create(&directory, name, InodeType::File, args.inode_mode)
+                .map(|inode| (inode, None))
+        })?;
+        crate::fs::vfs::notify::on_create(self, || name.to_string());
+        let path = Self::new(self.mount.clone(), child);
+        match opened {
+            Some(file) => Ok(InodeHandle::from_open_file(
+                path,
+                args.access_mode,
+                args.status_flags,
+                Some(file),
+            )),
+            None => InodeHandle::new_unchecked_access(path, args.access_mode, args.status_flags),
+        }
+    }
+
     /// Creates a new symbolic-link child `Path` in a file system.
     ///
     /// Use this API instead of [`Self::new_child`] when creating symbolic
