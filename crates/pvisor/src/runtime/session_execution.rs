@@ -43,6 +43,52 @@ pub(crate) const STATE: &str = "session.json";
 const ROOT: &str = "execution-session-root.json";
 const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Watch the directory because durable publication replaces the record inode.
+#[cfg(target_os = "linux")]
+struct SessionChanges(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+#[cfg(target_os = "linux")]
+impl SessionChanges {
+    fn new(root: &Path) -> std::io::Result<Self> {
+        use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+        let root = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+        // SAFETY: inotify_init1 returns a new descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is newly owned and root is a live NUL-terminated path.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mask = libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF;
+        if unsafe { libc::inotify_add_watch(fd, root.as_ptr(), mask) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(tokio::io::unix::AsyncFd::new(owned)?))
+    }
+
+    async fn changed(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut buffer = [0u8; 4096];
+        loop {
+            let mut ready = self.0.readable().await?;
+            if let Ok(result) = ready.try_io(|fd| {
+                // SAFETY: the buffer is live and writable for its stated length.
+                let n =
+                    unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+                if n > 0 {
+                    Ok(())
+                } else if n == 0 {
+                    Err(std::io::ErrorKind::UnexpectedEof.into())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }) {
+                return result;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capture {
     pub checkpoint: ExecutionCheckpoint,
@@ -466,6 +512,8 @@ pub(crate) async fn capture(
                 previous.suspend == suspend && previous.ram_storage == ram_storage,
                 "REQUEST_ID_CONFLICT: request options changed"
             );
+            #[cfg(target_os = "linux")]
+            let mut changes = SessionChanges::new(&session.root).ok();
             loop {
                 let lease = session.lock_wait().await?;
                 let current = session.current()?;
@@ -488,6 +536,14 @@ pub(crate) async fn capture(
                     "EXECUTION_UNKNOWN: Execution ended before capture acknowledgement"
                 );
                 drop(lease);
+                #[cfg(target_os = "linux")]
+                if let Some(watch) = &changes {
+                    // Reconcile even if the filesystem drops notifications.
+                    match tokio::time::timeout(Duration::from_millis(250), watch.changed()).await {
+                        Ok(Err(_)) => changes = None,
+                        _ => continue,
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         } else if session.state() == SessionState::Suspended {
@@ -642,6 +698,26 @@ mod tests {
     use super::*;
     use crate::runtime::host_transport::{read_host_frame, write_host_frame};
     use pvisor_core::host_protocol::AgentCtlHostResponse;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn session_change_watch_survives_atomic_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join(STATE);
+        std::fs::write(&state, b"old").unwrap();
+        let watch = SessionChanges::new(directory.path()).unwrap();
+        for value in [b"first".as_slice(), b"second"] {
+            let pending = directory.path().join("pending");
+            std::fs::write(&pending, value).unwrap();
+            // Publication may race between the state check and awaiting the watch.
+            std::fs::rename(pending, &state).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read(&state).unwrap(), value);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn session_lease_wait_has_a_deadline_and_does_not_steal_a_live_lease() {

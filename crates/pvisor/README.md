@@ -189,6 +189,10 @@ ownership metadata, not another lifecycle or the owner of health configuration.
 Task checkpoint transitions remain private to their profile. Review/apply do not
 become mandatory for ordinary container writable layers.
 
+On Linux, a duplicate task checkpoint request watches for atomic replacement of
+the Session record and rereads it under the execution lease. Notifications are
+wakeups, not completion evidence; periodic reconciliation covers missed events.
+
 Task and container profiles select their backend execution drivers, control
 transports and storage roots. `execution-session-root.json` links a stage to
 the Session root.

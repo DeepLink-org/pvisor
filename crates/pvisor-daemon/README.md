@@ -832,8 +832,9 @@ Install SDK `opensandbox==1.1.0`. Both server-proxy and endpoint-header modes
 work. The managed adapter supervises the real execd with `--init` and bridges
 guest CID 3 port 44772 without interpreting command/SSE/file traffic. Execd
 starts gated on the supervisor's runtime-init handshake; create waits for real `/ping` and bound, initialized `/ready`,
-as well as acknowledged native controls. Parent startup polling is 5 ms rather
-than a fixed 100 ms; no check is bypassed and no warm VM is handed to another user.
+as well as acknowledged native controls. Readiness is confirmed over a single
+authenticated Inspect exchange; no check is bypassed and no warm VM is handed
+to another user.
 
 The managed profile uses a **native capability adapter** on port 18080, not
 upstream egress. Its `/healthz` checks actual guest execd readiness; all policy
@@ -1012,11 +1013,11 @@ physical-memory budget.
 
 The launch callback joins the identity-bound cgroup **before exec**, using a pre-opened `cgroup.procs` FD under the owner lock and checking started/deletion/tombstone markers. Supervisor startup verifies membership instead of moving an already-running Tokio process; supervisor/Tokio allocations and subsequent VM/helper children are charged inside the sandbox budget. Direct hidden-command invocation outside that cgroup fails closed.
 
-On create, the supervisor wakes the daemon over a private Unix socket once live
-VM controls and guest services are initialized. The daemon no longer polls
-while the VM boots. It still confirms the live sandbox with an authenticated
-Inspect before returning `Running`. The wakeup socket is not a lifecycle lease:
-a supervisor continues to serve its control socket if the creating daemon exits.
+On create, the supervisor wakes the daemon over a private Unix socket when it
+can accept control requests. The daemon sends one authenticated startup Inspect.
+The supervisor retries live readiness probes within the startup deadline and
+only returns `Running` after checking services and cgroup limits. A disconnected
+Inspect client stops the wait, not the supervisor.
 
 ### Opt-in VM warm pool
 

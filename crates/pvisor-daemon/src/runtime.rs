@@ -398,27 +398,28 @@ impl NativeRuntime {
     }
 
     async fn request(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
+        timeout(CONTROL_TIMEOUT, self.exchange(identity, operation))
+            .await
+            .context("supervisor control timed out; retain sandbox and reconcile")?
+    }
+
+    async fn exchange(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
         let directory = self.directory(&identity.spec.id)?;
-        timeout(CONTROL_TIMEOUT, async {
-            let mut stream = UnixStream::connect(directory.join("control.sock"))
-                .await
-                .context("supervisor control unavailable; retain sandbox and reconcile")?;
-            authorize_host_peer(&stream)?;
-            // Never resolve an unspecified target to the current instance.
-            // run.json is published once and binds the same Execution across restart.
-            let record: RunRecord = read_json(&directory.join("run.json"))?;
-            ensure!(
-                record.generation == identity.generation,
-                "native run generation mismatch"
-            );
-            let request = supervisor_request(identity, &record.execution_id, operation);
-            request.validate()?;
-            send_frame(&mut stream, &request).await?;
-            let response: Response = receive_frame(&mut stream).await?;
-            validate_reply(identity, &request, response)
-        })
-        .await
-        .context("supervisor control timed out; retain sandbox and reconcile")?
+        let mut stream = UnixStream::connect(directory.join("control.sock"))
+            .await
+            .context("supervisor control unavailable; retain sandbox and reconcile")?;
+        authorize_host_peer(&stream)?;
+        // run.json binds the same Execution across restart.
+        let record: RunRecord = read_json(&directory.join("run.json"))?;
+        ensure!(
+            record.generation == identity.generation,
+            "native run generation mismatch"
+        );
+        let request = supervisor_request(identity, &record.execution_id, operation);
+        request.validate()?;
+        send_frame(&mut stream, &request).await?;
+        let response: Response = receive_frame(&mut stream).await?;
+        validate_reply(identity, &request, response)
     }
 
     fn group(&self, identity: &Identity) -> Result<Option<Group>> {
@@ -1069,10 +1070,7 @@ impl NativeRuntimeService for NativeRuntime {
                 bail!("native envd initialization failed: {initialized:?}");
             }
         }
-        let mut native_service_unconfirmed = identity.image.native_guest;
-        if !native_service_unconfirmed {
-            record_startup(sandbox_dir, &startup_clock, &mut startup);
-        }
+        let mut startup_deadline = Some(tokio::time::Instant::now() + READY_TIMEOUT);
         notify_startup(sandbox_dir).await;
         // Handle remains in this durable owner. Native transitions are serialized
         // independently of daemon lifetimes, even across IPC client disconnects.
@@ -1091,13 +1089,28 @@ impl NativeRuntimeService for NativeRuntime {
                         continue;
                     }
                     let deleted = matches!(request.command.operation, Operation::Terminate);
-                    let inspect = matches!(request.command.operation, Operation::Inspect);
-                    let result = execute_control(&service, &identity, sandbox_dir,
-                        &client, &endpoints, request.command.operation).await;
-                    if native_service_unconfirmed && inspect && matches!(result, Ok((RuntimeState::Running, _))) {
-                        record_startup(sandbox_dir, &startup_clock, &mut startup);
-                        native_service_unconfirmed = false;
-                    }
+                    let result = if matches!(request.command.operation, Operation::Inspect)
+                        && let Some(deadline) = startup_deadline.filter(|deadline| *deadline > tokio::time::Instant::now())
+                    {
+                        let observation = tokio::select! {
+                            result = wait_for_startup_inspect(&mut stream, deadline, || {
+                                execute_control(&service, &identity, sandbox_dir, &client, &endpoints, Operation::Inspect)
+                            }) => result,
+                            _ = publications.join_next() => {
+                                service.dispatch(HostExecutionCommand::Terminate).await?;
+                                let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
+                                bail!("native publication failed");
+                            }
+                        };
+                        if matches!(observation, Ok((RuntimeState::Running, _))) {
+                            startup_deadline = None;
+                            record_startup(sandbox_dir, &startup_clock, &mut startup);
+                        }
+                        observation
+                    } else {
+                        execute_control(&service, &identity, sandbox_dir,
+                            &client, &endpoints, request.command.operation).await
+                    };
                     let mut reply = Response {
                         version: AGENTCTL_HOST_VERSION, request_id: request.request_id,
                         result: result.map(|(state, endpoint)| HostSupervisorResult {
@@ -1221,14 +1234,31 @@ async fn confirm_startup(
     wait_startup_signal(listener).await?;
     // The wakeup is not readiness proof. Inspect still checks live state,
     // the guest service binding and the sandbox's cgroup limits.
-    loop {
-        match runtime.request(identity, Operation::Inspect).await {
-            Ok(reply) if reply.state == Some(RuntimeState::Running) => return Ok(()),
-            Ok(reply) if reply.state == Some(RuntimeState::Stopped) => {
-                bail!("native run stopped during startup")
+    // The caller's overall readiness deadline covers the single exchange.
+    let reply = runtime.exchange(identity, Operation::Inspect).await?;
+    ensure!(
+        reply.state == Some(RuntimeState::Running),
+        "native run not running after startup notification"
+    );
+    Ok(())
+}
+
+async fn wait_for_startup_inspect(
+    stream: &mut UnixStream,
+    deadline: tokio::time::Instant,
+    mut inspect: impl AsyncFnMut() -> Result<(RuntimeState, Option<String>)>,
+) -> Result<(RuntimeState, Option<String>)> {
+    let mut extra = [0];
+    tokio::select! {
+        result = tokio::time::timeout_at(deadline, async {
+            loop {
+                match inspect().await {
+                    Ok(result @ (RuntimeState::Running | RuntimeState::Stopped | RuntimeState::Missing, _)) => return result,
+                    _ => sleep(Duration::from_millis(5)).await,
+                }
             }
-            _ => sleep(Duration::from_millis(5)).await,
-        }
+        }) => Ok(result.context("startup Inspect timed out")?),
+        _ = tokio::io::AsyncReadExt::read(stream, &mut extra) => bail!("startup Inspect client disconnected or sent extra data"),
     }
 }
 
@@ -2913,6 +2943,48 @@ mod tests {
             .unwrap();
             assert_eq!(confirmed.is_ok(), state == HostSupervisorState::Running);
         }
+    }
+
+    #[tokio::test]
+    async fn startup_inspect_waits_for_services_on_the_same_connection() {
+        let (_client, mut server) = UnixStream::pair().unwrap();
+        let mut attempts = 0;
+        let (state, _) = timeout(
+            Duration::from_secs(2),
+            wait_for_startup_inspect(
+                &mut server,
+                tokio::time::Instant::now() + READY_TIMEOUT,
+                async || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        bail!("service not ready");
+                    }
+                    Ok((RuntimeState::Running, None))
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(state == RuntimeState::Running);
+    }
+
+    #[tokio::test]
+    async fn startup_inspect_does_not_block_owner_after_client_disconnects() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        drop(client);
+        let result = timeout(
+            Duration::from_secs(2),
+            wait_for_startup_inspect(
+                &mut server,
+                tokio::time::Instant::now() + READY_TIMEOUT,
+                std::future::pending,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 
     #[tokio::test]
