@@ -9,11 +9,6 @@ on:
         type: choice
         options: [normal, strict]
         default: normal
-  push:
-    branches: [main, develop, next]
-  pull_request:
-    branches: [main, develop, next]
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

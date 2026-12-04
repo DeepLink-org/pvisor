@@ -3,25 +3,6 @@ name: pVisor Benchmark
 on:
   push:
     branches: [main, develop, next]
-    paths:
-      - 'Cargo.*'
-      - '.cargo/**'
-      - 'crates/**'
-      - 'fw/**'
-      - 'pvisor-kernel/**'
-      - 'rust-toolchain.toml'
-      - 'scripts/packaging/**'
-      - 'vendor/**'
-      - 'benchmark/**'
-      - 'mise.toml'
-      - 'mise.lock'
-      - 'tests/tasks.toml'
-      - 'scripts/tasks/**'
-      - 'tests/tasks/**'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - '.github/actions/setup-build-env/**'
-      - '.github/workflows/pvisor-benchmark.yml'
   pull_request:
     # A required check must also complete on documentation-only PRs.
     branches: [main, develop, next]
@@ -35,6 +16,26 @@ permissions:
   contents: read
 
 jobs:
+  repository-checks:
+    name: Repository cleanliness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check committed whitespace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            git diff --check "$BASE_SHA" HEAD
+          else
+            git show --format= --check HEAD
+          fi
+
   build:
     name: Build benchmark / ${{ matrix.cohort }}
     runs-on: ubuntu-latest
@@ -114,7 +115,8 @@ jobs:
 
   compare:
     name: Process and Run Bundle report
-    needs: build
+    needs: [build, vm-guest]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -401,3 +403,27 @@ jobs:
       actions: read
       pull-requests: write
     uses: ./.github/workflows/vm-guest-comment.yml
+
+  product-tests:
+    name: Product tests after benchmarks
+    needs: [vm-guest, compare]
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+
+  ci:
+    name: CI
+    needs: [repository-checks, build, vm-guest, compare, product-tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require repository checks, benchmarks and product tests
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in ${RESULTS}; do
+            if [[ "$result" != success ]]; then
+              echo "A required CI phase finished with: $result" >&2
+              exit 1
+            fi
+          done

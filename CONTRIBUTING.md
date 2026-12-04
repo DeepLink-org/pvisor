@@ -108,5 +108,14 @@ unchanged. Details: [testing](https://deeplinknext.github.io/pVisor/community/te
 - Update the documentation that owns the behavior you changed, and keep
   `docs/README.md` conventions (one canonical page per subject).
 
+For pull requests and pushes to `main`, `develop`, and `next`, the
+[benchmark workflow](.github/workflows/pvisor-benchmark.yml) builds the baseline
+and candidate in parallel. The VM benchmark gates run before the process report
+and product test shards, even when a benchmark reports a regression. Repository
+cleanliness and documentation checks can run independently. The final `CI`
+check requires both the performance and correctness phases. The standalone
+[`CI` workflow](.github/workflows/ci.yml) remains callable for releases and
+available for manual correctness-only runs.
+
 By contributing you agree that your contributions are licensed under the
 [Apache License 2.0](LICENSE).
