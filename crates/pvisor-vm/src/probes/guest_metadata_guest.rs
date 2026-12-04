@@ -2192,6 +2192,53 @@ fn check_pinned_lower_handle() {
     assert_eq!(fs::read(path).unwrap(), b"replacement");
 }
 
+fn check_stage_private_scratch() {
+    use std::io::Write;
+
+    let mut scratch = fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open("/scratch/private")
+        .unwrap();
+    for _ in 0..128 {
+        scratch.write_all(&[b'x'; 1024]).unwrap();
+    }
+    for block in (0..128).rev() {
+        scratch.write_all_at(&[b'y'; 1024], block * 1024).unwrap();
+    }
+    scratch.rewind().unwrap();
+    let mut staged = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open("/pending")
+        .unwrap();
+    assert_eq!(std::io::copy(&mut scratch, &mut staged).unwrap(), 128 * 1024);
+    staged.sync_all().unwrap();
+    close_checked(staged);
+    fs::rename("/pending", "/published").unwrap();
+    File::open("/").unwrap().sync_all().unwrap();
+    assert_eq!(fs::read("/published").unwrap(), vec![b'y'; 128 * 1024]);
+
+    fs::hard_link("/published", "/alias").unwrap();
+    let reader = File::open("/published").unwrap();
+    for _ in 0..32 {
+        let mut bytes = [0; 5];
+        reader.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"yyyyy");
+    }
+    let writer = fs::OpenOptions::new().write(true).open("/alias").unwrap();
+    writer.set_len(2).unwrap();
+    assert_eq!(pread_bytes(&reader, 2), b"yy");
+    writer.set_len(128 * 1024).unwrap();
+    writer.write_all_at(&vec![b'y'; 128 * 1024], 0).unwrap();
+    writer.sync_all().unwrap();
+    close_checked(writer);
+    close_checked(reader);
+    fs::remove_file("/alias").unwrap();
+    File::open("/").unwrap().sync_all().unwrap();
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode == "pinned-lower-fd" {
@@ -2234,6 +2281,11 @@ fn main() {
         let upper = File::open("/stage-input").unwrap();
         assert_eq!(pread_bytes(&upper, 5), b"upper");
         close_checked(upper);
+        println!("GUEST_METADATA_PASS {mode}");
+        return;
+    }
+    if mode == "stage-private-scratch" {
+        check_stage_private_scratch();
         println!("GUEST_METADATA_PASS {mode}");
         return;
     }

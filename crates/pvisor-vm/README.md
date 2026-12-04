@@ -922,6 +922,17 @@ the lower, copies it up through a writable open, syncs the write, and reads and
 closes the upper. Compare final protocol counters: only the upper read-only
 close should lose its `FLUSH`; `FSYNC` and `RELEASE` must remain.
 
+The `stage-private-scratch` probe uses the supervisor's bounded guest tmpfs
+for intermediate writes and overwrites. It copies the final bytes to a stage
+temporary file, syncs it, renames it into place, and syncs the parent directory.
+The host checks the published bytes and that the intermediate file never
+entered upper. The guest also checks that an existing reader observes
+truncation through an upper hardlink. Upper ownership alone does not make
+these writable objects eligible for immutable read caching.
+Use the VM session's provisioned `TMPDIR` for rebuildable intermediates when
+available. Keep artifacts intended for `review/apply` in the staged workspace;
+the tmpfs mount itself is volatile and does not participate in apply.
+
 The preference adds no serialized cache object or handle field. Restore keeps
 the existing backing identity/content checks and guest RAM pages. Future OPENs
 use the newly constructed device's preference and saved lower declarations;
