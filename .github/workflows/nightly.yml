@@ -133,7 +133,8 @@ jobs:
         run: |
           title="Nightly Terminal-Bench trajectory replay failed"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
-          body=$(printf 'Terminal-Bench trajectory replay failed on `%s`.\n\n[Workflow run and shard artifacts](%s)' "$GITHUB_SHA" "$run_url")
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          body=$(printf 'Terminal-Bench trajectory replay failed on [%s](%s).\n\n[Workflow run and shard artifacts](%s)' "$GITHUB_SHA" "$commit_url" "$run_url")
           issue=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" |
             jq -s -r --arg title "$title" 'map(.[]) | map(select(.pull_request == null and .title == $title)) | first | .number // empty')
           if [[ -n "$issue" ]]; then
