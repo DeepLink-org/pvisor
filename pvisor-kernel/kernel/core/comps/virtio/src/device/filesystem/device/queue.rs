@@ -201,7 +201,13 @@ impl FsRequestQueue {
                 if !poll {
                     return Some(None);
                 }
-                for _ in 0..512 {
+                // Metadata can fall back to inline dispatch after polling.
+                let budget = if metadata && matches!(self.mode, SubmitMode::Auto { .. }) {
+                    256
+                } else {
+                    512
+                };
+                for _ in 0..budget {
                     if inner.queue.used_progress_hint() {
                         break;
                     }
