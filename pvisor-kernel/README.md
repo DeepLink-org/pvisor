@@ -134,6 +134,8 @@ The VMM copies the image into ordinary guest RAM and reserves the FDT tail.
 Linux ARM KVM hosts without GICv3 fail explicitly for this kernel.
 Captured task streams use raw virtio-serial character devices, separate from
 the primary TTY. PID 1 discovers their names under `/sys/class/virtio-ports`.
+Control sends poll the completion cursor and only synchronize with the device
+when consuming a completion.
 The default console is `hvc0`; `console=ttyS0` selects a serial console when
 available. `/dev/console`, `/dev/tty` and PTYs remain available. Graphical VTs,
 framebuffer devices and evdev are not built. An unsupported or unavailable
