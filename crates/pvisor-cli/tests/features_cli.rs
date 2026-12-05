@@ -55,7 +55,10 @@ fn listing_synonyms_json_and_explicit_enable_are_local() {
             String::from_utf8_lossy(&output.stderr)
         );
         let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[1]["name"], "pvisor-fair");
+        assert_eq!(rows[1]["default"], false);
+        assert_eq!(rows[1]["enabled"], false);
         assert_eq!(rows[0]["name"], "workload-aware-memory-offloading");
         assert_eq!(rows[0]["stage"], "experimental");
         assert_eq!(rows[0]["default"], false);
@@ -66,6 +69,16 @@ fn listing_synonyms_json_and_explicit_enable_are_local() {
                 .unwrap()
                 .contains("EXP-001 M0")
         );
+    }
+}
+
+#[test]
+fn pvisor_fair_is_selected_independently_of_memory_observation() {
+    let output = cli(&["feature", "list", "--json", "--feature", "pvisor-fair"]);
+    assert!(output.status.success());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for row in rows {
+        assert_eq!(row["enabled"], row["name"] == "pvisor-fair");
     }
 }
 

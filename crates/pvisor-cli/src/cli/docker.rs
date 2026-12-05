@@ -244,6 +244,9 @@ pub(super) struct Run {
     /// Enable cooperative daemon memory controls (Linux); does not enable automatic offload.
     #[arg(long, conflicts_with_all = ["memory_pool", "shared_memory_pool", "shared_kernel_base", "branchable"])]
     managed_memory: bool,
+    /// Require the active Linux pvisor_fair policy for this image VM's vCPU threads.
+    #[arg(long)]
+    sched_ext: bool,
     /// Use the same-user shared memory pool, starting its daemon if needed (--memory-pool auto).
     #[arg(short = 'M', conflicts_with = "memory_pool")]
     shared_memory_pool: bool,
@@ -304,6 +307,7 @@ impl Run {
             memory,
             memory_pool,
             managed_memory,
+            sched_ext,
             shared_memory_pool,
             shared_kernel_base,
             network,
@@ -328,6 +332,7 @@ impl Run {
                 memory_pool.is_some() || shared_memory_pool,
             ),
             ("--managed-memory", managed_memory),
+            ("--sched-ext", sched_ext),
             ("--shared-kernel-base", shared_kernel_base.is_some()),
             ("--ip", ip.is_some()),
             ("--label", !labels.is_empty()),
@@ -785,6 +790,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
                     .map(super::daemon::resolve_pool)
                     .transpose()?,
                 managed_memory: args.managed_memory,
+                sched_ext: args.sched_ext,
                 shared_kernel_base: args.shared_kernel_base,
                 auto_remove: args.rm,
                 interactive: args.interactive,

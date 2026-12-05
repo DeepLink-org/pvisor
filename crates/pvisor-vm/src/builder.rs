@@ -79,6 +79,11 @@ impl<B: Backend> Builder<B> {
     pub(crate) fn guest_idle_handoff(&mut self) -> io::Result<()> {
         self.guest_idle_handoff_with_policy(false, std::time::Duration::from_secs(1))
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_pvisor_fair(&mut self) -> io::Result<()> {
+        self.resources.sched_ext_generation = Some(crate::sched_ext::generation()?);
+        Ok(())
+    }
     pub(crate) fn guest_idle_handoff_with_policy(
         &mut self,
         disable_proactive_compaction: bool,

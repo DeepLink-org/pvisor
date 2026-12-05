@@ -10,6 +10,7 @@ fn id(n: u128) -> String {
 }
 fn config() -> Config {
     Config {
+        max_tool_dispatches: None,
         memory_bytes: 20,
         high_bytes: 18,
         low_bytes: 14,
@@ -21,6 +22,12 @@ fn config() -> Config {
         cgroup_root: "/sys/fs/cgroup/test".into(),
     }
 }
+impl Policy {
+    fn acquire(&mut self, id: &str, token: String) -> anyhow::Result<()> {
+        self.acquire_tool(id, token, crate::api::PressureToolClass::Background)
+    }
+}
+
 fn pair() -> Policy {
     let mut p = Policy::new(config()).unwrap();
     for n in 1..=2 {
@@ -35,6 +42,88 @@ fn pair() -> Policy {
 }
 fn charges(a: u64, b: u64) -> BTreeMap<String, u64> {
     [(id(1), a), (id(2), b)].into()
+}
+
+#[test]
+fn dispatch_requires_a_free_slot_exact_token_and_memory_readiness() {
+    use crate::api::PressureToolClass::{Background, Interactive};
+    let mut p = Policy::new(Config {
+        max_tool_dispatches: Some(1),
+        ..config()
+    })
+    .unwrap();
+    let samples = (1..=4).map(|n| (id(n), 1)).collect();
+    for n in 1..=4 {
+        p.reserve(id(n), 1).unwrap();
+    }
+    p.plan(0, &BTreeMap::new()).unwrap();
+    for n in 1..=4 {
+        p.bound(&id(n)).unwrap();
+        p.wait(&id(n), None).unwrap();
+    }
+    p.acquire_tool(&id(1), id(101), Background).unwrap();
+    p.plan(4, &samples).unwrap();
+    for (n, class) in [(2, Background), (3, Interactive), (4, Interactive)] {
+        p.acquire_tool(&id(n), id(100 + n), class).unwrap();
+    }
+    p.plan(4, &samples).unwrap();
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Ready);
+    assert!((2..=4).all(|n| p.snapshot.entries[&id(n)].state == State::DispatchQueued));
+    assert!(p.wait(&id(3), Some(id(103))).is_err());
+    assert!(p.wait(&id(1), Some(id(102))).is_err());
+    assert!(p.acquire_tool(&id(2), id(102), Interactive).is_err());
+    p.acquire_tool(&id(2), id(102), Background).unwrap();
+    p.wait(&id(1), Some(id(101))).unwrap();
+    assert!(p.plan(4, &BTreeMap::new()).is_err());
+    assert_eq!(p.snapshot.entries[&id(3)].state, State::DispatchQueued);
+    // First contested slot goes to interactive, next to the older background tool.
+    for n in [3, 2, 4] {
+        p.plan(4, &samples).unwrap();
+        assert_eq!(p.snapshot.entries[&id(n)].state, State::Ready);
+        assert_eq!(
+            p.snapshot
+                .entries
+                .values()
+                .filter(|e| e.state == State::Ready)
+                .count(),
+            1
+        );
+        p.wait(&id(n), Some(id(100 + n))).unwrap();
+    }
+}
+
+#[test]
+fn native_resume_does_not_bypass_the_dispatch_limit() {
+    let mut p = pair();
+    p.config.max_tool_dispatches = Some(1);
+    p.acquire(&id(1), id(101)).unwrap();
+    assert_eq!(
+        p.plan(19, &charges(8, 8)).unwrap(),
+        [Action::Offload(id(2))]
+    );
+    p.finish(Action::Offload(id(2)), Ok(()));
+    p.acquire(&id(2), id(102)).unwrap();
+    assert_eq!(p.plan(8, &charges(8, 0)).unwrap(), [Action::Resume(id(2))]);
+    p.finish(Action::Resume(id(2)), Ok(()));
+    p.plan(16, &charges(8, 8)).unwrap();
+    assert_eq!(p.snapshot.entries[&id(1)].state, State::Ready);
+    assert_eq!(p.snapshot.entries[&id(2)].state, State::DispatchQueued);
+    p.release(&id(1)).unwrap();
+    p.plan(8, &charges(0, 8)).unwrap();
+    assert_eq!(p.snapshot.entries[&id(2)].state, State::Ready);
+}
+
+#[test]
+fn invalid_dispatch_limit_is_rejected() {
+    for limit in [0, 1025] {
+        assert!(
+            Policy::new(Config {
+                max_tool_dispatches: Some(limit),
+                ..config()
+            })
+            .is_err()
+        );
+    }
 }
 
 #[test]

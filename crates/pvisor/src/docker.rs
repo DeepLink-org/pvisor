@@ -350,6 +350,9 @@ pub struct Create {
     /// False preserves ordinary launch behavior; this does not enable a timer.
     #[serde(default)]
     pub managed_memory: bool,
+    /// Require this VM's vCPUs to use the installed pvisor_fair host scheduler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sched_ext: bool,
     /// Optional private shared boot-kernel directory on Apple Silicon macOS.
     /// Equal firmware bytes map one read-only inode with private COW writes.
     /// Canonicalized at creation, retained across start, and excluded from guest
@@ -1134,6 +1137,10 @@ impl Store {
     ) -> anyhow::Result<Instance> {
         lifecycle::validate(&config)?;
         managed::validate_config(&config)?;
+        ensure!(
+            !config.sched_ext || cfg!(target_os = "linux"),
+            "--sched-ext requires Linux/KVM"
+        );
         staging::validate_mounts(&mut config)?;
         if let Some(platform) = &config.platform {
             require_native_platform(platform)?;
@@ -2898,6 +2905,9 @@ fn run_vm<Backing>(
     // Pins must outlive the VMM and its filesystem workers.
     let mut file_shares = Vec::new();
     let mut vm = VmBuilder::new(instance.config.cpus, instance.config.memory_mib)?;
+    if instance.config.sched_ext {
+        vm.require_pvisor_fair()?;
+    }
     if VmPlatform::embedded_kernel().is_none() {
         vm.set_firmware_path(VmPlatform::resolve_firmware_path(None)?)?;
     }
@@ -4228,6 +4238,7 @@ mod tests {
             memory_mib: 128,
             memory_pool: None,
             managed_memory: false,
+            sched_ext: false,
             shared_kernel_base: None,
             auto_remove: false,
             interactive: false,

@@ -193,6 +193,22 @@ pub trait VmConfiguration: Sized {
     /// configuration: its bytes are embedded at build time, never loaded from
     /// this file or a runtime environment path. It never falls back to Linux.
     fn set_firmware_path(&mut self, path: PathBuf) -> io::Result<()>;
+    /// Opt this VM's vCPU threads into the currently attached Linux `pvisor_fair`
+    /// policy. Default is off. Pins its generation; boot fails if registration
+    /// or readback fails. Other threads and guest CPU topology are unchanged.
+    /// Requires a dedicated Linux node with no CPU quota on the VMM; callers
+    /// must fence concurrent enrollment to the policy's capacity. An unavailable
+    /// policy or unsupported platform is an error; configuration is unchanged.
+    /// Policy removal after startup restores Linux scheduling, not a CPU guarantee.
+    ///
+    /// ```no_run
+    /// # use pvisor_vm::api::{VmBuilder, VmConfiguration};
+    /// // Requires a Linux host with pvisor_fair already attached.
+    /// let mut vm = VmBuilder::new(2, 256)?;
+    /// vm.require_pvisor_fair()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    fn require_pvisor_fair(&mut self) -> io::Result<()>;
     /// Transfer an empty regular file as writable RAM backing. The runtime owns it
     /// and may resize/map it at boot; nonempty/nonregular inputs leave configuration unchanged.
     fn ram_backing(&mut self, file: File) -> io::Result<()>;

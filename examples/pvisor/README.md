@@ -61,3 +61,8 @@ CouchDB、RabbitMQ 和 Prometheus/Grafana 镜像执行 HTTP/API、WebDAV、S3、
 每条 Terminal-Bench 轨迹的全部工具调用，不调用模型。每日回归将指定榜单提交的全部
 445 条轨迹哈希分成十片，并用上游测试验收 `regex-log` 参考用例。失败时自动登记 issue，
 不阻塞 PR CI。
+
+## CPU 二层调度原型
+
+[10-cpu-scheduling](10-cpu-scheduling) 演示可信 owner 的工具派发策略，以及可选的
+Linux `sched_ext` 跨 VM 公平调度。独立运行，不加入默认示例集合。

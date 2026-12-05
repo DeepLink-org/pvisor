@@ -2444,3 +2444,14 @@ The pool keeps clean shared mappings valid across offload. Rewritten shared
 pages enter the branch delta on offload. Delta-backed pages are excluded from
 subsequent scans. Compressed pools and external fault handlers are unsupported
 in this profile.
+
+## Linux vCPU scheduler enrollment
+
+`VmConfiguration::require_pvisor_fair` opts an individual VM into the attached
+Linux policy before boot. Each new KVM vCPU thread enrolls itself before its
+startup acknowledgement and checks its effective class and the pinned scheduler
+generation. VMM and I/O workers are not changed. The default path does not read
+scheduler sysfs. Enrollment rejects non-default policies, legacy CPU controllers
+and visible finite cgroup-v2 CPU quotas. Use a dedicated uncapped node: the VMM
+cannot enforce limits hidden above its cgroup namespace or limits added later.
+Policy removal after boot is subject to normal Linux fallback.

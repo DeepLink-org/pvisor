@@ -30,6 +30,28 @@ guest tools, staging, output, apply and terminal capability require their own
 workflow validation. The JSON command succeeds when it can report unavailable
 capability; callers must inspect `can_create_vm` and `firmware`.
 
+On Linux, the built-in `pvisor sched-ext status` reports the kernel scheduler policy
+without starting a Session. `pvisor sched-ext install` installs the experimental
+vCPU scheduler from the CLI's embedded loader, BPF object and systemd unit without
+enabling or starting it. No source checkout, compiler, download or build directory is
+used. The bundled loaders target x86-64 and little-endian AArch64 Linux nodes
+with glibc and `libbpf.so.1`. `pvisor sched-ext uninstall`
+removes the stopped, disabled installation. Live changes require root. Both mutations
+accept `--destdir DIR` for offline staging without contacting systemd.
+See the [activation and rollback instructions](../../examples/pvisor/10-cpu-scheduling/README.md#安装到-systemd-测试节点)
+and [payload sources and regeneration procedure](sched-ext/README.md).
+
+Installing the service does not enroll VMs. On an isolated Linux/KVM node
+with `pvisor_fair` active, use `pvisor run --sched-ext IMAGE COMMAND` for an
+image container, or `pvisor spawn --executor vm --feature pvisor-fair -- COMMAND`
+for a native VM Session. This opts in only vCPU threads; requested enrollment
+fails startup if the policy cannot be verified. Omit the option to use normal
+scheduling without probing `sched_ext`. Do not use with CPU quotas or exceed
+32 simultaneously enrolled VMMs. The Docker option is not supported for `@root`.
+The native feature conflicts with runtime CPU QoS. Trusted execution owners
+can enable [tool dispatch limiting](../pvisor-daemon/README.md#optional-tool-dispatch-limit)
+with or without vCPU enrollment; ordinary `exec` does not acquire permits implicitly.
+
 ## Open a shell in a running Host Session
 
 ```sh

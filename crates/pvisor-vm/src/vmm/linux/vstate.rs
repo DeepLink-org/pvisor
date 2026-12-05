@@ -76,6 +76,7 @@ pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 #[derive(Debug)]
 pub enum Error {
     Snapshot(String),
+    VcpuScheduling(io::Error),
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
     CpuId(crate::cpuid::Error),
@@ -269,6 +270,7 @@ impl Display for Error {
 
         match self {
             Snapshot(e) => write!(f, "KVM snapshot: {e}"),
+            VcpuScheduling(e) => write!(f, "pvisor_fair vCPU enrollment: {e}"),
             #[cfg(target_arch = "x86_64")]
             CpuId(e) => write!(f, "Cpuid error: {e:?}"),
             CreateGuestMemfd(e) => write!(f, "Unable to create KVM guest_memfd: {e:?}"),
@@ -986,6 +988,7 @@ type VcpuCell = Cell<Option<*mut Vcpu>>;
 
 /// A wrapper around creating and using a kvm-based VCPU.
 pub struct Vcpu {
+    pub(crate) sched_ext_generation: Option<u64>,
     pub(crate) idle: Option<std::sync::Arc<crate::guest_idle::IdleGate>>,
     pub(crate) observation: Option<std::sync::Arc<crate::vcpu_observation::Collector>>,
     fd: VcpuFd,
@@ -1164,6 +1167,7 @@ impl Vcpu {
         // Initially the cpuid per vCPU is the one supported by this VM.
         Ok(Vcpu {
             fd: kvm_vcpu,
+            sched_ext_generation: None,
             observation: None,
             idle: None,
             id,
@@ -1207,6 +1211,7 @@ impl Vcpu {
             mmio_bus: None,
             exit_evt,
             mpidr: 0,
+            sched_ext_generation: None,
             event_receiver,
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
@@ -1229,6 +1234,7 @@ impl Vcpu {
         let (response_sender, response_receiver) = unbounded();
 
         Ok(Vcpu {
+            sched_ext_generation: None,
             fd: kvm_vcpu,
             observation: None,
             idle: None,
@@ -1426,19 +1432,27 @@ impl Vcpu {
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
             .spawn(move || {
+                if let Err(error) = self
+                    .sched_ext_generation
+                    .map(crate::sched_ext::enroll_current)
+                    .transpose()
+                {
+                    let _ = init_tls_sender.send(Err(Error::VcpuScheduling(error)));
+                    return;
+                }
                 self.init_thread_local_data()
                     .expect("Cannot cleanly initialize vcpu TLS.");
 
                 #[cfg(target_arch = "x86_64")]
                 if let Some(state) = self.restore.take() {
                     if let Err(error) = self.restore_state(state.cpu) {
-                        let _ = init_tls_sender.send(Err(error.to_string()));
+                        let _ = init_tls_sender.send(Err(error));
                         return;
                     }
                     let _ = self.response_sender.send(VcpuResponse::Paused);
                 }
                 init_tls_sender
-                    .send(Ok::<_, String>(()))
+                    .send(Ok(()))
                     .expect("Cannot notify vcpu TLS initialization.");
 
                 self.run();
@@ -1447,8 +1461,7 @@ impl Vcpu {
 
         init_tls_receiver
             .recv()
-            .expect("Error waiting for TLS initialization.")
-            .map_err(Error::Snapshot)?;
+            .expect("Error waiting for TLS initialization.")?;
 
         Ok(VcpuHandle::new(
             event_sender,
@@ -2228,6 +2241,16 @@ mod tests {
         }
 
         (vm, vcpu, gm)
+    }
+
+    #[test]
+    fn stale_scheduler_prevents_vcpu_start_ack() {
+        let (_vm, mut vcpu, _memory) = setup_vcpu(0x1000);
+        vcpu.sched_ext_generation = Some(u64::MAX);
+        assert!(matches!(
+            vcpu.start_threaded(),
+            Err(Error::VcpuScheduling(_))
+        ));
     }
 
     #[test]

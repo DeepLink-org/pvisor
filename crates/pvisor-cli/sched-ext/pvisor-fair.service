@@ -1,0 +1,16 @@
+[Unit]
+Description=pVisor opt-in vCPU scheduler (sched_ext)
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/grep -qx disabled /sys/kernel/sched_ext/state
+ExecStart=/usr/local/libexec/pvisor-sched-ext/pvisor-fair /usr/local/libexec/pvisor-sched-ext/fair.bpf.o
+ExecStartPost=/bin/sh -ec 'until /usr/bin/grep -qx pvisor_fair /sys/kernel/sched_ext/root/ops 2>/dev/null; do /usr/bin/sleep 0.1; done'
+TimeoutStartSec=10s
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

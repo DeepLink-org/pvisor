@@ -701,6 +701,7 @@ impl Stage {
             memory_mib: options.memory_mib,
             memory_pool: None,
             managed_memory: false,
+            sched_ext: false,
             shared_kernel_base: None,
             auto_remove: false,
             interactive: false,

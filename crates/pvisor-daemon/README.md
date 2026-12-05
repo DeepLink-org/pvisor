@@ -58,7 +58,38 @@ nonoverlapping canonical descendants, with hard memory limits no larger than
 their reservation and swap disabled. Limits, directory identity and parent/child
 accounting are rechecked; a missing/inconsistent sample suspends grants.
 
-The owner's request sequence is:
+### Optional tool dispatch limit
+
+Set `"max_tool_dispatches": 2` in the frozen pressure config to allow at most
+two outstanding post-wait tool permits across this owner. Omission keeps the
+original memory-only behavior. This is not a vCPU count or a hard CPU limit;
+startup, initial Active work and commands bypassing the owner are not gated.
+It works without `sched_ext` and does not require a writable CPU controller.
+
+After a safe Wait, send the usual envelope with a fresh token, optionally
+classifying the tool at the trusted caller:
+
+```json
+{"instance":"<live-instance>","request":{"operation":"acquire","id":"<vm-uuid>","token":"<fresh-uuid>","class":"interactive"}}
+```
+
+Omitted class means `background`. Native restore still follows the memory
+queue; a successful restore is not permission to run a tool. `dispatch_queued`
+means resident but waiting for a dispatch slot. It retains its execution memory
+allowance like a Ready entry and is not an offload victim. Only `ready` with the matching
+token and a healthy snapshot authorizes execution. Eligible requests are FIFO
+within each class; interactive gets the first contested slot, then classes
+alternate while both have eligible work. No running tool is preempted.
+A retry may not change the class of a live permit. A disconnect does not free
+the slot: send the matching Wait after all descendants are finished, or Release
+after proven teardown. The queue is bounded by the registry and one token per VM.
+
+This layer does not select the host scheduler. On a suitable test node the
+owner may independently launch its ordinary OCI VM with
+`pvisor run --managed-memory --sched-ext ...`; omit `--sched-ext` to keep the
+same dispatch gate and Linux's normal vCPU scheduling.
+
+### Owner request sequence
 
 1. `status` to pin `instance`; `reserve` a new UUID with a full memory allowance
    including VMM/helpers. Poll until `admitted` with `error: null`, **then** use
