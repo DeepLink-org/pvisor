@@ -82,6 +82,7 @@ workload-aware-memory-offloading = true
 | TOML 路径 | 类型与默认值 | CLI / 用途 |
 | --- | --- | --- |
 | `features.workload-aware-memory-offloading` | 布尔值，`false` | `--feature workload-aware-memory-offloading`；原生 VM 观测 |
+| `features.pvisor-fair` | 布尔值，`false` | `--feature pvisor-fair`；要求本 Linux VM 的 vCPU 加入已加载的 `pvisor_fair` 调度器 |
 | `filesystem` | `host`（默认）/ `sandbox` | `--filesystem`；它是顶层字符串，不是 `[filesystem]` 表 |
 | `run.executor` | `host`（默认）/ `container` / `vm` | `--executor` |
 | `run.command` | 字符串数组，默认空 | `--` 后的命令；实际运行必须提供 |
@@ -297,6 +298,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | --- | --- | --- | --- |
 | `features` | `crate::features::FeatureSettings` | `{}` | 运行时实验性特性设置 |
 | `features.workload-aware-memory-offloading` | `bool` | `false` | EXP-001 M0 原生 VM 观测；`--feature workload-aware-memory-offloading` 启用 |
+| `features.pvisor-fair` | `bool` | `未设置` | 值为 false 时省略；为 true 时启动必须成功登记 vCPU，不会安装或加载宿主调度器 |
 | `run` | `RunSettings` | `{}` | 命令与进程设置 |
 | `container` | `ContainerSettings` | `{}` | 选择 OCI 执行器时使用 |
 | `vm` | `VmSettings` | `{}` | VM 执行器设置 |

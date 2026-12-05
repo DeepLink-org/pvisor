@@ -283,6 +283,7 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 | 特性 | 阶段 | 默认值 | 范围 |
 |---|---|---|---|
 | `workload-aware-memory-offloading` | `experimental` | `false` | EXP-001 M0 原生 VM vCPU 观测；自动 offload 尚未实现 |
+| `pvisor-fair` | `experimental` | `false` | 让本 Linux VM Session 的 vCPU 加入已加载的 `pvisor_fair` 调度器；无法加入则启动失败。镜像 VM 使用 `pvisor run --sched-ext`。 |
 
 `workload-aware-memory-offloading` 要求最终 executor 为 VM，且构建平台为 Linux x86_64/KVM 或 Apple Silicon macOS/HVF。它不替换 executor 选择。HVF 运行验收尚未完成。原生 runner 会实际开启观测；目前没有 live Host 观测查询接口。
 

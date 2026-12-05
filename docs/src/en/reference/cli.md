@@ -326,6 +326,7 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 | Feature | Stage | Default | Scope |
 |---|---|---|---|
 | `workload-aware-memory-offloading` | `experimental` | `false` | EXP-001 M0 native VM vCPU observation; automatic offload is not implemented |
+| `pvisor-fair` | `experimental` | `false` | Enroll this Linux VM Session's vCPUs in the active `pvisor_fair` scheduler, or fail startup. For an image VM, use `pvisor run --sched-ext`. |
 
 `workload-aware-memory-offloading` requires the final executor to be VM and a Linux x86_64/KVM or Apple Silicon macOS/HVF build. It does not replace an executor selection. HVF runtime validation remains outstanding. Observation is enabled through the native runner; no live Host observation query is exposed yet.
 

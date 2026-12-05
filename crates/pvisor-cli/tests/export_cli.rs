@@ -144,8 +144,8 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes the @root selector, storage and network defaults.
-            "2515bfd8d6ce7ec3e11763e9fa6cdc584ccd295c4ae49f37f99be145de0d4679",
+            // Includes the @root selector, defaults and opt-in --sched-ext.
+            "a0e51aeb729da552f425394b19da920750aeaf79569cca7a2a816bd9998c8ed3",
         ),
         (
             "spawn",
