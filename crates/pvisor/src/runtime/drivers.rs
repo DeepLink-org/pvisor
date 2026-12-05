@@ -717,9 +717,9 @@ pub(crate) fn prepare_execution(
         &storage,
         &root_session,
         preparation.guest_workspace_overlay,
-        opts.overlay_override.execution_snapshot.as_ref(),
         &opts.overlay_override,
         preparation.workspace_base.as_deref(),
+        Some(spec),
     )?;
     crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
     let PreparedOverlay {
@@ -861,9 +861,9 @@ pub(crate) fn prepare_overlay_execution(
         &storage,
         &root_session,
         preparation.guest_workspace_overlay,
-        opts.overlay.execution_snapshot.as_ref(),
         &opts.overlay,
         preparation.workspace_base.as_deref(),
+        Some(spec),
     )?;
     crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
     let PreparedOverlay {
@@ -1311,10 +1311,11 @@ fn prepare_overlay(
     storage: &Path,
     root_session: &str,
     mountless: bool,
-    execution_snapshot: Option<&super::implant::ExecutionOverlayHint>,
     declaration: &OverlayHint,
     workspace_base: Option<&super::owned_workspace::OwnedWorkspace>,
+    spec: Option<&RunSpec>,
 ) -> anyhow::Result<PreparedOverlay> {
+    let execution_snapshot = declaration.execution_snapshot.as_ref();
     if !overlay_cfg.enabled && overlay_cfg.target.is_none() {
         return Ok(PreparedOverlay {
             lease: RunLease::acquire_new(storage)?,
@@ -1397,6 +1398,17 @@ fn prepare_overlay(
                     None,
                 )
             } else {
+                #[cfg(target_os = "linux")]
+                let private_mount = if let Some(spec) =
+                    spec.filter(|spec| crate::executor::sandbox::sandbox_required(spec))
+                {
+                    let RunInvocation::Process(process) = &spec.invocation;
+                    super::overlay::private_host_mount(&mut record, process)?
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = spec;
                 let metrics = FsMetrics::default();
                 let mount = mount_overlay_record_observed(
                     &record,
@@ -1406,6 +1418,11 @@ fn prepare_overlay(
                     overlay_cfg.durability,
                     overlay_cfg.recording,
                 )?;
+                #[cfg(target_os = "linux")]
+                if let Some(directory) = private_mount {
+                    // The live mount now removes the directory after unmount.
+                    let _ = directory.keep();
+                }
                 let record = mount.record().clone();
                 (Some(mount), record, Some(metrics))
             };
@@ -1960,8 +1977,8 @@ mod tests {
             &root,
             "auto-apply",
             true,
-            None,
             &crate::OverlayHint::default(),
+            None,
             None,
         )
         .unwrap();

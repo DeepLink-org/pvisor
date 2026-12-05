@@ -393,6 +393,60 @@ fn copy_tree(source: &Path, destination: &Path, excluded: &Path) -> std::io::Res
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn private_host_mount(
+    record: &mut OverlayRecord,
+    process: &pvisor_core::ProcessInvocation,
+) -> io::Result<Option<tempfile::TempDir>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let roots = crate::executor::process::projected_state_roots(process);
+    if roots.iter().any(|root| root == Path::new("/")) {
+        return Err(io::Error::other("safe state root cannot be /"));
+    }
+    let merged = record
+        .merged_dir
+        .ancestors()
+        .find_map(|parent| {
+            let canonical = parent.canonicalize().ok()?;
+            Some(canonical.join(record.merged_dir.strip_prefix(parent).ok()?))
+        })
+        .unwrap_or_else(|| record.merged_dir.clone());
+    let covered = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+    if !covered(&merged) {
+        return Ok(None);
+    }
+
+    // Backing state stays put; a live FUSE mount below a projected root
+    // prevents the sandbox from mounting its private copy-on-write view.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let stage = record.stage_dir.canonicalize()?;
+    let mut last_error = None;
+    for base in runtime
+        .into_iter()
+        .chain([std::env::temp_dir(), PathBuf::from("/tmp")])
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| !covered(path) && !path.starts_with(&stage))
+    {
+        match tempfile::Builder::new()
+            .prefix("pvisor-mount-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)
+        {
+            Ok(directory) => {
+                record.merged_dir = directory.path().join("merged");
+                return Ok(Some(directory));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "cannot create a private workspace mount outside safe state roots{}",
+        last_error.map_or_else(String::new, |error| format!(": {error}"))
+    )))
+}
+
 /// FSKit creates its own mount directory under /Volumes. Backing state stays in
 /// the private stage; every mount (including inspect) receives a distinct name.
 pub(crate) fn host_mountpoint(requested: &Path) -> PathBuf {

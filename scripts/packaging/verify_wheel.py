@@ -170,6 +170,63 @@ def verify_native_payloads(
                     _assert_static_linux(name, executable)
 
 
+def accept_host_staging(executable: Path, directory: Path, path: str, record) -> None:
+    home = directory / "home"
+    workspace = home / "pvisor-demo"
+    runtime = home / "runtime"
+    workspace.mkdir(parents=True)
+    runtime.mkdir(mode=0o700)
+    env = {
+        "PATH": path,
+        "HOME": str(home),
+        "TMPDIR": str(directory),
+        "XDG_RUNTIME_DIR": str(runtime),
+    }
+
+    def run(*args):
+        result = subprocess.run(
+            [str(executable), *args],
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        record(f"host-staging-{args[0]}", result.returncode, result.stdout + result.stderr)
+        result.check_returncode()
+        return result.stdout
+
+    hello = workspace / "hello.txt"
+    scratch = workspace / "scratch.txt"
+    run(
+        "spawn",
+        "--safe",
+        "--overlaynet-deny-all",
+        "--",
+        "sh",
+        "-c",
+        'echo "Hello from pVisor" > hello.txt; echo "Temporary notes" > scratch.txt',
+    )
+    if hello.exists() or scratch.exists():
+        raise RuntimeError("safe Host Session wrote directly into the original workspace")
+    diff = run("review", "last", "--diff")
+    if not all(
+        value in diff
+        for value in ("hello.txt", "scratch.txt", "Hello from pVisor", "Temporary notes")
+    ):
+        raise RuntimeError("safe Host review did not show both staged file additions")
+    run("apply", "last", "--path", "hello.txt")
+    if hello.read_bytes() != b"Hello from pVisor\n" or scratch.exists():
+        raise RuntimeError("safe Host apply did not publish only hello.txt")
+    run("drop", "last")
+    if hello.read_bytes() != b"Hello from pVisor\n" or scratch.exists():
+        raise RuntimeError("safe Host drop changed the accepted workspace")
+    filesystem = json.loads(run("review", "last", "--json"))["filesystem"]
+    if filesystem["state"] != "discarded" or filesystem["changes"] != []:
+        raise RuntimeError("safe Host drop left the unaccepted file staged")
+    record("host-staging-first-run", 0, "PASS; used default Session storage under HOME")
+
+
 def acceptance(
     executable: Path, wheel: Path, directory: Path, env: dict[str, str], log: Path
 ) -> None:
@@ -220,6 +277,8 @@ fn main() {
     def record(name, code, output):
         results["steps"].append({"step": name, "returncode": code, "output": output})
         log.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+    accept_host_staging(executable, directory / "host-staging", env.get("PATH", os.defpath), record)
 
     def run(args, expected=0, *, busy_ok=False):
         result = subprocess.run(

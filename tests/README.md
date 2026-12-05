@@ -231,8 +231,9 @@ ledgers and approved snapshots; see [the specification rules](spec/README.md).
 ## Distribution acceptance
 
 Release and nightly distribution verification consumes per-platform receipts bound
-by SHA-256 to the exact wheels being published. Linux requires installed-product VM
-recovery acceptance; hosted macOS requires installation/dispatch smoke only and
+by SHA-256 to the exact wheels being published. Linux requires the installed Host
+staging first run using default Session storage, and VM recovery acceptance.
+Hosted macOS requires installation/dispatch smoke only and
 never claims HVF coverage. Missing, malformed, stale or wrong-coverage receipts
 stop distribution assembly. Starting a new attempt withdraws prior receipts at
 both selected log paths; failures retain only the current attempt's diagnostics.

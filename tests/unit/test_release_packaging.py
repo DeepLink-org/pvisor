@@ -1417,6 +1417,15 @@ class ReleasePackagingTests(unittest.TestCase):
                 resources.enter_context(
                     mock.patch.object(wheel_verify.subprocess, "Popen", Process)
                 )
+                resources.enter_context(
+                    mock.patch.object(
+                        wheel_verify,
+                        "accept_host_staging",
+                        side_effect=lambda executable, directory, path, record: record(
+                            "host-staging-first-run", 0, "PASS"
+                        ),
+                    )
+                )
                 log = root / "evidence/result.json"
                 if fault:
                     expected_error = {
@@ -1440,6 +1449,7 @@ class ReleasePackagingTests(unittest.TestCase):
                     self.assertEqual(
                         evidence["wheel_sha256"], wheel_verify.hashlib.sha256(b"wheel").hexdigest()
                     )
+                    self.assertEqual(evidence["steps"][0]["step"], "host-staging-first-run")
                     self.assertEqual(evidence["steps"][-1]["step"], "vm-restore-stage-review")
                 self.assertTrue(log.is_file())
                 if fault == "vm-start":

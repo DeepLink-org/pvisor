@@ -1428,7 +1428,7 @@ fn project_graphical_session(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn projected_state_roots(invocation: &ProcessInvocation) -> Vec<PathBuf> {
+pub(crate) fn projected_state_roots(invocation: &ProcessInvocation) -> Vec<PathBuf> {
     [
         "HOME",
         "CODEX_HOME",
