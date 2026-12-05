@@ -199,14 +199,20 @@ def accept_host_staging(executable: Path, directory: Path, path: str, record) ->
     hello = workspace / "hello.txt"
     scratch = workspace / "scratch.txt"
     run(
-        "spawn", "--safe", "--overlaynet-deny-all", "--", "sh", "-c",
+        "spawn",
+        "--safe",
+        "--overlaynet-deny-all",
+        "--",
+        "sh",
+        "-c",
         'echo "Hello from pVisor" > hello.txt; echo "Temporary notes" > scratch.txt',
     )
     if hello.exists() or scratch.exists():
         raise RuntimeError("safe Host Session wrote directly into the original workspace")
     diff = run("review", "last", "--diff")
     if not all(
-        value in diff for value in ("hello.txt", "scratch.txt", "Hello from pVisor", "Temporary notes")
+        value in diff
+        for value in ("hello.txt", "scratch.txt", "Hello from pVisor", "Temporary notes")
     ):
         raise RuntimeError("safe Host review did not show both staged file additions")
     run("apply", "last", "--path", "hello.txt")
