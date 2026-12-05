@@ -41,6 +41,11 @@ use crate::{
 };
 
 const MAX_READDIR_BYTES: usize = 32 * 1024;
+type OpenedHandle = (
+    Arc<VirtioFsOpenHandle>,
+    Option<(u32, usize)>,
+    Option<FuseAttrReply>,
+);
 
 pub(in virtiofs) fn read_cached(
     pages: &crate::vm::page_cache::PageCache,
@@ -243,7 +248,8 @@ impl VirtioFsInode {
         status_flags: StatusFlags,
         release_flags: ReleaseFlags,
         opener: Option<(u32, u32, u32)>,
-    ) -> Result<(Arc<VirtioFsOpenHandle>, Option<(u32, usize)>)> {
+        request_attributes: bool,
+    ) -> Result<OpenedHandle> {
         let fs = self.fs_ref();
         let flags = access_mode as u32 | status_flags.bits();
         let extended = fs
@@ -251,7 +257,19 @@ impl VirtioFsInode {
             .negotiated_flags2()
             .contains(FuseInitFlags2::PVISOR_DATA_OBJECT);
         let operation = OpenOperation::new(OpenReq::new(flags), extended);
-        let (open_out, size) = if let Some(credentials) = opener {
+        let request_attributes = request_attributes
+            && access_mode == AccessMode::O_RDONLY
+            && extended
+            && fs
+                .session()
+                .negotiated_flags2()
+                .contains(FuseInitFlags2::PVISOR_OPEN_ATTR);
+        let operation = if request_attributes {
+            operation.with_attributes()
+        } else {
+            operation
+        };
+        let (open_out, size, attributes) = if let Some(credentials) = opener {
             fs.session()
                 .open_as(self.nodeid(), operation, credentials)?
         } else {
@@ -267,13 +285,16 @@ impl VirtioFsInode {
             ReleaseOptions::new(ReleaseKind::File, release_flags),
         );
         let object = open_out.data_object(size)?;
+        if attributes.is_some() && (!request_attributes || object.is_some()) {
+            return_errno_with_message!(Errno::EIO, "unexpected attributes on open");
+        }
         if object.is_some()
             && (access_mode != AccessMode::O_RDONLY
                 || status_flags.intersects(StatusFlags::O_DIRECT | StatusFlags::O_PATH))
         {
             return_errno_with_message!(Errno::EIO, "unexpected immutable object on open");
         }
-        Ok((handle, object))
+        Ok((handle, object, attributes))
     }
 
     pub(super) fn open_transient_handle(
@@ -285,8 +306,9 @@ impl VirtioFsInode {
             StatusFlags::empty(),
             ReleaseFlags::empty(),
             None,
+            false,
         )
-        .map(|(handle, _)| handle)
+        .map(|(handle, _, _)| handle)
     }
 
     fn do_direct_write(
@@ -424,11 +446,13 @@ impl VirtioFsInode {
         status_flags: StatusFlags,
         opener: Option<(u32, u32, u32)>,
     ) -> Result<VirtioFsFile> {
-        let (open_handle, receipt) = self.open_handle(
+        let attr_version = self.fs_ref().session().snapshot_attr_version();
+        let (open_handle, receipt, attributes) = self.open_handle(
             access_mode,
             status_flags,
             ReleaseFlags::RELEASE_FLUSH,
             opener,
+            true,
         )?;
         if let Some(receipt) = receipt {
             let fs = self.fs_ref();
@@ -462,8 +486,16 @@ impl VirtioFsInode {
                 .negotiated_flags2()
                 .contains(FuseInitFlags2::PVISOR_DATA_OBJECT)
             {
-                // A fallback OPEN can bind a different layer while the lookup size is still valid.
-                self.refresh_attr(Some(open_handle.fh()))?;
+                let accepted = match attributes {
+                    Some(attrs) => self
+                        .commit_attr_reply(attrs, attr_version, StaleAttrAction::Open)?
+                        .is_some(),
+                    None => false,
+                };
+                if !accepted {
+                    // Fallback OPEN can bind a different layer before the lookup TTL expires.
+                    self.refresh_attr(Some(open_handle.fh()))?;
+                }
             }
         }
 

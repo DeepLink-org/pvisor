@@ -9,8 +9,9 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aster_fuse::{
-    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCompleteFn, FuseCompletion,
-    FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation, MIN_MAX_WRITE,
+    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseAttrReply, FuseCompleteFn,
+    FuseCompletion, FuseDirEntry, FuseError, FuseFileHandle, FuseNodeId, FuseOperation,
+    MIN_MAX_WRITE,
     ops::{
         forget::{BatchForgetOperation, ForgetOperation, ForgetReq},
         fsync::{FsyncFlags, FsyncOperation, FsyncdirOperation, SyncFsOperation},
@@ -68,7 +69,8 @@ impl FuseSession {
             .features
             .contains(FileSystemFeatures::PVISOR_DATA_OBJECT)
         {
-            requested_flags2 |= FuseInitFlags2::PVISOR_DATA_OBJECT;
+            requested_flags2 |=
+                FuseInitFlags2::PVISOR_DATA_OBJECT | FuseInitFlags2::PVISOR_OPEN_ATTR;
         }
         let mut operation = InitOperation::new(InitReq::new(
             FUSE_KERNEL_VERSION,
@@ -197,7 +199,7 @@ impl FuseSession {
         nodeid: FuseNodeId,
         mut operation: OpenOperation,
         credentials: (u32, u32, u32),
-    ) -> Result<(OpenReply, Option<u64>), FuseError> {
+    ) -> Result<(OpenReply, Option<u64>, Option<FuseAttrReply>), FuseError> {
         let waiter =
             self.device
                 .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials)?;

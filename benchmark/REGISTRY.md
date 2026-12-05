@@ -257,6 +257,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 
 ### B-FS-ENG：文件系统改动的工程 A/B {#b-fs-eng}
 
+- **RNGK 混合 lower 的 Git 巡检：** [S01 配对计时与请求计数](evidence/rngk-git-scan.md#return-fallback-attributes-with-open)。回退 `OPEN` 附带句柄属性以减少 guest–host 往返；全可变 SDK 配置只作负对照，不替换 CLI 用户矩阵。
 - **RNGK 不可变共享惰性只读 `OPEN`：** [128 文件微基准与独立请求计数](evidence/native-lazy-open.md#multi-file-retest-without-profiling-in-the-timing-samples)。
   固定同一制品与显式不可变共享，九组随机配对，分列空打开关闭、重开后读、预开并复用 fd；
   合计准备与循环以辨别绑定成本是否只是移到首次读取。普通只读共享只作资格负对照，不替换可变 CLI 用户表。

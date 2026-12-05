@@ -17,6 +17,12 @@ bytes. A qualified read-only open returns a nonzero object ID and a fixed
 length; the ID identifies data within the session, not permission to open
 it. `CREATE` and `OPENDIR` retain the base reply even on these sessions.
 
+When `PVISOR_OPEN_ATTR` is also negotiated, a read-only `OPEN` can
+request a `GETATTR` reply for its opened handle appended after the
+24-byte prefix. The server can omit the suffix, in which case the client
+uses ordinary `GETATTR`. The suffix does not change authorization or
+qualify an object for immutable caching.
+
 ## Scope
 
 This crate only describes the FUSE protocol. It does not choose a transport,

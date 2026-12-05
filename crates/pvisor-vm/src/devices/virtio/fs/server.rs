@@ -60,6 +60,30 @@ impl io::Read for ZCReader<'_> {
 
 struct ZCWriter<'a>(Writer<'a>);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OpenAttrTail {
+    size: [u8; 8],
+    attributes: AttrOut,
+}
+unsafe impl ByteValued for OpenAttrTail {}
+
+enum OpenTail {
+    None,
+    Size([u8; 8]),
+    Attributes(OpenAttrTail),
+}
+
+impl OpenTail {
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::None => None,
+            Self::Size(size) => Some(size),
+            Self::Attributes(tail) => Some(tail.as_slice()),
+        }
+    }
+}
+
 impl ZeroCopyWriter for ZCWriter<'_> {
     fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         self.0.write_from_at(f, count, off)
@@ -448,24 +472,22 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        match self
-            .fs
-            .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
-        {
-            Ok((st, timeout)) => {
-                let out = AttrOut {
-                    attr_valid: timeout.as_secs(),
-                    attr_valid_nsec: timeout.subsec_nanos(),
-                    dummy: 0,
-                    attr: Attr::with_flags(
-                        st,
-                        self.fs.attribute_flags(in_header.nodeid.into(), &st),
-                    ),
-                };
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
+        match self.attr_payload(in_header, handle) {
+            Ok(out) => reply_ok(Some(out), None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
+    }
+
+    fn attr_payload(&self, header: InHeader, handle: Option<F::Handle>) -> io::Result<AttrOut> {
+        let (st, timeout) =
+            self.fs
+                .getattr(Context::from(header), header.nodeid.into(), handle)?;
+        Ok(AttrOut {
+            attr_valid: timeout.as_secs(),
+            attr_valid_nsec: timeout.subsec_nanos(),
+            dummy: 0,
+            attr: Attr::with_flags(st, self.fs.attribute_flags(header.nodeid.into(), &st)),
+        })
     }
 
     fn setattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
@@ -752,12 +774,7 @@ impl<F: FileSystem + Sync> Server<F> {
     fn open(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let arg: OpenIn = r.read_obj().map_err(Error::DecodeMessage)?;
         match self.open_payload(in_header, arg) {
-            Ok((out, size)) => reply_ok(
-                Some(out),
-                size.as_ref().map(|n| n.as_slice()),
-                in_header.unique,
-                w,
-            ),
+            Ok((out, tail)) => reply_ok(Some(out), tail.bytes(), in_header.unique, w),
             Err(error) => reply_error(error, in_header.unique, w),
         }
     }
@@ -767,7 +784,7 @@ impl<F: FileSystem + Sync> Server<F> {
         &self,
         in_header: InHeader,
         arg: OpenIn,
-    ) -> io::Result<(OpenOut, Option<[u8; 8]>)> {
+    ) -> io::Result<(OpenOut, OpenTail)> {
         let OpenIn { flags, open_flags } = arg;
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
         let features = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
@@ -822,10 +839,33 @@ impl<F: FileSystem + Sync> Server<F> {
                     open_flags: opts.bits(),
                     backing_id: data_object.map_or(0, |object| object.id),
                 };
-                // All OPENs in this negotiated connection have the same reply
-                // shape. CREATE and OPENDIR deliberately retain the base form.
                 let fixed_size = data_object.map_or(0, |object| object.size).to_le_bytes();
-                Ok((out, data_cap.then_some(fixed_size)))
+                let tail = if !data_cap {
+                    OpenTail::None
+                } else if features.contains(FsOptions::PVISOR_OPEN_ATTR)
+                    && open_flags & OPEN_PVISOR_WANT_ATTR != 0
+                    && data_object.is_none()
+                    && !opts.contains(OpenOptions::KEEP_CACHE)
+                {
+                    // Use the pinned handle, not a second lookup of the pathname.
+                    // On failure, preserve the guest's ordinary GETATTR path.
+                    match reply
+                        .handle
+                        .and_then(|handle| self.attr_payload(in_header, Some(handle.into())).ok())
+                    {
+                        Some(attributes) => {
+                            self.profile.add("open_attributes_attached", 1);
+                            OpenTail::Attributes(OpenAttrTail {
+                                size: fixed_size,
+                                attributes,
+                            })
+                        }
+                        None => OpenTail::Size(fixed_size),
+                    }
+                } else {
+                    OpenTail::Size(fixed_size)
+                };
+                Ok((out, tail))
             }
             Err(e) => Err(e),
         }
@@ -834,10 +874,10 @@ impl<F: FileSystem + Sync> Server<F> {
     /// Only read-only OPEN without privilege changes may use this path.
     pub(super) fn owned_open(&self, header: InHeader, arg: OpenIn) -> Vec<u8> {
         let (error, payload) = match self.open_payload(header, arg) {
-            Ok((out, size)) => {
+            Ok((out, tail)) => {
                 let mut payload = out.as_slice().to_vec();
-                if let Some(size) = size {
-                    payload.extend_from_slice(&size);
+                if let Some(bytes) = tail.bytes() {
+                    payload.extend_from_slice(bytes);
                 }
                 (0, payload)
             }
@@ -1300,7 +1340,8 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::SUBMOUNTS
             | FsOptions::HANDLE_KILLPRIV_V2
             | FsOptions::INIT_EXT
-            | FsOptions::PVISOR_META;
+            | FsOptions::PVISOR_META
+            | FsOptions::PVISOR_OPEN_ATTR;
 
         if self.fs.pvisor_sync_killpriv() {
             supported |= FsOptions::PVISOR_SYNC_KILLPRIV;
@@ -1370,6 +1411,9 @@ impl<F: FileSystem + Sync> Server<F> {
                         | FsOptions::MAP_ALIGNMENT,
                 ) {
                     enabled.remove(FsOptions::PVISOR_HANDLE_CACHE);
+                }
+                if !enabled.contains(FsOptions::PVISOR_DATA_OBJECT) {
+                    enabled.remove(FsOptions::PVISOR_OPEN_ATTR);
                 }
                 let batched = enabled.contains(FsOptions::PVISOR_WRITEBACK);
                 let enabled = enabled.bits();
@@ -2476,6 +2520,79 @@ mod guest_cache_tests {
         }
         fn restore_state(&self, state: &super::super::snapshot::FsSnapshot) -> io::Result<()> {
             NullFs.restore_state(state)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::negotiated(true, true, true)]
+    #[case::legacy(false, true, false)]
+    #[case::stat_failure(true, false, false)]
+    #[cfg(target_os = "linux")]
+    fn open_attributes_are_optional_and_use_the_open_handle(
+        #[case] negotiated: bool,
+        #[case] stat_ok: bool,
+        #[case] has_attributes: bool,
+    ) {
+        struct FallbackOpen(bool);
+        impl FileSystem for FallbackOpen {
+            type Inode = u64;
+            type Handle = u64;
+            fn init(&self, _: FsOptions) -> io::Result<FsOptions> {
+                Ok(FsOptions::PVISOR_DATA_OBJECT)
+            }
+            fn open(
+                &self,
+                _: Context,
+                _: u64,
+                _: bool,
+                _: u32,
+            ) -> io::Result<(Option<u64>, OpenOptions)> {
+                Ok((Some(7), OpenOptions::empty()))
+            }
+            fn getattr(
+                &self,
+                _: Context,
+                inode: u64,
+                handle: Option<u64>,
+            ) -> io::Result<(bindings::stat64, std::time::Duration)> {
+                assert_eq!((inode, handle), (ROOT_ID, Some(7)));
+                if !self.0 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
+                st.st_size = 37;
+                Ok((st, std::time::Duration::from_secs(2)))
+            }
+        }
+        let server = Server::new(FallbackOpen(stat_ok), true);
+        let offered = if negotiated {
+            FsOptions::PVISOR_DATA_OBJECT | FsOptions::PVISOR_OPEN_ATTR
+        } else {
+            FsOptions::PVISOR_DATA_OBJECT
+        };
+        assert_eq!(
+            negotiate(&server, offered).contains(FsOptions::PVISOR_OPEN_ATTR),
+            negotiated,
+        );
+        let (header, bytes) = request(
+            &server,
+            Opcode::Open,
+            OpenIn {
+                flags: libc::O_RDONLY as u32,
+                open_flags: OPEN_PVISOR_WANT_ATTR,
+            }
+            .as_slice(),
+        );
+        assert_eq!(header.error, 0);
+        assert_eq!(
+            bytes.len(),
+            24 + if has_attributes { size_of::<AttrOut>() } else { 0 },
+        );
+        if has_attributes {
+            let mut attributes = AttrOut::default();
+            attributes.as_mut_slice().copy_from_slice(&bytes[24..]);
+            assert_eq!(attributes.attr.size, 37);
+            assert_eq!(attributes.attr_valid, 2);
         }
     }
 

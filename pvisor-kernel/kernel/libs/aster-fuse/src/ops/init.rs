@@ -245,6 +245,8 @@ bitflags! {
         const PVISOR_META              = 1 << 9;
         /// pVisor immutable data-object receipts in extended OPEN replies.
         const PVISOR_DATA_OBJECT       = 1 << 12;
+        /// A requested extended OPEN can append attributes of the opened handle.
+        const PVISOR_OPEN_ATTR         = 1 << 15;
     }
 }
 
