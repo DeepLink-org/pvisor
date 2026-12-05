@@ -1085,7 +1085,7 @@ mod tests {
         assert!(defaults.guest_cache && defaults.root_data_cache);
         assert!(!defaults.host_writeback && !defaults.negative_entry_cache);
         assert!(defaults.inline_metadata && defaults.rngk_readindex);
-        assert_eq!(defaults.queue_handoff, env::QueueHandoff::Auto);
+        assert_eq!(defaults.queue_handoff, env::QueueHandoff::Forced);
         let disabled = FsProfile::parse(|key| {
             matches!(key, env::INLINE_METADATA | env::RNGK_READINDEX).then(|| "0".into())
         })

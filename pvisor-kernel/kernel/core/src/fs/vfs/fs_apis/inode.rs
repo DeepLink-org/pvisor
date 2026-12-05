@@ -478,6 +478,17 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         Err(Error::new(Errno::ENOTDIR))
     }
 
+    /// Creates and opens a new regular file atomically, or declines before mutation.
+    fn create_exclusive_open(
+        &self,
+        name: &str,
+        mode: InodeMode,
+        access: AccessMode,
+        flags: StatusFlags,
+    ) -> Option<Result<(Arc<dyn Inode>, Box<dyn PerOpenFileOps>)>> {
+        None
+    }
+
     /// Creates a symbolic-link child inode.
     fn create_symlink(
         &self,
@@ -685,7 +696,16 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     ///
     /// Similar to Linux, using "fsuid" here allows setting filesystem permissions
     /// without changing the "normal" uids for other tasks.
-    fn check_permission(&self, mut perm: Permission) -> Result<()> {
+    fn check_permission(&self, perm: Permission) -> Result<()> {
+        self.check_permission_observed(perm, None)
+    }
+
+    /// Checks permissions using attributes observed for this inode in the same path walk.
+    fn check_permission_observed(
+        &self,
+        mut perm: Permission,
+        observed: Option<Metadata>,
+    ) -> Result<()> {
         let Some(task) = Task::current() else {
             return Ok(());
         };
@@ -694,7 +714,10 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         };
 
         let creds = posix_thread.credentials();
-        let metadata = self.metadata()?;
+        let metadata = match observed {
+            Some(metadata) => metadata,
+            None => self.metadata()?,
+        };
         let mode = metadata.mode;
 
         // With DAC_OVERRIDE capability, the user can bypass some permission checks.

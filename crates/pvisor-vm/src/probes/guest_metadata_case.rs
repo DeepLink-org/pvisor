@@ -1,12 +1,16 @@
 //! Real guest directory-cache and deferred-open contracts through the public API.
 use pvisor_overlay_core::LayerMutability;
-use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmBuilder, VmConfiguration, VmRuntime};
+use pvisor_vm::api::{
+    OverlayConfig, PermissionSemantics, RuntimeSupport, VmBuilder, VmConfiguration, VmPlatform,
+    VmRuntime,
+};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    VmPlatform::init_logging("error");
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 2 && args[0] == "--verify-rust-lower-stage" {
         return verify_lower_stage(&std::path::PathBuf::from(&args[1]));
@@ -44,6 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | "review-pages"
             | "review-attrs"
             | "review-flush"
+            | "stage-upper-flush"
+            | "stage-private-scratch"
             | "review-data"
             | "review-negative"
             | "rust-readindex"
@@ -304,11 +310,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             semantics: PermissionSemantics::LinuxComplete,
         })
     };
-    let root_overlay = overlay(
-        "root",
-        vec![fixture, PathBuf::from(&args[0])],
-        vec![LayerMutability::Immutable; 2],
-    )?;
+    let journaled_stage = matches!(mode, "stage-upper-flush" | "stage-private-scratch");
+    let stability = if journaled_stage {
+        LayerMutability::Mutable
+    } else {
+        LayerMutability::Immutable
+    };
+    let input_root = PathBuf::from(&args[0]);
+    let lowers = if journaled_stage {
+        vec![input_root, fixture.clone()]
+    } else {
+        vec![fixture.clone(), input_root]
+    };
+    let mut root_overlay = overlay("root", lowers, vec![stability; 2])?;
+    if journaled_stage {
+        use pvisor_overlay_core::stage::{self, StageDurability};
+        let journal = root.path().join("root-preimages");
+        stage::begin(&journal, StageDurability::Checkpoint)?;
+        std::fs::write(fixture.join("stage-input"), b"lower")?;
+        root_overlay.apply_target = Some(fixture.clone());
+        root_overlay.preimage_dir = Some(journal);
+    }
     std::fs::write(root_overlay.upper_dir.join("metadata-only"), b"metadata")?;
     if mode == "review-flush" {
         std::fs::write(root_overlay.upper_dir.join("flush-upper"), b"upper")?;
@@ -331,7 +353,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args[1] != "-" {
         vm.set_firmware_path(PathBuf::from(&args[1]))?;
     }
-    let task_stdio = matches!(mode, "rust-readindex" | "pinned-lower-fd");
+    let task_stdio = matches!(
+        mode,
+        "rust-readindex" | "pinned-lower-fd" | "stage-upper-flush" | "stage-private-scratch"
+    );
     if task_stdio {
         vm.task_stdio(0, 1, 2)?;
     }
@@ -364,6 +389,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         argv.push(seed.to_string());
     }
     let mut config = serde_json::json!({"argv": argv, "env": {}, "cwd": "/"});
+    if mode == "stage-private-scratch" {
+        config["temporary_filesystem"] =
+            serde_json::json!({"path": "/scratch", "size_bytes": 8 * 1024 * 1024});
+    }
     if task_stdio {
         config["stdio_ports"] = serde_json::json!([true, true, true]);
     }
@@ -405,6 +434,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     vm.run(|_| Ok(()))?;
+    if mode == "stage-upper-flush" {
+        assert_eq!(std::fs::read(fixture.join("stage-input"))?, b"lower");
+        assert_eq!(
+            std::fs::read(root.path().join("root-upper/stage-input"))?,
+            b"upper"
+        );
+    }
+    if mode == "stage-private-scratch" {
+        let upper = root.path().join("root-upper");
+        assert_eq!(std::fs::read(fixture.join("stage-input"))?, b"lower");
+        assert_eq!(
+            std::fs::read(upper.join("published"))?,
+            vec![b'y'; 128 * 1024]
+        );
+        assert!(std::fs::read_dir(upper.join("scratch"))?.next().is_none());
+        assert!(!upper.join("pending").exists());
+    }
     if let Some(watcher) = watcher {
         watcher.join().map_err(|_| "watcher panicked")??;
     }

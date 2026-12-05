@@ -240,7 +240,12 @@ fn append(file: &File, state: &mut State, record: Record, durable: bool) -> io::
 impl PreimageLog {
     /// Drain the owner's complete prefix before acknowledging durability.
     pub fn sync_all(&mut self) -> io::Result<()> {
-        self.transaction(sync)
+        self.transaction(|file, state| {
+            if state.cursor != state.synced {
+                sync(file, state)?;
+            }
+            Ok(())
+        })
     }
     /// Create/open, replay once, repair only an incomplete tail, and sync the
     /// recovered prefix before retrying an operation whose acknowledgement was lost.
@@ -627,6 +632,42 @@ mod tests {
         log.sync_all().unwrap();
         assert_eq!(log.state.synced, log.state.cursor);
         assert_eq!(PreimageLog::read_complete(&path).unwrap().len(), 256);
+    }
+
+    #[rstest::rstest]
+    #[case::empty(None, 0)]
+    #[case::already_durable(Some(true), 0)]
+    #[case::pending(Some(false), 1)]
+    fn explicit_sync_drains_only_pending_records(
+        #[case] durable: Option<bool>,
+        #[case] calls: u64,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("log");
+        let mut log = PreimageLog::open(&path).unwrap();
+        if let Some(durable) = durable {
+            log.observe(Path::new("file"), durable, || Ok(PathFingerprint::Absent))
+                .unwrap();
+        }
+        log.state.profile = crate::profile::Profile::enabled("preimage-sync-test");
+        for _ in 0..3 {
+            log.sync_all().unwrap();
+            assert_eq!(log.state.cursor, log.state.synced);
+        }
+        let report = log.state.profile.report().unwrap();
+        assert_eq!(
+            report.measurements.get("sync").map_or(0, |m| m.calls),
+            calls
+        );
+        drop(log);
+        assert_eq!(
+            PreimageLog::open(&path)
+                .unwrap()
+                .observations()
+                .unwrap()
+                .len(),
+            usize::from(durable.is_some())
+        );
     }
 
     #[test]

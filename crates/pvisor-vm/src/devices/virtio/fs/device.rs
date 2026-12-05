@@ -788,10 +788,11 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::forced("1", QUEUE_HANDOFF_FEATURE, QueueHandoff::Forced)]
-    #[case::auto("auto", AUTO_HANDOFF_FEATURE, QueueHandoff::Auto)]
+    #[case::default(None, QUEUE_HANDOFF_FEATURE, QueueHandoff::Forced)]
+    #[case::forced(Some("1"), QUEUE_HANDOFF_FEATURE, QueueHandoff::Forced)]
+    #[case::auto(Some("auto"), AUTO_HANDOFF_FEATURE, QueueHandoff::Auto)]
     fn queue_handoff_requires_a_host_offer_and_compatible_ack(
-        #[case] setting: &str,
+        #[case] setting: Option<&str>,
         #[case] feature: u64,
         #[case] mode: QueueHandoff,
     ) {
@@ -799,7 +800,11 @@ mod tests {
         let private = feature | super::super::super::FS_IRQ_READ_ACK;
         let required = private | (1 << VIRTIO_F_VERSION_1);
         let profile = Arc::new(
-            fs::FsProfile::parse(|key| (key == fs::QUEUE_HANDOFF).then(|| setting.into())).unwrap(),
+            fs::FsProfile::parse(|key| match key {
+                fs::QUEUE_HANDOFF => setting.map(Into::into),
+                _ => None,
+            })
+            .unwrap(),
         );
         let mut config = crate::vmm::vmm_config::fs::FsDeviceConfig {
             fs_id: "/dev/root".into(),

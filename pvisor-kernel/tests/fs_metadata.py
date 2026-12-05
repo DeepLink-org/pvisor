@@ -35,11 +35,14 @@ def profiled_probe(binary, root, log, *args):
 
 def check_statx_requests(binary, guest, output):
     counts = {}
-    for method in ("fstatat", "statx", "force", "dont"):
+    for method in ("fstatat", "statx", "force", "dont", "nested"):
         with tempfile.TemporaryDirectory(dir=output) as directory:
             root = Path(directory)
             files = root / "files"
             files.mkdir()
+            if method == "nested":
+                files /= "nested"
+                files.mkdir()
             for i in range(512):
                 file = files / f"f{i}"
                 file.write_bytes(b"x" * (i % 7))
@@ -58,9 +61,99 @@ def check_statx_requests(binary, guest, output):
     for method, (lookup, getattr_) in counts.items():
         # At zero TTL the explicit sync modes still fetch attributes after the walk.
         extra = 512 if method in ("force", "dont") else 0
-        if lookup < 512 or abs(lookup - lookups) > 8 or abs(getattr_ - attrs - extra) > 8:
+        extra_lookup = 512 if method == "nested" else 0
+        if (
+            lookup < 512
+            or abs(lookup - lookups - extra_lookup) > 8
+            or abs(getattr_ - attrs - extra) > 8
+        ):
             raise RuntimeError(f"unexpected metadata scan counts (LOOKUP, GETATTR): {counts}")
     print(f"PASS: metadata scans (LOOKUP, GETATTR): {counts}", flush=True)
+
+
+def check_exclusive_create(binary, guest, output):
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        shutil.copy2(guest, root / "probe")
+        log = output / "exclusive-create.stderr.log"
+        result = profiled_probe(binary, root, log, "--exclusive-create")
+        if result.returncode != 0 or result.stdout != b"EXCLUSIVE_CREATE_OK\n":
+            raise RuntimeError(f"exclusive create: exit {result.returncode}; see {log}")
+        profile = log.read_text()
+        creates = stat_visibility.final_counter(profile, "virtio-fs-protocol", "CREATE")
+        mknods = stat_visibility.final_counter(profile, "virtio-fs-protocol", "MKNOD")
+        if creates != 32 or mknods != 0:
+            raise RuntimeError(f"expected 32 CREATE and no MKNOD, got {creates}/{mknods}")
+        for i in range(32):
+            path = root / f"exclusive-{i}"
+            if path.read_bytes() != b"new" or path.stat().st_mode & 0o777 != 0o640:
+                raise RuntimeError(f"wrong file contents or mode: {path}")
+
+
+def check_open_metadata(binary, guest, output):
+    counts = {}
+    for mode in ("readonly", "direct", "truncate"):
+        with tempfile.TemporaryDirectory(dir=output) as directory:
+            root = Path(directory)
+            files = root / "files"
+            files.mkdir()
+            for i in range(128):
+                (files / f"f{i}").write_bytes(b"old")
+            shutil.copy2(guest, root / "probe")
+            log = output / f"open-{mode}.stderr.log"
+            result = profiled_probe(binary, root, log, "--open-metadata", mode)
+            if result.returncode != 0 or result.stdout != b"OPEN_METADATA_OK\n":
+                raise RuntimeError(f"open {mode}: exit {result.returncode}; see {log}")
+            profile = log.read_text()
+            counts[mode] = {
+                op: stat_visibility.final_counter(profile, "virtio-fs-protocol", op)
+                for op in ("LOOKUP", "GETATTR", "OPEN", "SETATTR")
+            }
+            expected = b"" if mode == "truncate" else b"old"
+            if any((files / f"f{i}").read_bytes() != expected for i in range(128)):
+                raise RuntimeError(f"open {mode}: unexpected host content")
+    read, direct, truncate = (counts[mode] for mode in ("readonly", "direct", "truncate"))
+    if (
+        direct["GETATTR"] - read["GETATTR"] != 128
+        or direct["SETATTR"] != read["SETATTR"]
+        or truncate["SETATTR"] - read["SETATTR"] != 128
+        or read["LOOKUP"] != truncate["LOOKUP"]
+        or read["LOOKUP"] != direct["LOOKUP"]
+        or read["OPEN"] != truncate["OPEN"]
+        or read["OPEN"] != direct["OPEN"]
+    ):
+        raise RuntimeError(f"unexpected open request counts: {counts}")
+    print(f"PASS: open metadata counts: {counts}", flush=True)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        (root / "subject").write_bytes(b"old")
+        (root / "link").symlink_to("subject")
+        shutil.copy2(guest, root / "probe")
+        log = output / "open-visibility.stderr.log"
+        result = profiled_probe(binary, root, log, "--open-visibility")
+        if result.returncode != 0 or result.stdout != b"OPEN_VISIBILITY_OK\n":
+            raise RuntimeError(f"open visibility: exit {result.returncode}; see {log}")
+
+
+def check_remove_metadata(binary, guest, output):
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        root = Path(directory)
+        for name, mode in (("removable", 0o755), ("protected", 0o555)):
+            parent = root / name
+            (parent / "dir").mkdir(parents=True)
+            (parent / "file").write_bytes(b"keep")
+            parent.chmod(mode)
+        shutil.copy2(guest, root / "probe")
+        log = output / "remove-metadata.stderr.log"
+        result = profiled_probe(binary, root, log, "--remove-metadata")
+        if result.returncode != 0 or result.stdout != b"REMOVE_METADATA_OK\n":
+            raise RuntimeError(f"remove metadata: exit {result.returncode}; see {log}")
+        if (
+            any((root / "removable").iterdir())
+            or (root / "protected/file").read_bytes() != b"keep"
+            or not (root / "protected/dir").is_dir()
+        ):
+            raise RuntimeError("remove metadata: unexpected host namespace")
 
 
 def run_wide(binary, guest, output, count):
@@ -142,6 +235,9 @@ def main():
     vm = args.vm_api.resolve(strict=True)
     stat = args.stat_guest.resolve(strict=True)
     check_statx_requests(vm, stat, output)
+    check_exclusive_create(vm, stat, output)
+    check_open_metadata(vm, stat, output)
+    check_remove_metadata(vm, stat, output)
     small, large = (run_wide(vm, stat, output, n) for n in (1024, 4096))
     expected = 2 * (4096 - 1024)
     if abs((large - small) - expected) > 32:

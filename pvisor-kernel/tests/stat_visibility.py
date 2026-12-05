@@ -62,6 +62,7 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
             "PVISOR_GUEST_KERNEL": "linux" if firmware is not None else "rust-native",
             "PVISOR_VM_FS_WORKERS": str(workers),
             "PVISOR_FS_PROFILE": "1",
+            "PVISOR_VM_FS_QUEUE_HANDOFF": "0",
         }
         if firmware is not None:
             env.pop("PVISOR_VM_FS_IRQ_READ_ACK", None)

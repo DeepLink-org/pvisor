@@ -53,22 +53,89 @@ static void expect_stat(int dirfd, const char *path, int flags, off_t size, mode
 static int scan_metadata(const char *method)
 {
     assert(chdir("/files") == 0);
+    int nested = !strcmp(method, "nested");
     int flags = AT_SYMLINK_NOFOLLOW;
     if (!strcmp(method, "force"))
         flags |= AT_STATX_FORCE_SYNC;
     else if (!strcmp(method, "dont"))
         flags |= AT_STATX_DONT_SYNC;
     else
-        assert(!strcmp(method, "statx") || !strcmp(method, "fstatat"));
+        assert(nested || !strcmp(method, "statx") || !strcmp(method, "fstatat"));
     for (int i = 0; i < 512; ++i) {
         char path[32];
-        snprintf(path, sizeof(path), "f%d", i);
-        if (!strcmp(method, "fstatat"))
+        snprintf(path, sizeof(path), nested ? "nested/f%d" : "f%d", i);
+        if (nested || !strcmp(method, "fstatat"))
             expect_fstatat(AT_FDCWD, path, flags, i % 7, S_IFREG | 0644);
         else
             expect_statx(AT_FDCWD, path, flags, i % 7, S_IFREG | 0644);
     }
     puts("SCAN_OK");
+    return 0;
+}
+
+static int create_exclusive(void)
+{
+    mode_t previous = umask(0027);
+    for (int i = 0; i < 32; ++i) {
+        char path[32];
+        snprintf(path, sizeof(path), "exclusive-%d", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0666);
+        assert(fd >= 0);
+        assert(write(fd, "new", 3) == 3);
+        assert(open(path, O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 0666) == -1);
+        assert(errno == EEXIST);
+        struct stat st;
+        assert(fstat(fd, &st) == 0 && st.st_size == 3 && (st.st_mode & 0777) == 0640);
+        assert(close(fd) == 0);
+    }
+    umask(previous);
+    puts("EXCLUSIVE_CREATE_OK");
+    return 0;
+}
+
+static int open_metadata(const char *mode)
+{
+    int trunc = !strcmp(mode, "truncate");
+    int direct = !strcmp(mode, "direct");
+    assert(trunc || direct || !strcmp(mode, "readonly"));
+    for (int i = 0; i < 128; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "/files/f%d", i);
+        int fd = open(name, trunc ? O_WRONLY | O_TRUNC : (direct ? O_DIRECT : O_RDONLY));
+        assert(fd >= 0);
+        assert(close(fd) == 0);
+    }
+    puts("OPEN_METADATA_OK");
+    return 0;
+}
+
+static int open_visibility(void)
+{
+    assert(open("/link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    int fd = open("/link", O_RDONLY);
+    char value[3];
+    assert(fd >= 0 && read(fd, value, sizeof(value)) == 3 && memcmp(value, "old", 3) == 0);
+    assert(close(fd) == 0);
+    assert(chmod("/subject", 0600) == 0);
+    assert(setgid(65534) == 0 && setuid(65534) == 0);
+    assert(open("/link", O_RDONLY) == -1 && errno == EACCES);
+    assert(open("/subject", O_RDONLY) == -1 && errno == EACCES);
+    puts("OPEN_VISIBILITY_OK");
+    return 0;
+}
+
+static int remove_metadata(void)
+{
+    assert(unlink("/removable/file/") == -1 && errno == ENOTDIR);
+    assert(unlink("/removable/dir/") == -1 && errno == EISDIR);
+    assert(unlink("/removable/file") == 0);
+    assert(rmdir("/removable/dir") == 0);
+    if (geteuid() == 0) {
+        assert(setgid(65534) == 0 && setuid(65534) == 0);
+        assert(unlink("/protected/file") == -1 && errno == EACCES);
+        assert(rmdir("/protected/dir") == -1 && errno == EACCES);
+    }
+    puts("REMOVE_METADATA_OK");
     return 0;
 }
 
@@ -173,6 +240,14 @@ static int wide_directory(unsigned count)
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--open-metadata") == 0)
+        return open_metadata(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--open-visibility") == 0)
+        return open_visibility();
+    if (argc == 2 && strcmp(argv[1], "--remove-metadata") == 0)
+        return remove_metadata();
+    if (argc == 2 && strcmp(argv[1], "--exclusive-create") == 0)
+        return create_exclusive();
     if (argc == 3 && strcmp(argv[1], "--scan") == 0)
         return scan_metadata(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--wide-dir") == 0)

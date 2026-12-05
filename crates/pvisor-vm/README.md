@@ -729,6 +729,11 @@ clock conversion 或 wake latch，不能自动卸载，也不证明 Linux runque
 
 ## Overlay protocol correctness
 
+The injected-file adapter looks up names by parent with borrowed names and
+shared access. Ordinary LOOKUP misses and RELEASE do not take the virtual
+namespace write lock. A one-shot LOOKUP rechecks and removes its name under
+exclusive access, and the flat snapshot representation is unchanged.
+
 On Linux private/virtual-metadata overlays, MKNOD for ordinary files and Unix
 socket nodes uses the same host-owner backing policy as CREATE/MKDIR. It records
 the guest creator, parent setgid inheritance, type and masked mode in the existing
@@ -865,13 +870,14 @@ unset or `0` keeps the existing path. Other values fail before filesystem owner
 construction. Host and patched guest negotiate `FsOptions::PVISOR_LOCAL_FLUSH`
 (INIT bit 43); qualified OPENs return `OpenOptions::PVISOR_LOCAL_FLUSH` (bit 29).
 Old guests do not negotiate it and keep ordinary FLUSH, including snapshots.
-It requires guest cache, LinuxComplete permissions, no DAX window, an explicitly
-Immutable physical lower and no negotiated writeback or remote POSIX/flock locks.
-Mixed views qualify each selected lower separately; upper and Mutable-lower
-opens never receive this per-open flag.
+It requires guest cache, LinuxComplete permissions, no DAX window, no
+host-owned or negotiated guest writeback, and no remote POSIX/flock locks.
+Each OPEN qualifies its selected backing: an explicitly Immutable physical lower,
+or the exclusively owned upper of a stage configured with an apply target and
+a preimage journal. Mutable lowers and other uppers retain ordinary FLUSH.
 
 Normal Core resolution, authorization, baseline observations and native OPEN
-still run. Only a read-only, non-privilege-changing regular-file lower open can
+still run. Only a read-only, non-privilege-changing regular-file open can
 qualify. The actual pinned native descriptor must be O_RDONLY and regular; its
 fstatfs must report EXT (EXT2/3/4 share `0xef53`), XFS, Btrfs or tmpfs. Unknown
 and remote native filesystems retain FLUSH. This tests the actual native
@@ -908,6 +914,24 @@ close checks (eight); lower close with an upper writer, local flock duplication
 and lifetime, and mmap readability after close (three). Both probe mounts are
 unmounted at the end. Existing `review-pages` cases remain separate evidence;
 FLUSH elision makes no claim to repair their data-mapping behavior.
+
+The `stage-upper-flush` guest metadata probe uses a live lower and a journaled
+stage. Run it with Linux firmware and `PVISOR_FS_PROFILE=1`, switching
+`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0/1` between fresh VMs. It reads and closes
+the lower, copies it up through a writable open, syncs the write, and reads and
+closes the upper. Compare final protocol counters: only the upper read-only
+close should lose its `FLUSH`; `FSYNC` and `RELEASE` must remain.
+
+The `stage-private-scratch` probe uses the supervisor's bounded guest tmpfs
+for intermediate writes and overwrites. It copies the final bytes to a stage
+temporary file, syncs it, renames it into place, and syncs the parent directory.
+The host checks the published bytes and that the intermediate file never
+entered upper. The guest also checks that an existing reader observes
+truncation through an upper hardlink. Upper ownership alone does not make
+these writable objects eligible for immutable read caching.
+Use the VM session's provisioned `TMPDIR` for rebuildable intermediates when
+available. Keep artifacts intended for `review/apply` in the staged workspace;
+the tmpfs mount itself is volatile and does not participate in apply.
 
 The preference adds no serialized cache object or handle field. Restore keeps
 the existing backing identity/content checks and guest RAM pages. Future OPENs
@@ -1493,7 +1517,8 @@ FUSE header 只解码一次；INIT/DESTROY 独占 session guard。
 
 descriptor plan 在认领时校验全部输入、输出范围与累计长度；header
 按捕获地址读入固定大小对象，不构造临时 Reader/Writer。执行线程仅为
-body 与 reply 建立一次借用 consumer，不重新读取 opcode。队列主动
+body 与 reply 建立一次借用 consumer，不重新读取 opcode。每方向最多两个
+描述符的 plan 使用内联存储；更长的链保留完整地址并回退到堆存储。队列主动
 drain 时保持 guest kick 通知关闭，仅在空队列时 enable/recheck 后休眠；
 控制线程独立检查长操作和 backlog，因此仍可救援正在执行的 owner。
 
@@ -1513,13 +1538,14 @@ Linux 固件也在 `pVis` MMIO 设备上协商 bit 23。只在一个在线 guest
 见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
 [Rust native 工程对照](../../benchmark/evidence/native-guest-file-io.md)。
 
-**单 vCPU split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 默认为 `auto`，
-`0` 关闭，`1` 在符合条件时强制使用原来的有界轮询。Linux x86_64/KVM 的可写、非托管、非 DAX
+**单 vCPU split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
+符合条件的连接使用强制有界轮询；`auto` 显式选择自适应策略，`0` 关闭。
+Linux x86_64/KVM 的可写、非托管、非 DAX
 passthrough `/dev/root` 在启用 read-to-ack、可用并行度大于一且初始 CPU
 亲和掩码包含至少两个可识别的不同物理核心时才提供私有 bit 20（auto）或 21（强制）。仅允许同核的
 SMT 线程或无法确认核心分组时，保留普通通知；宿主不预留核心或跟踪后续绑核。
 Rust native 单 vCPU 在现代 `pVis` MMIO 上选择；两端还须选 bit 22 和
-`VERSION_1`，不选 `EVENT_IDX`。不识别 bit 20 的 guest 不会误入强制模式。
+`VERSION_1`，不选 `EVENT_IDX`。不协商所提供 bit 的 guest 保留普通通知路径。
 `auto` 在空闲后的首个请求走原路径（包括已协商的内联 metadata）。同队列上相邻的
 `LOOKUP`、`GETATTR` 或 `WRITE` 提交间隔不超过 100 µs，且没有其他在途请求时，
 guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询下一项。
@@ -1527,6 +1553,7 @@ guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询�
 `PVISOR_FS_PROFILE=1` 分别记录命中和未命中的等待。连续两次
 未等到完成，接下来八个相邻请求退回普通路径；空闲间隔重置历史。
 写确认、缓存期限和 `fsync` 不变；时间窗口不是对宿主调度延迟的保证。
+强制轮询在稀疏请求或宿主争用时可能增加等待；可显式切换 `auto` 或 `0`。
 见[边界与复现](../../benchmark/evidence/native-queue-handoff.md)。
 
 OverlayFs 的普通 READ/不变更权限的 WRITE/FLUSH/FSYNC 直接在 handle map 和

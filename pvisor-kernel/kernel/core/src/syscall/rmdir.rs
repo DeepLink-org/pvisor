@@ -23,21 +23,20 @@ pub(super) fn do_rmdirat(
     debug!("dirfd = {}, path_addr = {:?}", dirfd, path_addr);
 
     let path_name = path_name.to_string_lossy();
-    let (dir_path, name) = {
+    let (dir_path, name, parent_observed) = {
         let (parent_path_name, target_name) = path_name
             .split_dirname_and_basename()
             .map_err(SplitPathError::reject_root_as_busy)?;
         let fs_path = FsPath::from_fd_at(dirfd, parent_path_name, EmptyPathStr::Reject)?;
-        (
-            ctx.thread_local
-                .borrow_fs()
-                .resolver()
-                .read()
-                .lookup(&fs_path)?,
-            target_name,
-        )
+        let (dir_path, parent_observed) = ctx
+            .thread_local
+            .borrow_fs()
+            .resolver()
+            .read()
+            .lookup_with_metadata(&fs_path, true)?;
+        (dir_path, target_name, parent_observed)
     };
 
-    dir_path.rmdir(name)?;
+    dir_path.rmdir(name, parent_observed)?;
     Ok(SyscallReturn::Return(0))
 }

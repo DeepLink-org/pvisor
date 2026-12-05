@@ -48,12 +48,21 @@ impl InodeHandle {
         access_mode: AccessMode,
         status_flags: StatusFlags,
     ) -> Result<Self> {
+        Self::new_observed(path, access_mode, status_flags, None)
+    }
+
+    pub(in crate::fs) fn new_observed(
+        path: Path,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        observed: Option<Metadata>,
+    ) -> Result<Self> {
         let inode = path.inode();
         if !status_flags.contains(StatusFlags::O_PATH) {
             // "Opening a file or directory with the O_PATH flag requires no permissions on the
             // object itself".
             // Reference: <https://man7.org/linux/man-pages/man2/openat.2.html>
-            inode.check_permission(access_mode.into())?;
+            inode.check_permission_observed(access_mode.into(), observed)?;
         }
 
         Self::new_unchecked_access(path, access_mode, status_flags)
@@ -78,11 +87,25 @@ impl InodeHandle {
                 .transpose()?
         };
 
-        Ok(Self {
+        Ok(Self::from_open_file(
+            path,
+            access_mode,
+            status_flags,
+            open_file,
+        ))
+    }
+
+    pub(in crate::fs) fn from_open_file(
+        path: Path,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        open_file: Option<Box<dyn PerOpenFileOps>>,
+    ) -> Self {
+        Self {
             open_file,
             offset: Mutex::new(0),
             common: FileCommon::new(path, access_mode, status_flags),
-        })
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {

@@ -44,6 +44,27 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(gate["needs"]), set(jobs) - {"ci"})
         self.assertEqual(len(gate["needs"]), len(set(gate["needs"])))
 
+    def test_product_checks_wait_for_benchmarks_but_not_for_a_green_result(self):
+        workflows = ROOT / ".github/workflows"
+        pipeline = yaml.safe_load((workflows / "pvisor-benchmark.yml").read_text())
+        jobs = pipeline["jobs"]
+        self.assertEqual(set(jobs["build"]["strategy"]["matrix"]["cohort"]), {"main", "candidate"})
+        self.assertEqual(dependencies(jobs["repository-checks"]), set())
+        self.assertEqual(dependencies(jobs["build"]), set())
+        self.assertEqual(dependencies(jobs["vm-guest"]), {"build"})
+        self.assertEqual(dependencies(jobs["compare"]), {"build", "vm-guest"})
+        self.assertEqual(dependencies(jobs["product-tests"]), {"vm-guest", "compare"})
+        self.assertEqual(jobs["product-tests"]["if"], "${{ !cancelled() }}")
+        self.assertEqual(jobs["product-tests"]["uses"], "./.github/workflows/ci.yml")
+        self.assertEqual(
+            dependencies(jobs["ci"]),
+            {"repository-checks", "build", "vm-guest", "compare", "product-tests"},
+        )
+        for event in ("push", "pull_request"):
+            self.assertEqual(set(pipeline[True][event]), {"branches"})
+        standalone = yaml.safe_load((workflows / "ci.yml").read_text())
+        self.assertEqual(set(standalone[True]), {"workflow_call", "workflow_dispatch"})
+
     def test_publication_consumes_shared_verified_artifacts_after_acceptance(self):
         workflows = ROOT / ".github/workflows"
         shared = yaml.safe_load((workflows / "distribution.yml").read_text())["jobs"]

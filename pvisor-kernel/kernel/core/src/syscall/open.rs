@@ -5,8 +5,7 @@ use crate::{
     fs,
     fs::{
         file::{
-            AccessMode, CreationFlags, FileLike, InodeHandle, InodeMode, InodeType, OpenArgs,
-            StatusFlags,
+            AccessMode, CreationFlags, FileLike, InodeHandle, InodeMode, OpenArgs, StatusFlags,
             file_table::{FdFlags, RawFileDesc},
         },
         vfs::{
@@ -93,14 +92,11 @@ fn do_open(
         return do_open_tmpfile(path_resolver, fs_path, &open_args);
     }
 
-    let lookup_res = if open_args.follow_tail_link() {
-        path_resolver.lookup_unresolved(fs_path)?
-    } else {
-        path_resolver.lookup_unresolved_no_follow(fs_path)?
-    };
+    let (lookup_res, observed) =
+        path_resolver.lookup_inner(fs_path, open_args.follow_tail_link())?;
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
-        LookupResult::Resolved(path) => Arc::new(path.open(open_args)?),
+        LookupResult::Resolved(path) => Arc::new(path.open_observed(open_args, observed)?),
         LookupResult::AtParent(result) => {
             if !open_args.creation_flags.contains(CreationFlags::O_CREAT)
                 || open_args.status_flags.contains(StatusFlags::O_PATH)
@@ -114,16 +110,7 @@ fn do_open(
                 );
             }
 
-            let (parent, tail_name) = result.into_parent_and_basename();
-            let new_path = parent.new_child(&tail_name, InodeType::File, open_args.inode_mode)?;
-            fs::vfs::notify::on_create(&parent, || tail_name.clone());
-
-            // Don't check access mode for newly created file.
-            Arc::new(InodeHandle::new_unchecked_access(
-                new_path,
-                open_args.access_mode,
-                open_args.status_flags,
-            )?)
+            Arc::new(result.create_open(open_args)?)
         }
     };
 

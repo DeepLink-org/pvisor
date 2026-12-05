@@ -402,14 +402,43 @@ impl DirDentry<'_> {
         create_inode_fn: impl FnOnce() -> Result<Arc<dyn Inode>>,
     ) -> Result<Arc<Dentry>> {
         let children = self.validate_child_absent(name)?;
-        let new_inode = create_inode_fn()?;
+        let inode = create_inode_fn()?;
+        Ok(self.publish_created_child(name, inode, children))
+    }
+
+    pub(super) fn try_atomic_create_child<T>(
+        &self,
+        name: &str,
+        create_inode_fn: impl FnOnce() -> Option<Result<(Arc<dyn Inode>, T)>>,
+    ) -> Result<Option<(Arc<Dentry>, T)>> {
+        let children = self.children.upread();
+        // A positive entry, including a mount point, may have appeared since the walk.
+        if matches!(children.find(name), Some(CachedDentry::Positive { .. })) {
+            return Ok(None);
+        }
+        let Some(result) = create_inode_fn() else {
+            return Ok(None);
+        };
+        let (inode, extra) = result?;
+        Ok(Some((
+            self.publish_created_child(name, inode, children),
+            extra,
+        )))
+    }
+
+    fn publish_created_child(
+        &self,
+        name: &str,
+        inode: Arc<dyn Inode>,
+        children: RwMutexUpgradeableGuard<'_, DentryChildren>,
+    ) -> Arc<Dentry> {
         let mut children = children.upgrade();
         let new_child = Dentry::new(
-            new_inode,
+            inode,
             DentryOptions::Named((String::from(name), self.this())),
         );
 
-        Ok(self.insert_positive_child(&mut children, name, new_child))
+        self.insert_positive_child(&mut children, name, new_child)
     }
 
     /// Validates that `name` is absent and keeps that result stable for creation.

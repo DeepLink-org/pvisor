@@ -12,6 +12,7 @@ use std::ptr::copy_nonoverlapping;
 use std::result;
 
 use crate::devices::virtio::queue::DescriptorChain;
+use smallvec::SmallVec;
 use vm_memory::{
     Address, ByteValued, Bytes, GuestAddress, GuestMemory, GuestMemoryError, GuestMemoryMmap,
     GuestMemoryRegion, Le16, Le32, Le64, VolatileMemory, VolatileMemoryError, VolatileSlice,
@@ -103,7 +104,7 @@ impl<'a> DescriptorChainConsumer<'a> {
             (len, f(&[slice])?)
         } else {
             let mut buflen = 0;
-            let mut bufs = Vec::with_capacity(self.buffers.len());
+            let mut bufs = SmallVec::<[VolatileSlice<'_>; 4]>::new();
             for vs in &self.buffers {
                 let len = (count - buflen).min(vs.len());
                 bufs.push(vs.subslice(0, len).map_err(io::Error::other)?);
@@ -195,16 +196,16 @@ impl<'a> DescriptorChainConsumer<'a> {
 /// its RAM lease also prevents the cold-page pager replacing these mappings.
 pub(crate) struct OwnedDescriptorChain {
     memory_access: std::sync::Mutex<Option<std::sync::Arc<super::memory_gate::Access>>>,
-    readable: Vec<(GuestAddress, u32)>,
-    writable: Vec<(GuestAddress, u32)>,
+    readable: SmallVec<[(GuestAddress, u32); 2]>,
+    writable: SmallVec<[(GuestAddress, u32); 2]>,
 }
 
 impl OwnedDescriptorChain {
     pub(crate) fn new(mut chain: DescriptorChain<'_>) -> Result<Self> {
         let mut plan = Self {
             memory_access: std::sync::Mutex::new(chain.memory_access.clone()),
-            readable: Vec::new(),
-            writable: Vec::new(),
+            readable: SmallVec::new(),
+            writable: SmallVec::new(),
         };
         let mut writing = false;
         let mut readable_len = 0usize;
@@ -300,18 +301,18 @@ impl OwnedDescriptorChain {
         mem: &'a GuestMemoryMmap,
         prefix: usize,
     ) -> Result<(Reader<'a>, Writer<'a>)> {
-        let consumer = |ranges: &[(GuestAddress, u32)], mut skip: usize| {
+        let memory_access = self.memory_access.lock().unwrap().clone();
+        let consumer = |ranges: &[(GuestAddress, u32)], mut skip: usize, memory_access| {
             let requested_skip = skip;
-            let mut total_len = 0usize;
-            let mut buffers = VecDeque::with_capacity(ranges.len());
-            for &(address, length) in ranges {
-                total_len = total_len
-                    .checked_add(length as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
+            let mut buffers = VecDeque::new();
+            for (index, &(address, length)) in ranges.iter().enumerate() {
                 let slice = descriptor_slice(mem, address, length)?;
                 if skip >= length as usize {
                     skip -= length as usize;
                     continue;
+                }
+                if buffers.capacity() == 0 {
+                    buffers.reserve(ranges.len() - index);
                 }
                 buffers.push_back(slice.offset(skip).map_err(Error::VolatileMemoryError)?);
                 skip = 0;
@@ -320,17 +321,17 @@ impl OwnedDescriptorChain {
                 return Err(Error::SplitOutOfBounds(requested_skip));
             }
             Ok(DescriptorChainConsumer {
-                memory_access: self.memory_access.lock().unwrap().clone(),
+                memory_access,
                 buffers,
                 bytes_consumed: 0,
             })
         };
         Ok((
             Reader {
-                buffer: consumer(&self.readable, prefix)?,
+                buffer: consumer(&self.readable, prefix, memory_access.clone())?,
             },
             Writer {
-                buffer: consumer(&self.writable, 0)?,
+                buffer: consumer(&self.writable, 0, memory_access)?,
             },
         ))
     }
@@ -788,6 +789,7 @@ mod tests {
     #[case::exact_first(&[8, 4], 8, &[8])]
     #[case::short_chain(&[3], 8, &[3])]
     #[case::fragmented(&[2, 0, 8], 6, &[2, 0, 4])]
+    #[case::fragmented_spill(&[2, 2, 2, 2, 2], 9, &[2, 2, 2, 2, 1])]
     #[case::empty_descriptor(&[0], 1, &[0])]
     #[case::empty_chain(&[], 1, &[])]
     #[case::empty_request(&[8], 0, &[])]
@@ -956,6 +958,8 @@ mod tests {
         )
         .unwrap();
         let plan = OwnedDescriptorChain::new(chain).unwrap();
+        assert!(plan.readable.spilled());
+        assert!(!plan.writable.spilled());
         let header = 0x0807060504030201u64;
         mem.write_slice(&header.as_slice()[..3], plan.readable[0].0)
             .unwrap();
@@ -1008,6 +1012,10 @@ mod tests {
             plan.read_prefix::<u64>(&mem),
             Err(Error::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof
         ));
+        let (reader, writer) = plan.reader_writer_after(&mem, size_of::<u32>()).unwrap();
+        assert_eq!(reader.buffer.buffers.capacity(), 0);
+        assert_eq!(writer.available_bytes(), 16);
+        drop((reader, writer));
         drop(plan);
 
         // The prefix is readable, but executing it would have an invalid
@@ -1034,6 +1042,8 @@ mod tests {
         .unwrap();
         mem.write_slice(b"original", GuestAddress(0x100)).unwrap();
         let plan = OwnedDescriptorChain::new(chain).unwrap();
+        assert!(!plan.readable.spilled());
+        assert!(!plan.writable.spilled());
         // A driver changing its descriptor table after admission must not
         // redirect the worker's I/O to a different address.
         mem.write_obj(0x200u64, GuestAddress(0)).unwrap();

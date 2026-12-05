@@ -621,14 +621,23 @@ impl PathResolver {
 impl PathResolver {
     /// Looks up a child entry with `name` within a directory `path`.
     pub(crate) fn lookup_at_path(&self, path: &Path, name: &str) -> Result<Path> {
-        self.lookup_at_path_observed(path, name)
+        self.lookup_at_path_observed(path, name, None)
             .map(|(path, _)| path)
     }
 
-    fn lookup_at_path_observed(&self, path: &Path, name: &str) -> Result<(Path, Option<Metadata>)> {
+    fn lookup_at_path_observed(
+        &self,
+        path: &Path,
+        name: &str,
+        parent_observed: Option<Metadata>,
+    ) -> Result<(Path, Option<Metadata>)> {
         let dir_dentry = path.dentry.as_dir_dentry_or_err()?;
 
-        if path.inode().check_permission(Permission::MAY_EXEC).is_err() {
+        if path
+            .inode()
+            .check_permission_observed(Permission::MAY_EXEC, parent_observed)
+            .is_err()
+        {
             return_errno_with_message!(Errno::EACCES, "the path cannot be looked up");
         }
         if name.len() > NAME_MAX {
@@ -704,7 +713,7 @@ impl PathResolver {
         self.lookup_inner(fs_path, false).map(|(result, _)| result)
     }
 
-    fn lookup_inner(
+    pub(crate) fn lookup_inner(
         &self,
         fs_path: &FsPath,
         follow_tail_link: bool,
@@ -770,6 +779,7 @@ impl PathResolver {
 
         // Initialize the first path and the relative path
         let (mut current_path, mut relative_path) = (parent.clone(), relative_path);
+        let mut current_observed = None;
 
         while !relative_path.is_empty() {
             let (next_name, path_remain, target_is_dir) =
@@ -782,23 +792,25 @@ impl PathResolver {
 
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
-            let (next_path, observed) = match self.lookup_at_path_observed(&current_path, next_name)
-            {
-                Ok(child) => child,
-                Err(e) => {
-                    if next_is_tail && e.error() == Errno::ENOENT {
-                        return Ok((
-                            LookupResult::AtParent(LookupParentResult::new(
-                                current_path,
-                                next_name.to_string(),
-                                target_is_dir,
-                            )),
-                            None,
-                        ));
+            let parent_observed = current_observed.take();
+            let (next_path, observed) =
+                match self.lookup_at_path_observed(&current_path, next_name, parent_observed) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        if next_is_tail && e.error() == Errno::ENOENT {
+                            return Ok((
+                                LookupResult::AtParent(LookupParentResult::new(
+                                    current_path,
+                                    next_name.to_string(),
+                                    target_is_dir,
+                                    parent_observed,
+                                )),
+                                None,
+                            ));
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-            };
+                };
 
             let next_type = next_path.type_();
             // If next inode is a symlink, follow symlinks at most `SYMLINKS_MAX` times.
@@ -855,6 +867,7 @@ impl PathResolver {
                     return Ok((LookupResult::Resolved(next_path), observed));
                 }
                 current_path = next_path;
+                current_observed = observed;
                 relative_path = path_remain;
             }
         }
@@ -913,15 +926,30 @@ pub(crate) struct LookupParentResult {
     unresolved_name: String,
     /// Indicates whether the target was expected to be a directory.
     target_is_dir: bool,
+    parent_observed: Option<Metadata>,
 }
 
 impl LookupParentResult {
-    fn new(parent: Path, unresolved_name: String, target_is_dir: bool) -> Self {
+    fn new(
+        parent: Path,
+        unresolved_name: String,
+        target_is_dir: bool,
+        parent_observed: Option<Metadata>,
+    ) -> Self {
         Self {
             parent,
             unresolved_name,
             target_is_dir,
+            parent_observed,
         }
+    }
+
+    pub(crate) fn create_open(
+        self,
+        args: crate::fs::file::OpenArgs,
+    ) -> Result<crate::fs::file::InodeHandle> {
+        self.parent
+            .create_open_child(&self.unresolved_name, args, self.parent_observed)
     }
 
     /// Returns true if the target was expected to be a directory.
