@@ -717,7 +717,6 @@ pub(crate) fn prepare_execution(
         &storage,
         &root_session,
         preparation.guest_workspace_overlay,
-        opts.overlay_override.execution_snapshot.as_ref(),
         &opts.overlay_override,
         preparation.workspace_base.as_deref(),
         Some(spec),
@@ -862,7 +861,6 @@ pub(crate) fn prepare_overlay_execution(
         &storage,
         &root_session,
         preparation.guest_workspace_overlay,
-        opts.overlay.execution_snapshot.as_ref(),
         &opts.overlay,
         preparation.workspace_base.as_deref(),
         Some(spec),
@@ -1313,11 +1311,11 @@ fn prepare_overlay(
     storage: &Path,
     root_session: &str,
     mountless: bool,
-    execution_snapshot: Option<&super::implant::ExecutionOverlayHint>,
     declaration: &OverlayHint,
     workspace_base: Option<&super::owned_workspace::OwnedWorkspace>,
     spec: Option<&RunSpec>,
 ) -> anyhow::Result<PreparedOverlay> {
+    let execution_snapshot = declaration.execution_snapshot.as_ref();
     if !overlay_cfg.enabled && overlay_cfg.target.is_none() {
         return Ok(PreparedOverlay {
             lease: RunLease::acquire_new(storage)?,
@@ -1979,7 +1977,6 @@ mod tests {
             &root,
             "auto-apply",
             true,
-            None,
             &crate::OverlayHint::default(),
             None,
             None,
