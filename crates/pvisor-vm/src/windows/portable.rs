@@ -30,6 +30,9 @@ impl VmConfiguration for VmBuilder {
     fn set_firmware_path(&mut self, path: PathBuf) -> io::Result<()> {
         self.inner.set_firmware_path(path)
     }
+    fn require_pvisor_fair(&mut self) -> io::Result<()> {
+        Err(unsupported("pvisor_fair vCPU scheduling"))
+    }
     fn ram_backing(&mut self, file: File) -> io::Result<()> {
         Err(unsupported("ram_backing"))
     }

@@ -22,6 +22,8 @@ use crate::companions;
 mod product;
 mod run;
 mod runtime;
+#[cfg(target_os = "linux")]
+mod sched_ext;
 mod session_exec;
 mod shell;
 mod stage;
@@ -55,6 +57,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage the node's opt-in pVisor CPU scheduler (Linux/systemd).
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    SchedExt(sched_ext::Action),
     /// Probe current-process virtualization access without booting a guest.
     VmCheck {
         /// Emit bounded structured preflight evidence.
@@ -156,7 +162,10 @@ fn grouped_commands(command: &clap::Command) -> String {
                 "fork",
             ],
         ),
-        ("Tools", &["daemon", "replay", "feature", "help"]),
+        (
+            "Tools",
+            &["daemon", "replay", "sched-ext", "feature", "help"],
+        ),
     ];
     let width = command
         .get_subcommands()
@@ -384,6 +393,14 @@ pub(crate) fn main() -> anyhow::Result<()> {
         }
     };
     let mut parsed = Cli::from_arg_matches(&matches)?;
+    #[cfg(target_os = "linux")]
+    if let Command::SchedExt(action) = parsed.command {
+        anyhow::ensure!(
+            parsed.features.is_empty(),
+            "sched-ext does not accept runtime experiments"
+        );
+        return sched_ext::run(action);
+    }
     if let Command::VmCheck { json } = parsed.command {
         anyhow::ensure!(
             parsed.features.is_empty(),
@@ -439,6 +456,8 @@ pub(crate) fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     match parsed.command {
+        #[cfg(target_os = "linux")]
+        Command::SchedExt(_) => unreachable!("scheduler management precedes Session startup"),
         Command::VmCheck { .. } => unreachable!("VM preflight precedes Session startup"),
         Command::Container(_) => {
             unreachable!("container commands dispatch before Session startup")

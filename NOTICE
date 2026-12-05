@@ -4,7 +4,15 @@ pVisor
 Copyright 2026 pVisor contributors.
 
 pVisor first-party source code is licensed under the Apache License,
-Version 2.0. See the repository root `LICENSE` file.
+Version 2.0, except where otherwise marked. See the repository root `LICENSE` file.
+
+pvisor_fair scheduler
+---------------------
+
+The Linux CLI carries an independently loaded GPL-2.0-only BPF program.
+Its source and build instructions are in `crates/pvisor-cli/sched-ext/`;
+the GPL text is in `fw/LICENSE-GPL-2.0-only`. The bundled service loader
+dynamically links the system libbpf.
 
 Third-party notices
 ===================

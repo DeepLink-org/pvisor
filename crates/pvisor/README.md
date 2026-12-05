@@ -472,6 +472,13 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 pvisor --feature workload-aware-memory-offloading --executor vm -- /bin/sleep 10
 ```
 
+On a dedicated Linux/KVM node with `pvisor_fair` already loaded, `pvisor spawn
+--executor vm --feature pvisor-fair -- COMMAND` requires the VMM to enroll its
+own vCPU workers before startup acknowledgement. This is independent of tool
+dispatch permits and incompatible with native CPU QoS. For ordinary image VMs
+use `pvisor run --sched-ext IMAGE COMMAND` instead. No enrollment occurs by
+default. See the [scheduler limits](../../examples/pvisor/10-cpu-scheduling/README.md#原型边界).
+
 `--feature NAME` is global, repeatable, accepts comma-separated names and rejects
 unknown names. Arguments after `--` belong to the guest and are never feature
 options. Feature queries run locally without starting a Session or contacting its

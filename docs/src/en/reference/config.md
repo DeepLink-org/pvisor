@@ -82,6 +82,7 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 | TOML path | Type/default | CLI / purpose |
 | --- | --- | --- |
 | `features.workload-aware-memory-offloading` | Boolean, `false` | `--feature workload-aware-memory-offloading`; native VM observation |
+| `features.pvisor-fair` | Boolean, `false` | `--feature pvisor-fair`; require the active `pvisor_fair` scheduler for this Linux VM's vCPUs |
 | `filesystem` | `host` (default) / `sandbox` | `--filesystem`; top-level string, not a `[filesystem]` table |
 | `run.executor` | `host` (default) / `container` / `vm` | `--executor` |
 | `run.command` | String array, empty | Command after `--`; required to execute |
@@ -322,6 +323,7 @@ Field names and types are checked against the Rust serde structures during the d
 | --- | --- | --- | --- |
 | `features` | `crate::features::FeatureSettings` | `{}` | Runtime experimental feature settings |
 | `features.workload-aware-memory-offloading` | `bool` | `false` | EXP-001 M0 native VM observation; `--feature workload-aware-memory-offloading` enables |
+| `features.pvisor-fair` | `bool` | `unset` | Omitted when false. When true, require vCPU enrollment at startup; does not install or load a host scheduler |
 | `run` | `RunSettings` | `{}` | Command and process settings |
 | `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |

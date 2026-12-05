@@ -76,6 +76,7 @@ pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 #[derive(Debug)]
 pub enum Error {
     Snapshot(String),
+    VcpuScheduling(io::Error),
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
     CpuId(crate::cpuid::Error),
@@ -269,6 +270,7 @@ impl Display for Error {
 
         match self {
             Snapshot(e) => write!(f, "KVM snapshot: {e}"),
+            VcpuScheduling(e) => write!(f, "pvisor_fair vCPU enrollment: {e}"),
             #[cfg(target_arch = "x86_64")]
             CpuId(e) => write!(f, "Cpuid error: {e:?}"),
             CreateGuestMemfd(e) => write!(f, "Unable to create KVM guest_memfd: {e:?}"),
@@ -1419,26 +1421,33 @@ impl Vcpu {
 
     /// Moves the vcpu to its own thread and constructs a VcpuHandle.
     /// The handle can be used to control the remote vcpu.
-    pub fn start_threaded(mut self) -> Result<VcpuHandle> {
+    pub fn start_threaded(mut self, sched_ext_generation: Option<u64>) -> Result<VcpuHandle> {
         let event_sender = self.event_sender.take().unwrap();
         let response_receiver = self.response_receiver.take().unwrap();
         let (init_tls_sender, init_tls_receiver) = unbounded();
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
             .spawn(move || {
+                if let Err(error) = sched_ext_generation
+                    .map(crate::sched_ext::enroll_current)
+                    .transpose()
+                {
+                    let _ = init_tls_sender.send(Err(Error::VcpuScheduling(error)));
+                    return;
+                }
                 self.init_thread_local_data()
                     .expect("Cannot cleanly initialize vcpu TLS.");
 
                 #[cfg(target_arch = "x86_64")]
                 if let Some(state) = self.restore.take() {
                     if let Err(error) = self.restore_state(state.cpu) {
-                        let _ = init_tls_sender.send(Err(error.to_string()));
+                        let _ = init_tls_sender.send(Err(error));
                         return;
                     }
                     let _ = self.response_sender.send(VcpuResponse::Paused);
                 }
                 init_tls_sender
-                    .send(Ok::<_, String>(()))
+                    .send(Ok(()))
                     .expect("Cannot notify vcpu TLS initialization.");
 
                 self.run();
@@ -1447,8 +1456,7 @@ impl Vcpu {
 
         init_tls_receiver
             .recv()
-            .expect("Error waiting for TLS initialization.")
-            .map_err(Error::Snapshot)?;
+            .expect("Error waiting for TLS initialization.")?;
 
         Ok(VcpuHandle::new(
             event_sender,
@@ -2231,10 +2239,19 @@ mod tests {
     }
 
     #[test]
+    fn stale_scheduler_prevents_vcpu_start_ack() {
+        let (_vm, vcpu, _memory) = setup_vcpu(0x1000);
+        assert!(matches!(
+            vcpu.start_threaded(Some(u64::MAX)),
+            Err(Error::VcpuScheduling(_))
+        ));
+    }
+
+    #[test]
     fn owner_drop_joins_vcpu_before_first_resume() {
         Vcpu::register_kick_signal_handler();
         let (_vm, vcpu, _memory) = setup_vcpu(0x1000);
-        let handle = vcpu.start_threaded().unwrap();
+        let handle = vcpu.start_threaded(None).unwrap();
         // The initial paused recv must wake on owner disconnection, without a
         // resume or a test-only Drop implementation.
         drop(handle);
@@ -2300,7 +2317,7 @@ mod tests {
         for mut vcpu in vcpus {
             assert!(idle.parked_cpu(vcpu.id));
             vcpu.idle = Some(idle.clone());
-            let handle = vcpu.start_threaded().unwrap();
+            let handle = vcpu.start_threaded(None).unwrap();
             handle.send_event(VcpuEvent::Resume).unwrap();
             assert_eq!(
                 handle

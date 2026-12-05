@@ -74,6 +74,9 @@ mod portable;
 #[cfg(unix)]
 #[path = "ram_dedup.rs"]
 mod ram_dedup;
+#[cfg(target_os = "linux")]
+#[path = "sched_ext.rs"]
+mod sched_ext;
 #[cfg(unix)]
 #[path = "shared_kernel.rs"]
 mod shared_kernel;

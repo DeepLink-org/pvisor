@@ -1,7 +1,7 @@
 use crate::api::{
     PressureConfig as Config, PressureEntry as Entry, PressureRecoveryBlocked as RecoveryBlocked,
     PressureResidentMemoryAccounting as ResidentMemoryAccounting, PressureSnapshot as Snapshot,
-    PressureState as State,
+    PressureState as State, PressureToolClass as ToolClass,
 };
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, VecDeque};
@@ -17,12 +17,20 @@ pub(super) struct Policy {
     pub(super) config: Config,
     admission: VecDeque<String>,
     requests: VecDeque<String>,
+    tool_queue: VecDeque<String>,
+    background_turn: bool,
     uncertain_writebacks: std::collections::BTreeSet<String>,
     pressure: bool,
 }
 
 impl Policy {
     pub(super) fn new(config: Config) -> Result<Self> {
+        ensure!(
+            config
+                .max_tool_dispatches
+                .is_none_or(|n| (1..=1024).contains(&n)),
+            "max_tool_dispatches must be 1–1024"
+        );
         ensure!(
             config.low_bytes > 0
                 && config.low_bytes < config.high_bytes
@@ -67,6 +75,8 @@ impl Policy {
             config,
             admission: VecDeque::new(),
             requests: VecDeque::new(),
+            tool_queue: VecDeque::new(),
+            background_turn: false,
             uncertain_writebacks: Default::default(),
             pressure: false,
         })
@@ -92,6 +102,7 @@ impl Policy {
         self.snapshot.entries.insert(
             id.clone(),
             Entry {
+                tool_class: None,
                 memory_bytes: bytes,
                 state: State::AdmissionQueued,
                 token: None,
@@ -118,16 +129,26 @@ impl Policy {
         );
         e.state = State::Waiting;
         e.token = None;
+        e.tool_class = None;
         Ok(())
     }
 
-    pub(super) fn acquire(&mut self, id: &str, token: String) -> Result<()> {
+    pub(super) fn acquire_tool(&mut self, id: &str, token: String, class: ToolClass) -> Result<()> {
         ensure!(
             uuid::Uuid::parse_str(&token).is_ok(),
             "request token must be a UUID"
         );
+        let limited = self.config.max_tool_dispatches.is_some();
+        ensure!(
+            limited || class == ToolClass::Background,
+            "interactive class requires max_tool_dispatches"
+        );
         let e = self.entry(id)?;
         if e.token.as_deref() == Some(&token) {
+            ensure!(
+                e.tool_class == limited.then_some(class),
+                "tool class changed on retry"
+            );
             return Ok(());
         }
         ensure!(e.token.is_none(), "another request already owns this VM");
@@ -138,6 +159,10 @@ impl Policy {
             _ => anyhow::bail!("VM is not at a safe wait boundary"),
         };
         e.token = Some(token);
+        e.tool_class = limited.then_some(class);
+        if limited {
+            self.tool_queue.push_back(id.to_owned());
+        }
         self.requests.push_back(id.to_owned());
         Ok(())
     }
@@ -152,6 +177,7 @@ impl Policy {
             self.snapshot.writebacks -= 1;
         }
         self.entry(id)?.state = State::Released;
+        self.tool_queue.retain(|v| v != id);
         self.admission.retain(|v| v != id);
         self.requests.retain(|v| v != id);
         Ok(())
@@ -166,6 +192,55 @@ impl Policy {
 
     fn top_up(&self, e: &Entry, charge: u64) -> u64 {
         reservation_top_up(e, charge, &self.config)
+    }
+
+    fn memory_ready(&self) -> State {
+        if self.config.max_tool_dispatches.is_some() {
+            State::DispatchQueued
+        } else {
+            State::Ready
+        }
+    }
+
+    fn grant_tools(&mut self) {
+        let Some(limit) = self.config.max_tool_dispatches else {
+            return;
+        };
+        let entries = &mut self.snapshot.entries;
+        if self.tool_queue.is_empty() || entries.values().any(|e| e.state == State::Restoring) {
+            return;
+        }
+        let free =
+            limit.saturating_sub(entries.values().filter(|e| e.state == State::Ready).count());
+        if free == 0 {
+            return;
+        }
+        let (mut interactive, mut background): (VecDeque<_>, VecDeque<_>) = self
+            .tool_queue
+            .iter()
+            .filter(|id| entries[*id].state == State::DispatchQueued)
+            .partition(|id| entries[*id].tool_class == Some(ToolClass::Interactive));
+        for _ in 0..free {
+            let id = match (interactive.is_empty(), background.is_empty()) {
+                (false, false) => {
+                    let pick = if self.background_turn {
+                        background.pop_front()
+                    } else {
+                        interactive.pop_front()
+                    };
+                    self.background_turn = !self.background_turn;
+                    pick
+                }
+                _ => {
+                    self.background_turn = false;
+                    interactive.pop_front().or_else(|| background.pop_front())
+                }
+            };
+            let Some(id) = id else { break };
+            entries.get_mut(id).unwrap().state = State::Ready;
+        }
+        self.tool_queue
+            .retain(|id| entries[id].state != State::Ready);
     }
 
     /// Capacity for one quiescent VM to regain its full execution allowance.
@@ -254,6 +329,7 @@ impl Policy {
             self.pressure = false;
         }
         let mut actions = Vec::new();
+        let memory_ready = self.memory_ready();
         // Native controls remain FIFO. Ready entries leave the queue immediately;
         // the measured resident-only bypass below does not dispatch a control.
         // Only Reserved mode retains Ready entries' full allowance.
@@ -274,7 +350,7 @@ impl Policy {
                         break;
                     }
                     committed += extra;
-                    self.snapshot.entries.get_mut(&id).unwrap().state = State::Ready;
+                    self.snapshot.entries.get_mut(&id).unwrap().state = memory_ready;
                     self.requests.pop_front();
                 }
                 State::RestoreQueued => {
@@ -309,7 +385,7 @@ impl Policy {
             self.requests.retain(|id| {
                 let e = self.snapshot.entries.get_mut(id).unwrap();
                 if e.state == State::Queued {
-                    e.state = State::Ready;
+                    e.state = memory_ready;
                     false
                 } else {
                     true
@@ -527,10 +603,12 @@ impl Policy {
                 }
             }
         }
+        self.grant_tools();
         Ok(actions)
     }
 
     pub(super) fn finish(&mut self, action: Action, result: Result<()>) {
+        let memory_ready = self.memory_ready();
         let (id, offload) = match action {
             Action::Offload(id) => (id, true),
             Action::Resume(id) => (id, false),
@@ -546,7 +624,7 @@ impl Policy {
                 };
             }
             Ok(()) => {
-                e.state = State::Ready;
+                e.state = memory_ready;
                 assert_eq!(self.requests.pop_front().as_deref(), Some(id.as_str()));
             }
             Err(error) => {

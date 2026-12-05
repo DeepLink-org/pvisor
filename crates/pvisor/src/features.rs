@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub enum Feature {
     #[serde(rename = "workload-aware-memory-offloading")]
     WorkloadAwareMemoryOffloading,
+    #[serde(rename = "pvisor-fair")]
+    PvisorFair,
 }
 
 #[derive(Debug, Serialize)]
@@ -17,13 +19,22 @@ pub struct FeatureDefinition {
     pub feature: Feature,
 }
 
-pub const REGISTRY: &[FeatureDefinition] = &[FeatureDefinition {
-    name: "workload-aware-memory-offloading",
-    stage: "experimental",
-    default: false,
-    description: "EXP-001 M0: native VM vCPU wait observation only; no automatic offload",
-    feature: Feature::WorkloadAwareMemoryOffloading,
-}];
+pub const REGISTRY: &[FeatureDefinition] = &[
+    FeatureDefinition {
+        name: "workload-aware-memory-offloading",
+        stage: "experimental",
+        default: false,
+        description: "EXP-001 M0: native VM vCPU wait observation only; no automatic offload",
+        feature: Feature::WorkloadAwareMemoryOffloading,
+    },
+    FeatureDefinition {
+        name: "pvisor-fair",
+        stage: "experimental",
+        default: false,
+        description: "Require the active Linux pvisor_fair scheduler on this VM's vCPU threads",
+        feature: Feature::PvisorFair,
+    },
+];
 
 impl std::str::FromStr for Feature {
     type Err = String;
@@ -41,12 +52,15 @@ impl std::str::FromStr for Feature {
 pub struct FeatureSettings {
     #[serde(rename = "workload-aware-memory-offloading")]
     pub workload_aware_memory_offloading: bool,
+    #[serde(rename = "pvisor-fair", skip_serializing_if = "std::ops::Not::not")]
+    pub pvisor_fair: bool,
 }
 
 impl Default for FeatureSettings {
     fn default() -> Self {
         Self {
             workload_aware_memory_offloading: REGISTRY[0].default,
+            pvisor_fair: REGISTRY[1].default,
         }
     }
 }
@@ -55,14 +69,22 @@ impl FeatureSettings {
     pub fn enable(&mut self, feature: Feature) {
         match feature {
             Feature::WorkloadAwareMemoryOffloading => self.workload_aware_memory_offloading = true,
+            Feature::PvisorFair => self.pvisor_fair = true,
         }
     }
     pub fn enabled(&self, feature: Feature) -> bool {
         match feature {
             Feature::WorkloadAwareMemoryOffloading => self.workload_aware_memory_offloading,
+            Feature::PvisorFair => self.pvisor_fair,
         }
     }
     pub fn validate(&self, executor: crate::RunExecutorKind) -> anyhow::Result<()> {
+        if self.pvisor_fair {
+            anyhow::ensure!(
+                executor == crate::RunExecutorKind::Vm && cfg!(target_os = "linux"),
+                "pvisor-fair requires the Linux VM executor"
+            );
+        }
         if self.workload_aware_memory_offloading {
             anyhow::ensure!(
                 executor == crate::RunExecutorKind::Vm,
@@ -135,6 +157,7 @@ mod tests {
     fn vm_only_is_not_silently_ignored() {
         let settings = FeatureSettings {
             workload_aware_memory_offloading: true,
+            ..Default::default()
         };
         for executor in [
             crate::RunExecutorKind::Host,

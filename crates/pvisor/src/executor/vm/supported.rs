@@ -1597,6 +1597,9 @@ impl RunExecutor for VmExecutor {
         {
             return failed_to_start(format!("hide execution checkpoint store: {error}"));
         }
+        if self.features.pvisor_fair && spec.runtime.cpu_qos.is_some() {
+            return failed_to_start("pvisor-fair conflicts with native CPU QoS".into());
+        }
         #[cfg(target_os = "linux")]
         let cpu_group = if spec.runtime.cpu_qos == Some(pvisor_core::CpuQosClass::LatencySensitive)
         {
@@ -2808,6 +2811,9 @@ fn run_linked_krun(
     )))]
     let mut vm = pvisor_vm::api::VmBuilder::new(spec.cpus, spec.memory_mib)?;
 
+    if spec.features.pvisor_fair {
+        vm.require_pvisor_fair()?;
+    }
     configure_runner_firmware(&mut vm, spec.firmware_path.as_deref())?;
     if spec.guest_idle {
         vm.guest_idle_handoff_with_policy(
@@ -3279,6 +3285,7 @@ mod feature_tests {
         assert_eq!(observer.calls.get(), 0);
         let features = crate::features::FeatureSettings {
             workload_aware_memory_offloading: true,
+            ..Default::default()
         };
         let mut runner: RunnerSpec = serde_json::from_value(serde_json::json!({
             "setup_attestation": "/tmp/attestation",

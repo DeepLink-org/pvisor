@@ -832,6 +832,7 @@ impl Project {
             memory_mib: parse_memory_limit(service.mem_limit.as_deref().unwrap_or("512m"))?,
             memory_pool: None,
             managed_memory: false,
+            sched_ext: false,
             shared_kernel_base: None,
             auto_remove: false,
             interactive: service.stdin_open,

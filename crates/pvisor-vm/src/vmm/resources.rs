@@ -124,6 +124,8 @@ pub enum VsockConfig {
 /// held in the Vmm.
 #[derive(Default)]
 pub struct VmResources {
+    #[cfg(target_os = "linux")]
+    pub(crate) sched_ext_generation: Option<u64>,
     pub(crate) rust_native_kernel: bool,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -391,6 +393,8 @@ mod tests {
 
     fn default_vm_resources() -> VmResources {
         VmResources {
+            #[cfg(target_os = "linux")]
+            sched_ext_generation: None,
             rust_native_kernel: false,
             shared_kernel_base: None,
             ram_backing: None,

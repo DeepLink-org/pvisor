@@ -447,11 +447,17 @@ pub enum PressureResidentMemoryAccounting {
 /// })).unwrap();
 /// assert_eq!(config.resident_memory_accounting, PressureResidentMemoryAccounting::Reserved);
 /// assert_eq!(config.waiting_memory_margin_bytes, None);
+/// assert_eq!(config.max_tool_dispatches, None);
 /// assert!(!config.recovery_reclaim);
 /// ```
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PressureConfig {
+    /// Optional limit (1–1024) on simultaneous post-Wait tool permits for this owner.
+    /// None preserves memory-only dispatch. Startup and work bypassing this owner
+    /// are not controlled. No CPU cgroup writes or sched_ext support are required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_dispatches: Option<usize>,
     /// Logical memory budget in bytes, including measured non-VM usage.
     pub memory_bytes: u64,
     /// Measured memory high watermark in bytes; must not exceed the budget.
@@ -513,9 +519,29 @@ pub enum PressureTarget {
     Container(pvisor::docker::managed::Target),
 }
 
+/// Trusted owner's classification of a tool, never inferred from guest commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureToolClass {
+    /// Standard FIFO work, including legacy requests with no class.
+    #[default]
+    Background,
+    /// Prefer over waiting background work at the next contested grant.
+    Interactive,
+}
+
 /// Client requests are individually bounded. Poll queued requests instead of
 /// holding a tool HTTP request open; tool execution timeout starts after Ready.
 /// Tokens are fresh UUIDs chosen by the owner and never reused for another tool.
+///
+/// ```
+/// use pvisor_daemon::api::{PressureRequest, PressureToolClass};
+/// let request: PressureRequest = serde_json::from_value(serde_json::json!({
+///     "operation": "acquire", "id": "00000000-0000-0000-0000-000000000001",
+///     "token": "00000000-0000-0000-0000-000000000002", "class": "interactive"
+/// })).unwrap();
+/// assert!(matches!(request, PressureRequest::Acquire { class: Some(PressureToolClass::Interactive), .. }));
+/// ```
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PressureRequest {
@@ -554,6 +580,10 @@ pub enum PressureRequest {
         id: String,
         #[doc = "Owner-selected tool token; Wait may omit it before the first permit."]
         token: String,
+        /// Optional tool class. Interactive requires configured dispatch limits.
+        /// Retrying a live token cannot change its class.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<PressureToolClass>,
     },
     /// Release only after externally owned teardown is independently proven.
     /// The service checks the bound cgroup is empty, never kills or deletes it.
@@ -591,6 +621,9 @@ pub struct PressureSnapshot {
 /// Public state, with logical reservations rather than claimed physical savings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PressureEntry {
+    /// Class of the current token when tool dispatch limiting is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_class: Option<PressureToolClass>,
     /// Full startup/restore allowance and per-VM hard-limit ceiling, including
     /// VMM/helper overhead. Reserved mode also retains it for execution. Waiting
     /// states may hold less when PressureConfig::waiting_memory_margin_bytes is set;
@@ -628,6 +661,8 @@ pub enum PressureState {
     RestoreQueued,
     /// Full memory reserved; native resume is still in progress.
     Restoring,
+    /// Resident and memory-ready, but the owner must not dispatch until Ready.
+    DispatchQueued,
     /// Resume acknowledged (or VM already resident); owner may dispatch token.
     Ready,
     /// Uncertain control; retains reservations and requires owner cleanup.

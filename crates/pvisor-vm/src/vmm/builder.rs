@@ -1307,8 +1307,12 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     }
 
     startup = startup.next("vmm.start_vcpus");
-    vmm.start_vcpus(vcpus)
-        .map_err(StartMicrovmError::Internal)?;
+    vmm.start_vcpus(
+        vcpus,
+        #[cfg(target_os = "linux")]
+        vm_resources.sched_ext_generation,
+    )
+    .map_err(StartMicrovmError::Internal)?;
 
     let vmm = Arc::new(Mutex::new(vmm));
     event_manager

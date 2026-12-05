@@ -223,7 +223,10 @@ impl Owner {
                 self.bindings.insert(id, bound);
             }
             Request::Wait { id, token } => self.policy.wait(&id, token)?,
-            Request::Acquire { id, token } => self.policy.acquire(&id, token)?,
+            Request::Acquire { id, token, class } => {
+                self.policy
+                    .acquire_tool(&id, token, class.unwrap_or_default())?
+            }
             Request::Release { id } => {
                 if let Some(bound) = self.bindings.get(&id) {
                     bound.empty()?;
@@ -661,6 +664,7 @@ mod tests {
         let directory = temp.path().join("state");
         fs::create_dir(&directory).unwrap();
         let policy = Policy::new(Config {
+            max_tool_dispatches: None,
             memory_bytes: 20,
             high_bytes: 18,
             low_bytes: 14,
@@ -771,6 +775,82 @@ mod tests {
             instance: Some(owner.policy.snapshot.instance.clone()),
             request,
         }
+    }
+
+    #[tokio::test]
+    async fn owner_wire_acquire_requires_dispatch_ready_even_if_resident() {
+        let (_tmp, mut owner) = fixture();
+        owner.policy.config.max_tool_dispatches = Some(1);
+        let ids: Vec<_> = (0..2).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let tokens: Vec<_> = (0..2).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for id in &ids {
+            owner.policy.reserve(id.clone(), 8).unwrap();
+        }
+        owner.plan().unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            let mut binding = binding_fixture(&owner, "/unused".into());
+            let group = binding.cgroup.with_file_name(id);
+            fs::rename(&binding.cgroup, &group).unwrap();
+            binding.cgroup = group;
+            let m = fs::metadata(&binding.cgroup).unwrap();
+            owner.bindings.insert(
+                id.clone(),
+                Bound {
+                    binding,
+                    cgroup_dev: m.dev(),
+                    cgroup_ino: m.ino(),
+                    socket_dev: 0,
+                    socket_ino: 0,
+                },
+            );
+            owner.policy.bound(id).unwrap();
+            owner
+                .request(envelope(
+                    &owner,
+                    Request::Wait {
+                        id: id.clone(),
+                        token: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            let mut wire = serde_json::json!({"instance": owner.policy.snapshot.instance,
+                "request": {"operation":"acquire", "id":id, "token":tokens[index]}});
+            if index == 1 {
+                wire["request"]["class"] = "interactive".into();
+            }
+            owner
+                .request(serde_json::from_value(wire).unwrap())
+                .await
+                .unwrap();
+        }
+        fs::write(owner.policy.config.cgroup_root.join("memory.current"), "16").unwrap();
+        assert!(owner.plan().unwrap().is_empty());
+        let status = owner
+            .request(envelope(&owner, Request::Status {}))
+            .await
+            .unwrap();
+        assert_eq!(status.entries[&ids[1]].state, State::Ready);
+        assert_eq!(status.entries[&ids[0]].state, State::DispatchQueued);
+        let saved: serde_json::Value =
+            serde_json::from_reader(File::open(owner.directory.join("pressure.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved["snapshot"]["entries"][&ids[0]]["state"],
+            "dispatch_queued"
+        );
+        owner
+            .request(envelope(
+                &owner,
+                Request::Wait {
+                    id: ids[1].clone(),
+                    token: Some(tokens[1].clone()),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(owner.plan().unwrap().is_empty());
+        assert_eq!(owner.policy.snapshot.entries[&ids[0]].state, State::Ready);
     }
 
     #[tokio::test]
