@@ -1596,6 +1596,7 @@ UID/GID，并从虚拟父目录继承 setgid；不把宿主 UID 当成 guest 所
 收到 `kill_priv` 时清除虚拟 setuid/setgid，SETATTR 截断同样清除这些位；
 普通重开保留已有 mode。WRITE 沿
 保留的原生 inode 更新元数据，删除后继续写旧句柄不会改变同名替代文件。
+新建普通文件的 CREATE 在同一次节点表加锁中发布 inode、upper 绑定和 guest lookup 引用。
 CREATE 命中已有 lower 文件时先 copy-up，普通/追加打开保留原内容，仅
 `O_TRUNC` 清空；`O_EXCL` 在创建 upper 之前返回 EEXIST，不修改 lower。
 SYMLINK、MKNOD 和 MKDIR 在同一 namespace 写锁内复用原生创建属性组装
