@@ -54,3 +54,10 @@ CouchDB、RabbitMQ 和 Prometheus/Grafana 镜像执行 HTTP/API、WebDAV、S3、
 后台队列、文档/消息/指标与持久化验收。
 原始上游配置校验和针对 pVisor 子集改编的部署分别记录，失败不会静默跳过。
 需要 Linux/KVM、CLI/固件和镜像仓库网络；独立运行，不加入默认示例集合。
+
+## 真实 Agent 轨迹回放
+
+[09-trajectory-replay](09-trajectory-replay) 在同一 Linux/KVM 来宾终端中回放
+每条 Terminal-Bench 轨迹的全部工具调用，不调用模型。每日回归将指定榜单提交的全部
+445 条轨迹哈希分成十片，并用上游测试验收 `regex-log` 参考用例。失败时自动登记 issue，
+不阻塞 PR CI。
