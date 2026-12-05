@@ -20,8 +20,8 @@ const PERMUTATIONS: [[usize; 3]; 6] = [
 
 pub(crate) fn measure() -> Result<()> {
     let batch = output()?;
-    let runtime = Subjects::prepared(required("PVISOR_BENCH_GUEST")?)?;
-    let startup = Subjects::prepared(required("PVISOR_BENCH_STARTUP_GUEST")?)?;
+    let runtime = Subjects::prepared(required("PVISOR_BENCH_GUEST")?, false)?;
+    let startup = Subjects::prepared(required("PVISOR_BENCH_STARTUP_GUEST")?, false)?;
     let filesystem = backing_fs(&batch)?;
     save(
         batch.join("manifest.json"),

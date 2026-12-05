@@ -125,11 +125,16 @@ jobs:
             # Reuse this revision's content-addressed firmware builds.
             fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
             native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --build-dir "$build/pvisor-kernel")"
+            # Run the same probe adapter against each revision's VM implementation.
+            if [[ "$repo" != "$GITHUB_WORKSPACE" ]]; then
+              cp "$GITHUB_WORKSPACE/crates/pvisor-vm/src/probes/vm_api_case.rs" crates/pvisor-vm/src/probes/vm_api_case.rs
+            fi
             PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release -p pvisor-vm --example vm_api_case
             mkdir "$artifact/vm"
             cp "$fw" "$artifact/vm/libkrunfw.so.5"
             cp "$build/release/examples/vm_api_case" "$build/release/libkrunfw.SOURCE" "$artifact/vm/"
-            (cd "$artifact/vm" && sha256sum vm_api_case libkrunfw.so.5 libkrunfw.SOURCE > SHA256SUMS)
+            cp crates/pvisor-vm/src/probes/vm_api_case.rs "$artifact/vm/"
+            (cd "$artifact/vm" && sha256sum vm_api_case libkrunfw.so.5 libkrunfw.SOURCE vm_api_case.rs > SHA256SUMS)
           )
           # Preserve executable modes and any historical adjacent firmware.
           (
@@ -372,7 +377,7 @@ jobs:
             (cd "$src/vm" && sha256sum -c SHA256SUMS)
             chmod +x "$src/vm/vm_api_case"
             mkdir -p "$data/builds/$cohort"
-            cp "$src/source.sha" "$src/vm/SHA256SUMS" "$src/vm/libkrunfw.SOURCE" "$data/builds/$cohort/"
+            cp "$src/source.sha" "$src/vm/SHA256SUMS" "$src/vm/libkrunfw.SOURCE" "$src/vm/vm_api_case.rs" "$data/builds/$cohort/"
             export PVISOR_BENCH_LINUX_FW="$src/vm/libkrunfw.so.5"
             args=("vm/$KIND" --binary "$src/vm/vm_api_case" --output "$data/$cohort"
                   --criterion-output "$data/criterion" -- --save-baseline "$cohort")

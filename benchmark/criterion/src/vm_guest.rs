@@ -29,16 +29,18 @@ struct Subjects {
     guest: PathBuf,
     fc: PathBuf,
     kernel: PathBuf,
+    stage_workloads: bool,
 }
 
 impl Subjects {
-    fn prepared(guest: PathBuf) -> Result<Self> {
+    fn prepared(guest: PathBuf, stage_workloads: bool) -> Result<Self> {
         Ok(Self {
             vm: required("PVISOR_BENCH_BINARY")?,
             firmware: required("PVISOR_BENCH_LINUX_FW")?,
             guest,
             fc: required("PVISOR_BENCH_FIRECRACKER")?,
             kernel: required("PVISOR_BENCH_FC_KERNEL")?,
+            stage_workloads,
         })
     }
 
@@ -90,6 +92,17 @@ fn pvisor_command(vm: &Path, root: &Path, backend: &str, cpus: u32) -> Command {
     cmd
 }
 
+fn uses_stage(metric: &str) -> bool {
+    matches!(
+        metric.strip_suffix("-4vcpu").unwrap_or(metric),
+        "disk-write-fsync"
+            | "disk-warm-read"
+            | "disk-shuffled-read"
+            | "disk-shuffled-overwrite-fsync"
+            | "fs-metadata-tree"
+    )
+}
+
 impl Subjects {
     fn operation(
         &self,
@@ -103,6 +116,8 @@ impl Subjects {
         fs::create_dir_all(logs)?;
         let backing = tempfile::tempdir_in(batch)?;
         let root = backing.path().join("root");
+        let stage = (self.stage_workloads && backend != REFERENCE && uses_stage(metric))
+            .then(|| backing.path().join("stage"));
         let mut cmd;
         if backend == REFERENCE {
             let image = backing.path().join("root.ext4");
@@ -129,6 +144,10 @@ impl Subjects {
         } else {
             rootfs(&root, &self.guest)?;
             cmd = pvisor_command(&self.vm, &root, backend, cpus);
+            if let Some(stage) = &stage {
+                fs::create_dir(stage)?;
+                cmd.arg("--stage-workspace").arg(stage);
+            }
             if backend == "linux" {
                 cmd.arg("--firmware").arg(&self.firmware);
             }
@@ -140,6 +159,19 @@ impl Subjects {
         let (wall, stdout) = run(&mut cmd, logs, Duration::from_secs(30), &[])?;
         let elapsed = duration(&stdout, metric)?;
         ensure!(elapsed <= wall, "guest duration exceeds VM lifetime");
+        if let Some(stage) = &stage {
+            for path in [stage.join("lower"), root.join("work")] {
+                ensure!(
+                    fs::read_dir(&path)?.next().is_none(),
+                    "changed {}",
+                    path.display()
+                );
+            }
+            ensure!(
+                stage.join("upper").is_dir() && stage.join("work").is_dir(),
+                "missing stage"
+            );
+        }
         save(
             logs.join("result.json"),
             &json!({"backend":backend,"metric":metric,"vcpus":cpus,"guest_ns":elapsed.as_nanos()}),
@@ -169,9 +201,14 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
             guest: required("PVISOR_BENCH_GUEST")?,
             fc: required("PVISOR_BENCH_FIRECRACKER")?,
             kernel: required("PVISOR_BENCH_FC_KERNEL")?,
+            stage_workloads: true,
         };
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(batch.join(arm).join("manifest.json"))?)?;
+        ensure!(
+            manifest["pvisor_workspace"] == "private-stage-for-disk-and-tree",
+            "{arm} uses a different workspace protocol"
+        );
         for (key, path) in [
             ("vm_sha256", &subjects.vm),
             ("firmware_sha256", &subjects.firmware),
@@ -249,7 +286,7 @@ pub(crate) fn diagnose(batch: &Path) -> Result<()> {
 
 pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
     let batch = output()?;
-    let subjects = Subjects::prepared(required("PVISOR_BENCH_GUEST")?)?;
+    let subjects = Subjects::prepared(required("PVISOR_BENCH_GUEST")?, !startup)?;
     let backing_fs = backing_fs(&batch)?;
     let status = fs::read_to_string("/proc/self/status")?;
     save(
@@ -259,6 +296,7 @@ pub fn register(c: &mut Criterion, startup: bool) -> Result<()> {
             "vcpus":if startup {json!(4)} else {json!(vm_matrix::GUEST_VCPU_COUNTS)},
             "memory_mib":256,
             "backing_fs":backing_fs,"host":checked(Command::new("uname").arg("-a"))?.trim(),
+            "pvisor_workspace": if startup { "passthrough" } else { "private-stage-for-disk-and-tree" },
             "affinity":status.lines().find(|s| s.starts_with("Cpus_allowed_list:")),
             "harness_sha256":sha(&std::env::current_exe()?)?,
             "vm_sha256":sha(&subjects.vm)?,"firmware_sha256":sha(&subjects.firmware)?,
@@ -338,6 +376,16 @@ fn backing_fs(batch: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_workspace_cells_use_stage() {
+        let results: Vec<_> = vm_matrix::cells()
+            .filter(|(backend, _, metric, _)| *backend != REFERENCE && uses_stage(metric))
+            .collect();
+        assert_eq!(results.len(), 20);
+        assert!(!uses_stage(vm_matrix::DIRECT_START));
+        assert!(!uses_stage("fs-metadata-phases-4vcpu"));
+    }
 
     #[test]
     fn completion_requires_one_matching_positive_duration() {
