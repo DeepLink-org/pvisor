@@ -203,6 +203,8 @@ The repository and offline package each contain 1,024 files of 4 KiB. The build 
 
 Earlier seven-tool, five-mode and nine-mode results retain their original scopes. They are not pooled with current samples or used for cross-cohort optimization ratios.
 
+The pVisor(RNGK) row uses an ordinary mutable CLI workspace and does not use immutable-share lazy read-only `OPEN`. For inputs that remain unchanged for the VM's lifetime, see the [separate immutable-share retest](../lab-notes/filesystem-performance-analysis.md#rngk-immutable-lazy-open). Those results do not replace any row above.
+
 ### Evidence and reproduction {#run}
 
 [All workload levels](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-levels.csv) · [Ready](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-ready.csv) · [Failures and missing observations](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-failures.csv) · [Provenance](../assets/benchmarks/filesystem-layered-references/provenance.json)

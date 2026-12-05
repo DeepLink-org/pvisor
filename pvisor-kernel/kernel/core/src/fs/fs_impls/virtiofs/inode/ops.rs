@@ -23,7 +23,7 @@ use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 use super::{
     super::{
         dir::VirtioFsDir,
-        file::{CachePolicy, VirtioFsFile},
+        file::{CachePolicy, LazyReadOnlyFile, VirtioFsFile},
         open_handle::VirtioFsOpenHandle,
     },
     InodeInner, TimeField, VirtioFsInode, WriteOffset,
@@ -242,6 +242,7 @@ impl VirtioFsInode {
         access_mode: AccessMode,
         status_flags: StatusFlags,
         release_flags: ReleaseFlags,
+        opener: Option<(u32, u32, u32)>,
     ) -> Result<(Arc<VirtioFsOpenHandle>, Option<(u32, usize)>)> {
         let fs = self.fs_ref();
         let flags = access_mode as u32 | status_flags.bits();
@@ -249,10 +250,13 @@ impl VirtioFsInode {
             .session()
             .negotiated_flags2()
             .contains(FuseInitFlags2::PVISOR_DATA_OBJECT);
-        let (open_out, size) = fs.session().do_fuse_op(
-            self.nodeid(),
-            OpenOperation::new(OpenReq::new(flags), extended),
-        )?;
+        let operation = OpenOperation::new(OpenReq::new(flags), extended);
+        let (open_out, size) = if let Some(credentials) = opener {
+            fs.session()
+                .open_as(self.nodeid(), operation, credentials)?
+        } else {
+            fs.session().do_fuse_op(self.nodeid(), operation)?
+        };
         let handle = VirtioFsOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
@@ -276,8 +280,13 @@ impl VirtioFsInode {
         &self,
         access_mode: AccessMode,
     ) -> Result<Arc<VirtioFsOpenHandle>> {
-        self.open_handle(access_mode, StatusFlags::empty(), ReleaseFlags::empty())
-            .map(|(handle, _)| handle)
+        self.open_handle(
+            access_mode,
+            StatusFlags::empty(),
+            ReleaseFlags::empty(),
+            None,
+        )
+        .map(|(handle, _)| handle)
     }
 
     fn do_direct_write(
@@ -377,19 +386,61 @@ impl VirtioFsInode {
             .weak_self
             .upgrade()
             .ok_or_else(|| Error::with_message(Errno::EIO, "virtiofs inode is unavailable"))?;
-        let (open_handle, receipt) =
-            self.open_handle(access_mode, status_flags, ReleaseFlags::RELEASE_FLUSH)?;
+        let opener = if access_mode == AccessMode::O_RDONLY && status_flags.is_empty() {
+            self.fs_ref().session().immutable_open_credentials()
+        } else {
+            None
+        };
+        if let Some(credentials) = opener
+            && *self.immutable_open_proof.lock() == Some(credentials)
+        {
+            return Ok(Box::new(LazyReadOnlyFile::new(inode, credentials)));
+        }
+        let file = self.open_bound(inode, access_mode, status_flags, None)?;
+        if let Some(credentials) = opener
+            && file.supports_lazy_open()
+        {
+            *self.immutable_open_proof.lock() = Some(credentials);
+        }
+        Ok(Box::new(file))
+    }
+
+    pub(in virtiofs) fn bind_readonly(
+        self: &Arc<Self>,
+        opener: (u32, u32, u32),
+    ) -> Result<VirtioFsFile> {
+        self.open_bound(
+            self.clone(),
+            AccessMode::O_RDONLY,
+            StatusFlags::empty(),
+            Some(opener),
+        )
+    }
+
+    fn open_bound(
+        &self,
+        inode: Arc<Self>,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+        opener: Option<(u32, u32, u32)>,
+    ) -> Result<VirtioFsFile> {
+        let (open_handle, receipt) = self.open_handle(
+            access_mode,
+            status_flags,
+            ReleaseFlags::RELEASE_FLUSH,
+            opener,
+        )?;
         if let Some(receipt) = receipt {
             let fs = self.fs_ref();
             let object = fs
                 .lower_objects()
                 .lock()
                 .bind(receipt, fs.session(), &open_handle)?;
-            return Ok(Box::new(VirtioFsFile::new(
+            return Ok(VirtioFsFile::new(
                 inode,
                 open_handle,
                 CachePolicy::Lower(object),
-            )));
+            ));
         }
         let cache_policy = if !status_flags.contains(StatusFlags::O_DIRECT)
             && !open_handle
@@ -421,11 +472,7 @@ impl VirtioFsInode {
             self.open_handles.insert(&open_handle);
         }
 
-        Ok(Box::new(VirtioFsFile::new(
-            inode,
-            open_handle,
-            cache_policy,
-        )))
+        Ok(VirtioFsFile::new(inode, open_handle, cache_policy))
     }
 
     pub(super) fn open_directory(

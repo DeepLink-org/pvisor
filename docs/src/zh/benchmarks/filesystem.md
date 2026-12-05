@@ -202,6 +202,8 @@ Firecracker、QEMU q35、QEMU microvm 共用未修改的官方 stock 内核、�
 
 此前七工具、五模式与九模式结果各自保留原始口径，不与当前样本拼接，不由跨批次差异计算优化幅度。
 
+表中的 pVisor(RNGK) 使用普通可变 CLI 工作区，不适用不可变共享的惰性只读 `OPEN`。如果输入可以保证在 VM 生命周期内不变，可参考[不可变共享专项复测](../lab-notes/filesystem-performance-analysis.md#rngk-immutable-lazy-open)；它不替换上表的任何一行。
+
 ### 来源与复现 {#run}
 
 [全部分层统计](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-levels.csv) · [Ready](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-ready.csv) · [失败与缺失](../assets/benchmarks/data/filesystem/layered-references/filesystem-layered-references-failures.csv) · [来源摘要](../assets/benchmarks/filesystem-layered-references/provenance.json)

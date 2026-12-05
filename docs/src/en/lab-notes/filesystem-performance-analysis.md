@@ -168,6 +168,20 @@ The earlier before/after RNGK cache comparison remains in
 [PR #188](https://github.com/DeepLink-org/pvisor/pull/188) and is separate
 from this firmware comparison.
 
+## RNGK: lazy OPEN on immutable read-only shares {#rngk-immutable-lazy-open}
+
+The two arms used the same KVM host, RNGK build and explicit immutable share, with `PVISOR_VM_GUEST_CACHE=0/1`. Each workload ran nine randomized pairs of fresh environments, with three rounds per environment. Each round issued 4,096 measured operations over 128 pre-read and verified 4 KiB files. All 54 timing environments passed with profiling off; request counts were collected in separate VMs.
+
+| Workload | Loop: off → on (ms) | Setup + loop: off → on (ms) | Host `OPEN`: off → on |
+| --- | ---: | ---: | ---: |
+| H01 open/close only | 741.039 → 20.382 | 787.900 → 64.776 | 12,672 → 384 |
+| H02 open/read/close | 1303.047 → 1314.679 | 1350.602 → 1363.458 | 12,672 → 12,672 |
+| H03 pre-open and reuse fd | 28.547 → 49.926 | 96.765 → 99.264 | 768 → 768 |
+
+Timings sum three rounds per environment before taking medians and exclude VM launch, exit and verification. Request counts include warmup. H01 improved in all nine pairs; the 384 remaining `OPEN` requests were all from warmup. H02 does not eliminate host requests because each open is followed by a read. H03 moves binding from pre-open setup into the read loop: the paired median change was +2.192 ms including setup, versus +20.151 ms for the loop alone.
+
+The first plain read-only `OPEN` still requires host authorization. Only subsequent opens of the same inode with the same credentials can defer binding. The ordinary read-only H01 control still issued 12,672 `OPEN` requests. This retest applies to explicit immutable shares, not mutable CLI workspaces. See [reproduction, request counts and artifact digests](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/evidence/native-lazy-open.md#multi-file-retest-without-profiling-in-the-timing-samples).
+
 ## Documentation workloads: revision and opt-in cache retest {#docs-workload-retest}
 
 **The opt-in cache combination improves complete Python library scans but slows

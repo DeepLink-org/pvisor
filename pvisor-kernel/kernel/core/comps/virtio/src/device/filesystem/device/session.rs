@@ -15,6 +15,7 @@ use aster_fuse::{
         forget::{BatchForgetOperation, ForgetOperation, ForgetReq},
         fsync::{FsyncFlags, FsyncOperation, FsyncdirOperation, SyncFsOperation},
         init::{FuseInitFlags, FuseInitFlags2, InitOperation, InitReq},
+        open::{OpenOperation, OpenReply},
         read::{ReadOperation, ReadReq},
         readdir::ReaddirOperation,
         readlink::{MAX_READLINK_LEN, ReadlinkOperation},
@@ -181,6 +182,29 @@ impl FuseSession {
         self.negotiated_flags2
     }
 
+    /// Returns the opener's wire credentials on a host-certified immutable
+    /// read-only share. Other mounts must open eagerly.
+    pub fn immutable_open_credentials(&self) -> Option<(u32, u32, u32)> {
+        self.device
+            .features
+            .contains(FileSystemFeatures::PVISOR_IMMUTABLE_LAZY_OPEN)
+            .then(request_credentials)
+    }
+
+    /// Materializes a delayed OPEN with the credentials captured at open time.
+    pub fn open_as(
+        &self,
+        nodeid: FuseNodeId,
+        mut operation: OpenOperation,
+        credentials: (u32, u32, u32),
+    ) -> Result<(OpenReply, Option<u64>), FuseError> {
+        let waiter =
+            self.device
+                .submit_fuse_op_as(nodeid, &mut operation, None, None, credentials)?;
+        let payload_len = waiter.wait().payload_len()?;
+        waiter.parse_reply::<OpenOperation>(payload_len)
+    }
+
     /// Returns the directory-image generation and request credentials if the
     /// protocol is negotiated and no invalidating request is in flight.
     pub fn read_index_scope(&self) -> Option<(u64, (u32, u32, u32))> {
@@ -343,9 +367,13 @@ impl FuseSession {
         }
 
         let mut operation = ForgetOperation::new(ForgetReq::new(nlookup));
-        let request = self
-            .device
-            .prepare_request(nodeid, &mut operation, None, None)?;
+        let request = self.device.prepare_request(
+            nodeid,
+            &mut operation,
+            None,
+            None,
+            request_credentials(),
+        )?;
         self.device
             .hiprio_queue
             .add_request(request, operation.opcode(), false)?;
@@ -367,9 +395,13 @@ impl FuseSession {
                 continue;
             }
             let mut operation = BatchForgetOperation(batch);
-            let request = self
-                .device
-                .prepare_request(FUSE_ROOT_ID, &mut operation, None, None)?;
+            let request = self.device.prepare_request(
+                FUSE_ROOT_ID,
+                &mut operation,
+                None,
+                None,
+                request_credentials(),
+            )?;
             self.device
                 .hiprio_queue
                 .add_request(request, operation.opcode(), false)?;
