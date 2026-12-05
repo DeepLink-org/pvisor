@@ -17,6 +17,13 @@ than Criterion's adaptive sampler.
   on a writable virtio-fs root. Time those steps separately, then `fsync` the
   work directory after deletion. This sync measures the cleared namespace,
   not durability of the intermediate files.
+  For a separate path-walk diagnostic, use `fs-metadata-phases-4vcpu` versus
+  `fs-metadata-dirfd-phases-4vcpu` with the same runner and backing. The dirfd
+  arm opens each parent once during creation, uses `openat`, `fstatat` and
+  `unlinkat`, and closes the descriptor before `rmdir`. For separate request
+  counts, set `PVISOR_FS_PROFILE=1` and compare prefix modes
+  `fs-metadata-prefix{0,1,2,3}-4vcpu` and
+  `fs-metadata-dirfd-prefix{0,1,2,3}-4vcpu` in fresh VMs.
 - **Publication:** a separate one-vCPU comparison uses the [packed-tree
   contract](packed-tree.md): eight 512 KiB files published via ordinary shared
   writes, tmpfs plus bulk export, or tmpfs plus one packed transfer and host
@@ -142,3 +149,26 @@ pack minus bulk export was **−5.41 ms** [−10.93, +5.09], an unresolved
 difference. Prefer the simpler bulk export if intermediate writes need not
 be visible to the host. Do not introduce a pack/import path or weaken sync
 or ordinary shared write semantics on the strength of this comparison.
+
+## Four-vCPU path-walk and inline LOOKUP experiments
+
+Separate local engineering batches on Linux/KVM with Btrfs backing, host
+affinity 2–7, 256 MiB, and four virtio-fs workers. Each used one warmup pair
+and 16 randomized fresh-VM pairs per cell. Times are guest medians;
+percentages are paired median changes with unadjusted bootstrap 95% intervals.
+Profile VMs are separate from timing.
+
+| Comparison | Before → after (ms) | Paired change [95% interval] |
+| --- | ---: | ---: |
+| Linux firmware, full paths → dirfd | 395.54 → 286.38 | −27.6% [−28.0%, −27.2%] |
+| Rust native, full paths → dirfd | 270.80 → 238.39 | −11.0% [−12.5%, −10.1%] |
+| Rust native, original tree gate workload, inline `GETATTR` → inline `GETATTR` + `LOOKUP` | 272.15 → 244.46 | −10.7% [−11.8%, −9.1%] |
+| Rust native, same inline comparison on warm read | 12.07 → 12.10 | +0.4% [−0.9%, +1.5%] |
+
+The dirfd comparison removed roughly 1,000 `LOOKUP`s per tree phase but
+changes how the application resolves a path. It does not authorize caching
+parent names across syscalls on a mutable share. In the separate inline
+comparison, the original tree still issued 6,293 `LOOKUP`s in both profile
+VMs (including startup and teardown); 6,292 executed inline in the candidate.
+The two comparisons do not measure additive gains or replace the full gate.
+Local records: `.data/tree-path.7zJ4g2/` and `.data/tree-inline-lookup.TQTyjE/`.

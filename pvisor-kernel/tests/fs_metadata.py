@@ -248,7 +248,8 @@ def main():
         (1, 1, None, "inline-default"),
         (1, 1, 0, "inline-disabled"),
         (1, 4, None, "inline-multiqueue"),
-        (2, 4, None, "smp-multiqueue"),
+        (4, 4, None, "smp-multiqueue"),
+        (4, 4, 0, "smp-multiqueue-disabled"),
     ):
         profile = stat_visibility.run(
             vm,
@@ -257,9 +258,11 @@ def main():
             output / f"{label}.stderr.log",
             workers=workers,
             cpus=cpus,
+            backing_dir=output,
         )
-        enabled = inline is None and (cpus == 1 or workers == 1)
+        enabled = inline is None
         expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_metadata", enabled, "units")
+        expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", enabled, "units")
         expect_counter(profile, "virtio-fs-protocol", "READINDEX", False)
 
     case = args.metadata_case.resolve(strict=True)

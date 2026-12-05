@@ -249,8 +249,12 @@ impl VirtioTransport for VirtioMmioTransport {
                     } else {
                         offered & crate::transport::FS_QUEUE_HANDOFF
                     }
+                } else if offered & crate::transport::FS_SMP_INLINE_GETATTR != 0 {
+                    offered
+                        & (crate::transport::FS_SMP_INLINE_GETATTR
+                            | crate::transport::FS_SMP_INLINE_LOOKUP)
                 } else {
-                    offered & crate::transport::FS_SMP_INLINE_GETATTR
+                    0
                 }
         } else {
             0

@@ -298,19 +298,31 @@ static uint64_t metadata(void) {
     return ns;
 }
 
-static uint64_t fs_metadata_tree(int phases, unsigned limit) {
+static void tree_name(char *path, size_t size, const char *dir, int f, int relative) {
+    int len = relative ? snprintf(path, size, "f%02d", f)
+                       : snprintf(path, size, "%s/f%02d", dir, f);
+    CHECK(len > 0 && (size_t)len < size);
+}
+
+static uint64_t fs_metadata_tree(int phases, unsigned limit, int relative) {
     enum { DIRS = 32, FILES = 32 };
     char dir[32], path[64];
     struct stat st;
+    int parents[DIRS];
     int work = phases ? open(".", O_RDONLY | O_DIRECTORY) : -1;
     CHECK(!phases || work >= 0);
     uint64_t start = now();
     for (int d = 0; limit >= 1 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         CHECK(mkdir(dir, 0700) == 0);
+        if (relative) {
+            parents[d] = open(dir, O_RDONLY | O_DIRECTORY);
+            CHECK(parents[d] >= 0);
+        }
         for (int f = 0; f < FILES; ++f) {
-            CHECK(snprintf(path, sizeof(path), "%s/f%02d", dir, f) > 0);
-            int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            tree_name(path, sizeof(path), dir, f, relative);
+            int fd = relative ? openat(parents[d], path, O_CREAT | O_EXCL | O_WRONLY, 0600)
+                              : open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
             CHECK(fd >= 0 && close(fd) == 0);
         }
     }
@@ -319,8 +331,9 @@ static uint64_t fs_metadata_tree(int phases, unsigned limit) {
     for (int d = 0; limit >= 2 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         for (int f = 0; f < FILES; ++f) {
-            CHECK(snprintf(path, sizeof(path), "%s/f%02d", dir, f) > 0);
-            CHECK(stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+            tree_name(path, sizeof(path), dir, f, relative);
+            CHECK((relative ? fstatat(parents[d], path, &st, 0) : stat(path, &st)) == 0 &&
+                  S_ISREG(st.st_mode) && st.st_size == 0);
         }
     }
     uint64_t stat_time = phases ? now() - stat_start : 0;
@@ -328,12 +341,17 @@ static uint64_t fs_metadata_tree(int phases, unsigned limit) {
     for (int d = 0; limit >= 3 && d < DIRS; ++d) {
         CHECK(snprintf(dir, sizeof(dir), "benchmeta-%02d", d) > 0);
         for (int f = 0; f < FILES; ++f) {
-            CHECK(snprintf(path, sizeof(path), "%s/f%02d", dir, f) > 0);
-            CHECK(unlink(path) == 0);
+            tree_name(path, sizeof(path), dir, f, relative);
+            CHECK((relative ? unlinkat(parents[d], path, 0) : unlink(path)) == 0);
         }
+        if (relative)
+            CHECK(close(parents[d]) == 0);
         CHECK(rmdir(dir) == 0);
     }
     uint64_t ns = now() - start;
+    if (relative && limit > 0 && limit < 3)
+        for (int d = 0; d < DIRS; ++d)
+            CHECK(close(parents[d]) == 0);
     if (phases) {
         uint64_t delete_time = now() - delete_start;
         uint64_t sync_start = now();
@@ -421,14 +439,21 @@ int main(int argc, char **argv) {
         ns = map_touch();
     } else if (!strcmp(metric, "fs-metadata-tree")) {
         CHECK(chdir("/work") == 0);
-        ns = fs_metadata_tree(0, 3);
+        ns = fs_metadata_tree(0, 3, 0);
     } else if (!strcmp(metric, "fs-metadata-phases")) {
         CHECK(chdir("/work") == 0);
-        ns = fs_metadata_tree(1, 4);
+        ns = fs_metadata_tree(1, 4, 0);
+    } else if (!strcmp(metric, "fs-metadata-dirfd-phases")) {
+        CHECK(chdir("/work") == 0);
+        ns = fs_metadata_tree(1, 4, 1);
     } else if (!strncmp(metric, "fs-metadata-prefix", 18)) {
         CHECK(strlen(metric) == 19 && metric[18] >= '0' && metric[18] <= '4');
         CHECK(chdir("/work") == 0);
-        ns = fs_metadata_tree(1, metric[18] - '0');
+        ns = fs_metadata_tree(1, metric[18] - '0', 0);
+    } else if (!strncmp(metric, "fs-metadata-dirfd-prefix", 24)) {
+        CHECK(strlen(metric) == 25 && metric[24] >= '0' && metric[24] <= '4');
+        CHECK(chdir("/work") == 0);
+        ns = fs_metadata_tree(1, metric[24] - '0', 1);
     } else if (!strncmp(metric, "disk-", 5)) {
         CHECK(chdir("/work") == 0);
         if (!strcmp(metric, "disk-write-fsync"))

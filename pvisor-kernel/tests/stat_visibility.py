@@ -160,6 +160,7 @@ def main():
                           irq_ack=ack, backing_dir=args.backing_dir)
             expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_metadata",
                            inline is None and ack is None, "units")
+            expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", False, "units")
         return
     for workers in (1, 4):
         for inline in (None, 0):
@@ -167,6 +168,7 @@ def main():
     for inline in (None, 0):
         profile = run(binary, guest, inline, workers=4, cpus=4, backing_dir=args.backing_dir)
         expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_metadata", inline is None, "units")
+        expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", inline is None, "units")
 
 
 if __name__ == "__main__":

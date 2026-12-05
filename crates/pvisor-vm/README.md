@@ -1524,7 +1524,8 @@ drain 时保持 guest kick 通知关闭，仅在空队列时 enable/recheck 后�
 
 Linux x86_64/KVM 的普通非托管、非 DAX 目录共享支持同步 metadata doorbell。
 Rust native 单 vCPU 或旧单普通队列路径支持 `LOOKUP` / `GETATTR`；两种 guest
-新协商 bit 25 后，多 vCPU 路径只内联前台同步 `GETATTR`。该位仅在共享根的
+协商 bit 25 后，多 vCPU 路径可内联前台同步 `GETATTR`，Rust native 另协商 bit 26
+以使用相同机制处理 `LOOKUP`。这些位仅在共享根的
 宿主文件系统类型为 ext 系列、XFS、Btrfs 或 tmpfs 时提供，不适用于 OverlayFS。
 `PVISOR_VM_FS_INLINE_METADATA=0` 可关闭。目标队列须只有一个待取请求且没有未发布的完成
 （含其他 worker 认领的请求）。当前宿主 vCPU 线程在 MMIO 和 ring 锁之外做 I/O；

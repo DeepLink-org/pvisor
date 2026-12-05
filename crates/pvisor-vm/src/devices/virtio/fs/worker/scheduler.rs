@@ -270,6 +270,9 @@ impl Runtime {
             profile_timestamp: None,
         };
         self.profile.add("vcpu_inline_metadata", 1);
+        if header.opcode == Opcode::Lookup as u32 {
+            self.profile.add("vcpu_inline_lookup", 1);
+        }
         let len = self.execution.handle(&request);
         self.publish_used(request, len, false);
         true
