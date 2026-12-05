@@ -34,8 +34,9 @@ def expect_counter(profile, component, name, enabled, unit="calls"):
     print(f"{name}={count}", flush=True)
 
 
-def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_ack=None):
-    with tempfile.TemporaryDirectory() as directory:
+def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_ack=None,
+        backing_dir=None):
+    with tempfile.TemporaryDirectory(dir=backing_dir) as directory:
         root = Path(directory)
         if firmware is not None:
             (root / "dev").mkdir()
@@ -45,6 +46,9 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
         subject.chmod(0o644)
         os.utime(subject, (1, 1))
         (root / "link").symlink_to("subject")
+        if cpus == 4:
+            for i in range(cpus):
+                (root / f"reader-{i}").write_text(str(i))
         command = [
             binary,
             *(["--firmware", firmware] if firmware is not None else []),
@@ -68,7 +72,12 @@ def run(binary, guest, inline, log=None, workers=1, cpus=1, firmware=None, irq_a
             env.pop("PVISOR_VM_FS_IRQ_READ_ACK", None)
             if irq_ack is not None:
                 env["PVISOR_VM_FS_IRQ_READ_ACK"] = str(irq_ack)
-            command.append("00" if irq_ack == 0 else ("10" if inline == 0 else "11"))
+            expected = "00" if irq_ack == 0 else ("10" if inline == 0 else "11")
+            command.append(expected if cpus != 4 else expected + ("1" if expected == "11" else "0"))
+        elif cpus == 4:
+            command.append("native")
+        if cpus == 4:
+            command.append("--parallel")
         env.pop("PVISOR_VM_FS_INLINE_METADATA", None)
         if inline is not None:
             env["PVISOR_VM_FS_INLINE_METADATA"] = str(inline)
@@ -139,19 +148,27 @@ def main():
     parser.add_argument("--binary", required=True, type=Path, help="vm_api_case")
     parser.add_argument("--guest", required=True, type=Path, help="statically linked stat_visibility.c")
     parser.add_argument("--firmware", type=Path, help="test this Linux firmware instead of Rust native")
+    parser.add_argument("--backing-dir", type=Path, help="use ext4, XFS, Btrfs or tmpfs for SMP inline")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     guest = args.guest.resolve(strict=True)
     if args.firmware is not None:
         firmware = args.firmware.resolve(strict=True)
-        for cpus, inline, ack in ((1, None, None), (1, 0, None), (2, None, None), (1, None, 0)):
-            profile = run(binary, guest, inline, workers=4, cpus=cpus, firmware=firmware, irq_ack=ack)
+        for cpus, inline, ack in ((1, None, None), (1, 0, None), (1, None, 0),
+                                 (4, None, None), (4, 0, None), (4, None, 0)):
+            profile = run(binary, guest, inline, workers=4, cpus=cpus, firmware=firmware,
+                          irq_ack=ack, backing_dir=args.backing_dir)
             expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_metadata",
-                           cpus == 1 and inline is None and ack is None, "units")
+                           inline is None and ack is None, "units")
+            expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", False, "units")
         return
     for workers in (1, 4):
         for inline in (None, 0):
             run(binary, guest, inline, workers=workers)
+    for inline in (None, 0):
+        profile = run(binary, guest, inline, workers=4, cpus=4, backing_dir=args.backing_dir)
+        expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_metadata", inline is None, "units")
+        expect_counter(profile, "virtio-fs-dispatch", "vcpu_inline_lookup", inline is None, "units")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-pub const GROUP: &str = "vm_guest";
+pub const GROUP: &str = "vm_guest_private_stage";
 pub const STARTUP_GROUP: &str = "vm_guest_command_start";
 pub const DIRECT_START: &str = "direct-command-start";
 pub const WARM_START: &str = "linux-warm-command-start";

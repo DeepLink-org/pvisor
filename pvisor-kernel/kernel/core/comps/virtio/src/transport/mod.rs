@@ -27,6 +27,8 @@ pub(crate) mod pci;
 
 pub(crate) const FS_AUTO_HANDOFF: u64 = 1 << 20;
 pub(crate) const FS_QUEUE_HANDOFF: u64 = 1 << 21;
+pub(crate) const FS_SMP_INLINE_GETATTR: u64 = 1 << 25;
+pub(crate) const FS_SMP_INLINE_LOOKUP: u64 = 1 << 26;
 
 /// The transport of virtio device. Virtio device can use this transport to:
 /// 1. Set device status.

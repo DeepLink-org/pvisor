@@ -122,17 +122,19 @@ control). `features` lists negotiated bits least-significant first; the vendor
 ID alone does not prove negotiation.
 
 Patch `0059` negotiates bit 23 on this transport for unmanaged, non-DAX
-passthrough shares. With one online guest CPU and no competing request on
-the queue, a foreground `GETATTR` can receive its result on the submitting
-vCPU. A declined inline kick wakes the normal worker; the guest checks the
-used ring once, with callbacks armed, and never resubmits the request.
-SMP, overlays and other opcodes retain worker completion.
+passthrough shares. A foreground `GETATTR` can receive its result on the
+submitting vCPU if the target queue is idle. With multiple online CPUs this
+also requires bit 25 (offered for roots on ext, XFS, Btrfs or tmpfs).
+A declined inline kick wakes the normal worker; the guest checks the used
+ring once, with callbacks armed, and never resubmits the request.
+Overlays and other opcodes retain worker completion.
 
 This changes how Linux waits for attributes, not when it checks them.
 `FUSE_AUTO_INVAL_DATA` and the zero attribute timeout still validate size
 and mtime before serving a buffered read. `PVISOR_VM_FS_INLINE_METADATA=0`
 disables this path without disabling read-to-ack. To verify overwrite,
-truncate and replacement against open descriptors (including SMP fallback):
+truncate and replacement against open descriptors and exercise four pinned
+readers with the SMP fast path on and off:
 
 ```sh
 cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$STAT_PROBE"

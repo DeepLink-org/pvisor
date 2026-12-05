@@ -4793,7 +4793,7 @@ impl FileSystem for OverlayFs {
         if exists && flags & bindings::LINUX_O_EXCL as u32 != 0 {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
-        let inode = self.allocate_inode(path.clone());
+        let existing_inode = exists.then(|| self.allocate_inode(path.clone()));
         #[cfg(target_os = "linux")]
         let virtual_parent = if self.virtual_metadata {
             Some(self.entry(ctx, &self.path(parent)?, parent)?.attr)
@@ -4801,11 +4801,10 @@ impl FileSystem for OverlayFs {
             None
         };
         #[cfg(target_os = "linux")]
-        let previous = if virtual_parent.is_some() && exists {
-            Some(self.entry(ctx, &path, inode)?.attr)
-        } else {
-            None
-        };
+        let previous = existing_inode
+            .filter(|_| virtual_parent.is_some())
+            .map(|inode| self.entry(ctx, &path, inode).map(|entry| entry.attr))
+            .transpose()?;
         #[cfg(target_os = "linux")]
         let (native_mode, native_umask) = if virtual_parent.is_some() {
             ((mode & libc::S_IFMT) | 0o600, 0)
@@ -4875,10 +4874,19 @@ impl FileSystem for OverlayFs {
             }
         }
         let inner_inode = entry.inode;
-        self.bind_upper(&path, inode, &entry.attr);
+        let Some(handle) = handle else {
+            self.layers[0].forget(ctx, inner_inode, 1);
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        };
+        let inode = if let Some(inode) = existing_inode {
+            self.bind_upper(&path, inode, &entry.attr);
+            self.acquire_guest_lookup(inode);
+            inode
+        } else {
+            self.publish_created_inode(&path, &entry.attr)
+        };
         entry.inode = inode;
         entry.attr.st_ino = inode as _;
-        let handle = handle.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         let id = self.allocate_handle(Handle::File(Arc::new(FileHandle {
             overlay_inode: inode,
             layer: Layer(0),
@@ -4886,7 +4894,6 @@ impl FileSystem for OverlayFs {
             handle,
             relative_path: path.as_os_str().as_bytes().to_vec(),
         })));
-        self.acquire_guest_lookup(inode);
         Ok((entry, Some(id), options))
     }
 
@@ -6614,6 +6621,35 @@ mod tests {
                     Some(libc::EPERM)
                 );
             }
+        }
+
+        #[test]
+        fn fresh_create_publishes_one_lookup_for_the_open_inode() {
+            let (_temp, fs, ctx) = fixture(None);
+            let flags = (libc::O_RDWR | libc::O_EXCL) as u32;
+            let (entry, handle, _) = fs
+                .create(
+                    ctx,
+                    fuse::ROOT_ID,
+                    c"fresh",
+                    libc::S_IFREG | 0o600,
+                    false,
+                    flags,
+                    0,
+                    Extensions::default(),
+                )
+                .unwrap();
+            let handle = handle.unwrap();
+            assert_eq!(fs.nodes.lock().unwrap().lookup_refs[&entry.inode], 1);
+            let (opened, _) = fs.getattr(ctx, entry.inode, Some(handle)).unwrap();
+            assert_eq!(opened.st_ino, entry.attr.st_ino);
+            let looked_up = fs.lookup(ctx, fuse::ROOT_ID, c"fresh").unwrap();
+            assert_eq!(looked_up.inode, entry.inode);
+            assert_eq!(fs.nodes.lock().unwrap().lookup_refs[&entry.inode], 2);
+            fs.release(ctx, entry.inode, flags, handle, false, false, None)
+                .unwrap();
+            fs.forget(ctx, entry.inode, 2);
+            assert!(!fs.nodes.lock().unwrap().lookup_refs.contains_key(&entry.inode));
         }
 
         #[test]

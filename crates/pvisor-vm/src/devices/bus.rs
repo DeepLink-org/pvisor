@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::devices::virtio::AsAny;
 
+pub(crate) type WriteAction = Box<dyn FnOnce()>;
+
 /// Trait for devices that respond to reads or writes in an arbitrary address space.
 ///
 /// The device does not care where it exists in address space as each method is only given an offset
@@ -26,6 +28,11 @@ pub trait BusDevice: AsAny + Send {
     fn read(&mut self, vcpuid: u64, offset: u64, data: &mut [u8]) {}
     /// Writes at `offset` into this device
     fn write(&mut self, vcpuid: u64, offset: u64, data: &[u8]) {}
+    /// A write may finish synchronously on the caller after releasing the bus device lock.
+    fn prepare_write(&mut self, vcpuid: u64, offset: u64, data: &[u8]) -> Option<WriteAction> {
+        self.write(vcpuid, offset, data);
+        None
+    }
     /// Triggers the `irq_mask` interrupt on this device
     fn interrupt(&self, irq_mask: u32) -> io::Result<()> {
         Ok(())
@@ -161,9 +168,13 @@ impl Bus {
     /// Returns true on success, otherwise `data` is untouched.
     pub fn write(&self, vcpuid: u64, addr: u64, data: &[u8]) -> bool {
         if let Some((offset, dev)) = self.get_device(addr) {
-            dev.lock()
+            let action = dev
+                .lock()
                 .expect("Failed to acquire device lock")
-                .write(vcpuid, offset, data);
+                .prepare_write(vcpuid, offset, data);
+            if let Some(finish) = action {
+                finish();
+            }
             true
         } else {
             false
@@ -177,6 +188,30 @@ mod tests {
 
     struct DummyDevice;
     impl BusDevice for DummyDevice {}
+
+    #[rstest::rstest]
+    #[case::completes_before_return()]
+    fn prepared_write_runs_without_the_device_lock() {
+        #[derive(Default)]
+        struct DeferredDevice {
+            this: std::sync::Weak<Mutex<Self>>,
+            completed: bool,
+        }
+        impl BusDevice for DeferredDevice {
+            fn prepare_write(&mut self, _: u64, _: u64, _: &[u8]) -> Option<WriteAction> {
+                let device = self.this.upgrade().unwrap();
+                Some(Box::new(move || {
+                    device.try_lock().unwrap().completed = true;
+                }))
+            }
+        }
+        let mut bus = Bus::new();
+        let device = Arc::new(Mutex::new(DeferredDevice::default()));
+        device.lock().unwrap().this = Arc::downgrade(&device);
+        bus.insert(device.clone(), 0x10, 4).unwrap();
+        assert!(bus.write(0, 0x10, &[0; 4]));
+        assert!(device.lock().unwrap().completed);
+    }
 
     struct ConstantDevice;
     impl BusDevice for ConstantDevice {

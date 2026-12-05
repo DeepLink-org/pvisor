@@ -1522,16 +1522,19 @@ body 与 reply 建立一次借用 consumer，不重新读取 opcode。每方向�
 drain 时保持 guest kick 通知关闭，仅在空队列时 enable/recheck 后休眠；
 控制线程独立检查长操作和 backlog，因此仍可救援正在执行的 owner。
 
-Linux x86_64/KVM 的普通非托管、非 DAX 目录共享支持内联 `LOOKUP` / `GETATTR`，
-不适用于 OverlayFS。Rust native 在单 vCPU 或单普通队列时使用该路径；多 vCPU
-多队列仍由并行 worker 服务，避免在 MMIO 设备锁上串行。`PVISOR_VM_FS_INLINE_METADATA=0`
-可关闭。目标队列须只有一个待取请求且没有未发布的完成（含其他 worker 认领的请求）。
-当前宿主 vCPU 线程执行 metadata I/O；成功时不发 IRQ，不能认领时回到普通队列，
-不重新提交请求。宿主 I/O 或锁等待会停住发起请求的 vCPU。共享文件的属性仍按
-原 TTL 校验；打开的 fd 不构成独占权。
+Linux x86_64/KVM 的普通非托管、非 DAX 目录共享支持同步 metadata doorbell。
+Rust native 单 vCPU 或旧单普通队列路径支持 `LOOKUP` / `GETATTR`；两种 guest
+协商 bit 25 后，多 vCPU 路径可内联前台同步 `GETATTR`，Rust native 另协商 bit 26
+以使用相同机制处理 `LOOKUP`。这些位仅在共享根的
+宿主文件系统类型为 ext 系列、XFS、Btrfs 或 tmpfs 时提供，不适用于 OverlayFS。
+`PVISOR_VM_FS_INLINE_METADATA=0` 可关闭。目标队列须只有一个待取请求且没有未发布的完成
+（含其他 worker 认领的请求）。当前宿主 vCPU 线程在 MMIO 和 ring 锁之外做 I/O；
+成功时不发 IRQ，不能认领时唤醒普通 worker，不重新提交请求。旧 guest/host
+组合保留已协商的旧行为。共享文件的属性仍按原 TTL 校验；打开的 fd 不构成独占权。
 
-Linux 固件也在 `pVis` MMIO 设备上协商 bit 23。只在一个在线 guest CPU、目标队列
-空闲且前台同步 `GETATTR` 需要通知时使用；不改宿主队列数或共享文件可见性。
+Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在一个 guest CPU
+在线时使用。内联过程不改变宿主队列数或共享文件可见性。宿主文件系统类型检查不是
+延迟保证：任意阻塞的查询仍会停住发起请求的 vCPU。
 两种 guest 都可协商 bit 22，一次读取并确认中断原因。`PVISOR_VM_FS_IRQ_READ_ACK=0`
 恢复标准中断协议和 vendor ID；Linux 此时也不使用专用 metadata kick。`WRITE` /
 `FSYNC` 始终等待实际完成。恢复快照时按保存的 offer 重建设备，旧快照不必改环境。
@@ -1593,6 +1596,7 @@ UID/GID，并从虚拟父目录继承 setgid；不把宿主 UID 当成 guest 所
 收到 `kill_priv` 时清除虚拟 setuid/setgid，SETATTR 截断同样清除这些位；
 普通重开保留已有 mode。WRITE 沿
 保留的原生 inode 更新元数据，删除后继续写旧句柄不会改变同名替代文件。
+新建普通文件的 CREATE 在同一次节点表加锁中发布 inode、upper 绑定和 guest lookup 引用。
 CREATE 命中已有 lower 文件时先 copy-up，普通/追加打开保留原内容，仅
 `O_TRUNC` 清空；`O_EXCL` 在创建 upper 之前返回 EEXIST，不修改 lower。
 SYMLINK、MKNOD 和 MKDIR 在同一 namespace 写锁内复用原生创建属性组装

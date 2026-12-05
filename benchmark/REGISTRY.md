@@ -1193,6 +1193,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **角色与问题：** engineering A/B。候选版本是否使 Linux 固件或 Rust native guest 的计算、系统调用、进程间通信、跨 vCPU 唤醒、内存、磁盘文件或 virtio-fs 多文件元数据操作变慢？
 - **结论形式：** 按后端、负载列出基线和候选的 Criterion 中位耗时。两个 pVisor 后端各自对比本后端基线；顺序比较单项变慢超过 15% 时，用 16 对平衡试次复核，复核的配对变化下四分位仍超过 15% 才失败。固定 Firecracker 是同机参照，不是产品性能下限。
 - **实验设计：** 同一台 Linux x86_64/KVM 主机，256 MiB，使用相同静态探针；保留原 17 项（1 vCPU，跨 vCPU 唤醒项为 2 vCPU），另以 4 vCPU 跑同一组负载。每项只和同后端、同 vCPU 数的基线比较；各版本用自身默认定时器策略。每次新 VM 在 guest 内计时。分别采样整数循环、系统调用、单/跨 vCPU 双进程管道往返、内存复制和匿名映射首次触页。文件负载区分顺序写、预热后顺序/乱序读和乱序覆写；磁盘写含 fsync；`/work` 上另外创建、`stat` 和删除 32×32 个文件，覆盖 virtio-fs 根的多文件元数据路径。tmpfs 单独测数据读写、单文件元数据和多文件目录遍历。检查数据、挂载类型和成功完成标记；4 vCPU 组另核验 guest 在线 CPU 数，跨 vCPU 唤醒项还要确认两端位于不同 vCPU。缺项或失败不计作通过。pVisor 使用 virtio-fs，Firecracker 使用 ext4/virtio-blk，不宣称裸盘等价。跨 vCPU 唤醒和多文件元数据项直接来自 kata 3.31.0 对照中发现的跨核 IPI 与目录元数据路径，用来防止后续回归。
+- **Stage 口径：** 两种 pVisor guest 的四个磁盘负载和文件树负载在 `/work` 测，使用不可变空 lower 和每 VM 独占的新 upper/work，不含 review/apply；其他负载及 Firecracker 路径不变。保持原操作、计时边界和校验，重建两版，不与直通历史样本混用。
 - **入口：** `mise run benchmark -- vm/guest`；[复现与门禁](vm/guest.md)。这是顺序测量的工程门禁，不发布跨后端加速结论。
 - **机制诊断：** [Rust guest 共享文件 I/O](evidence/native-guest-file-io.md) 分开验证热读的属性校验、同步写的确认、tmpfs 目录遍历和新文件分阶段发布。
 - **#212 后续：** [可变文件的请求与确认](evidence/native-file-handoff.md) 对照标量和散读、精确写入、宿主 RAM 屏障与显式新树发布；不更改原门禁或为 `:rw` 延迟确认。
@@ -1210,6 +1211,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **受限提交：** [定长批量提交](vm/packed-tree.md) 对照逐文件导出与 guest 退出后宿主一次导入；相同的新目录内容，区分生产结束、可见与同步确认，不改变普通共享写语义。
 - **写入粒度：** [同一新目录的三档生产写入](vm/tree-granularity.md)，比较直接生成和 guest 本地生成后批量导出的完整发布耗时；不改变 gate cell 或用户默认挂载。
 - **共享路径复测：** [复现](vm/shared-paths.md)。在 4 vCPU / 256 MiB 的 Rust native 直通根拆分原文件树探针的创建、stat、删除与清理后目录同步；1 次预热、18 次正式计时。三组独立 profile 分别跑 0–4 个阶段的前缀，以相邻前缀最终请求数之差估计阶段增量。另用现有八文件发布探针比较 shared/local/pack，1 vCPU / 256 MiB，1 预热组、18 次平衡随机区组，包含真实宿主同步和内容校验，不把八文件成绩外推到 1,024 文件。
+- **父目录查找诊断：** 同一 4 vCPU / 256 MiB 直通根对照完整路径与持有父目录 fd；分别计时创建、stat 和删除，另用阶段前缀差分核对请求数。独立配对比较 Rust native 仅内联 `GETATTR` 与同时内联 `LOOKUP`，保持零 TTL，并使用热读作对照。复用 [树阶段探针](vm/shared-paths.md)，不改变原门禁负载。
 
 ### B-GUEST-KERNEL：为何做 Rust guest 内核、何时值得试用 {#b-guest-kernel}
 

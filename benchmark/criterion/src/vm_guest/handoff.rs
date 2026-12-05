@@ -15,7 +15,8 @@ pub(super) fn diagnose_reads(dir: &Path, arms: [&Subjects; 2], metrics: &[&str])
     }
     fs::create_dir(dir)?;
     let mut report = String::from(
-        "### Both revisions: native read handoff (diagnostic only)\n\n\
+        "### Both revisions: native passthrough read handoff (diagnostic only)\n\n\
+         Uses a passthrough root, not the gate's private stage workspace.\n\
          Counters are from separate profiled VMs; hit/miss/inline counts include setup.\n\n\
          | Workload | Handoff | Main ms | Candidate ms | Paired median change | Main hit/miss/inline | Candidate hit/miss/inline |\n\
          |---|---|---:|---:|---:|---|---|\n",

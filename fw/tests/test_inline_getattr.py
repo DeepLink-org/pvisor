@@ -13,7 +13,7 @@ class InlineGetattrTests(unittest.TestCase):
         added = "\n".join(line[1:] for line in patch.read_text().splitlines()
                           if line.startswith("+") and not line.startswith("+++"))
         code = "\n".join((
-            next(line for line in added.splitlines() if line.startswith("#define PVISOR_FS_F_INLINE_METADATA")),
+            *(line for line in added.splitlines() if line.startswith("#define PVISOR_FS_F_")),
             function(added, "static bool vm_notify_metadata("),
             function(added, "static void virtio_fs_kick_and_unlock("),
         ))
@@ -82,13 +82,15 @@ static void virtio_fs_request_complete(struct fuse_req *r, struct virtio_fs_vq *
 
 CASES = r"""
 int main(void) {
-    enum { INLINE, WORKER_EARLY, WORKER_LATE, UNSUPPORTED, UNNEGOTIATED, OTHER_TRANSPORT, BROKEN,
-           WRITE, BUSY, BACKGROUND, ASYNC, MAY_BLOCK, RETRY, SMP, SUPPRESSED };
+    enum { INLINE, WORKER_EARLY, WORKER_LATE, SMP_INLINE, UNSUPPORTED, UNNEGOTIATED, OTHER_TRANSPORT,
+           BROKEN, WRITE, BUSY, BACKGROUND, ASYNC, MAY_BLOCK, RETRY, SMP_LEGACY_HOST, SUPPRESSED };
     for (int c = INLINE; c <= SUPPRESSED; c++) {
         struct config ops = { c == OTHER_TRANSPORT ? NULL : vm_notify_metadata };
         struct virtio_mmio_device dev = {
             &ops, c != UNSUPPORTED, c == UNNEGOTIATED ? 0 : BIT(23), 0
         };
+        if (c == SMP_INLINE)
+            dev.features |= BIT(25);
         struct virtqueue vq = { &dev, 1, c == BROKEN };
         struct fuse_dev fud = {0};
         struct args args = { c == MAY_BLOCK };
@@ -97,14 +99,15 @@ int main(void) {
         request = (struct fuse_req){ .in.h.opcode = c == WRITE ? 16 : FUSE_GETATTR,
             .flags = (c == BACKGROUND ? BIT(FR_BACKGROUND) : 0) |
                      (c == ASYNC ? BIT(FR_ASYNC) : 0), .args = &args, .list = true };
-        cpus = c == SMP ? 2 : 1;
+        cpus = c == SMP_INLINE || c == SMP_LEGACY_HOST ? 4 : 1;
         flagged = probes = ordinary = ended = 0;
-        used = c == INLINE || c == WORKER_EARLY; need_kick = c != SUPPRESSED;
+        bool inline_done = c == INLINE || c == WORKER_EARLY || c == SMP_INLINE;
+        used = inline_done; need_kick = c != SUPPRESSED;
         virtio_fs_kick_and_unlock(&lane, &request, c == RETRY);
         assert(!lane.lock && !fud.pq.lock && !used);
-        assert(flagged == (c <= WORKER_LATE) && probes == flagged);
+        assert(flagged == (c <= SMP_INLINE) && probes == flagged);
         assert(ordinary == (!flagged && need_kick));
-        assert(ended == (c == INLINE || c == WORKER_EARLY) && request.list == !ended);
+        assert(ended == inline_done && request.list == !ended);
         assert(lane.in_flight == outstanding - (int)ended);
         if (c == WORKER_EARLY || c == WORKER_LATE) {
             /* A worker publishes used and signals; its scheduled drain takes lane.lock. */

@@ -34,6 +34,9 @@ const QUEUE_HANDOFF_FEATURE: u64 = 1 << 21;
 const HANDOFF_FEATURES: u64 = AUTO_HANDOFF_FEATURE | QUEUE_HANDOFF_FEATURE;
 const INLINE_METADATA_FEATURE: u64 = 1 << 23;
 const READ_INDEX_FEATURE: u64 = 1 << 24;
+const SMP_INLINE_GETATTR_FEATURE: u64 = 1 << 25;
+const SMP_INLINE_LOOKUP_FEATURE: u64 = 1 << 26;
+const SMP_INLINE_FEATURES: u64 = SMP_INLINE_GETATTR_FEATURE | SMP_INLINE_LOOKUP_FEATURE;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn can_run_handoff_peers() -> bool {
@@ -199,6 +202,20 @@ impl Fs {
             && device_config.shm_size.is_none()
             && device_config.shared_dir.is_some())
         .then(super::worker::InlineDispatch::default);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if inline_dispatch.is_some()
+            && avail_features & super::super::FS_IRQ_READ_ACK != 0
+            && device_config.shared_dir.as_deref().is_some_and(|path| {
+                nix::sys::statfs::statfs(path).is_ok_and(|fs| {
+                    matches!(
+                        fs.filesystem_type().0 as u32,
+                        0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994
+                    )
+                })
+            })
+        {
+            avail_features |= SMP_INLINE_FEATURES;
+        }
 
         Ok(Fs {
             profile,
@@ -242,7 +259,8 @@ impl Fs {
         self.configure_request_queues(count)?;
         // Preserve the source's optional doorbells and vendor ID even before DRIVER_OK.
         // Never add a capability disallowed by this host; MMIO checks exact equality.
-        self.avail_features &= offered | !(super::super::FS_IRQ_READ_ACK | HANDOFF_FEATURES);
+        self.avail_features &= offered
+            | !(super::super::FS_IRQ_READ_ACK | HANDOFF_FEATURES | SMP_INLINE_FEATURES);
         if offered & INLINE_METADATA_FEATURE == 0 {
             self.inline_dispatch = None;
         }
@@ -297,18 +315,30 @@ impl Fs {
 }
 
 impl VirtioDevice for Fs {
-    fn inline_queue_kick(&self, queue: usize) -> Option<bool> {
+    fn prepare_inline_queue_kick(
+        &self,
+        queue: usize,
+        event: &Arc<EventFd>,
+    ) -> Option<crate::devices::bus::WriteAction> {
+        let selected = self.acked_features & self.avail_features();
         if !(REQ_INDEX..self.queue_config.len()).contains(&queue)
-            || self.acked_features & self.avail_features() & INLINE_METADATA_FEATURE == 0
+            || selected & INLINE_METADATA_FEATURE == 0
+            || self.freeze_requested
         {
             return None;
         }
-        if self.queue_handoff_selected() == QueueHandoff::Forced {
-            return Some(false);
-        }
-        self.inline_dispatch
+        let getattr_only = selected & SMP_INLINE_FEATURES == SMP_INLINE_GETATTR_FEATURE;
+        let attempt = self
+            .inline_dispatch
             .as_ref()
-            .map(|dispatch| dispatch.try_metadata(queue))
+            .filter(|_| self.queue_handoff_selected() != QueueHandoff::Forced)
+            .and_then(|dispatch| dispatch.prepare(queue, getattr_only));
+        let event = event.clone();
+        Some(Box::new(move || {
+            if !attempt.is_some_and(|finish| finish()) {
+                event.write(1).unwrap();
+            }
+        }))
     }
 
     fn freeze(&mut self) -> Result<bool, String> {
@@ -422,8 +452,12 @@ impl VirtioDevice for Fs {
             && !self.profile.host_writeback
             && self.overlay_cfg.is_some()
             && self.shm_region.is_none();
-        self.avail_features
-            | if inline { INLINE_METADATA_FEATURE } else { 0 }
+        let offered = if inline {
+            self.avail_features | INLINE_METADATA_FEATURE
+        } else {
+            self.avail_features & !SMP_INLINE_FEATURES
+        };
+        offered
             | if read_index { READ_INDEX_FEATURE } else { 0 }
             | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
     }
@@ -726,6 +760,13 @@ mod tests {
     #[case::old_single_queue(1, Some(INLINE_METADATA_FEATURE), true, true, false)]
     #[case::old_multiqueue(4, Some(0), true, false, false)]
     #[case::saved_irq_only(4, Some(crate::devices::virtio::FS_IRQ_READ_ACK), true, false, true)]
+    #[case::saved_getattr_only(
+        4,
+        Some(INLINE_METADATA_FEATURE | SMP_INLINE_GETATTR_FEATURE | crate::devices::virtio::FS_IRQ_READ_ACK),
+        true,
+        true,
+        true
+    )]
     #[case::cannot_restore_disabled_inline(1, Some(INLINE_METADATA_FEATURE), false, false, false)]
     fn transport_feature_offer(
         #[case] queues: usize,
@@ -758,11 +799,15 @@ mod tests {
             Arc::new(profile),
         )
         .unwrap();
+        let kvm = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        // Fix the host offer for this test rather than depending on `/shared`'s filesystem.
+        if kvm && enabled {
+            fs.avail_features |= SMP_INLINE_FEATURES;
+        }
         if let Some(offered) = saved {
             fs.restore_transport(queues, offered).unwrap();
         }
         assert_eq!(fs.queue_config.len(), queues + 1);
-        let kvm = cfg!(all(target_os = "linux", target_arch = "x86_64"));
         assert_eq!(
             fs.avail_features() & INLINE_METADATA_FEATURE != 0,
             kvm && inline
@@ -770,6 +815,14 @@ mod tests {
         assert_eq!(
             fs.avail_features() & crate::devices::virtio::FS_IRQ_READ_ACK != 0,
             kvm && irq
+        );
+        assert_eq!(
+            fs.avail_features() & SMP_INLINE_FEATURES,
+            if kvm && inline {
+                saved.unwrap_or(SMP_INLINE_FEATURES) & SMP_INLINE_FEATURES
+            } else {
+                0
+            }
         );
     }
 

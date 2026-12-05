@@ -64,7 +64,7 @@ vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负�
 | `tmpfs-metadata` | 1,024 轮创建、关闭、重命名、`stat` 和删除；检查最终路径不存在 |
 | `tmpfs-dirscan` | 对含 512 个文件的目录执行 16 次完整的打开、遍历、复制名称、关闭；逐轮在计时外校验名称集合 |
 | `ipc-wake-cross-vcpu` | 2/4 vCPU；子进程在 `fork` 时继承另一个 vCPU 的掩码，计时前确认两端实际位于不同 vCPU，再经两条管道完成 4,096 次单字节请求/应答。不继承掩码的旧基线可重试放置，仍须实际跨核 |
-| `fs-metadata-tree` | 在 `/work` 上创建 32 个目录 × 32 个空文件，逐项 `stat`，再删除并检查不存在；覆盖 virtio-fs 根的多文件元数据路径 |
+| `fs-metadata-tree` | 在 `/work` 上创建 32 个目录 × 32 个空文件，逐项 `stat`，再删除并检查不存在 |
 
 定位读写负载都先填满文件并完整读回一次；磁盘文件在预热前另做一次 `fsync`。
 乱序负载用相同的固定种子打乱块顺序，每个偏移恰好访问一次，最后检查长度与全部字节。
@@ -72,14 +72,20 @@ vCPU。它们对比同一个负载在 4 vCPU 配置下的表现，不代表负�
 管道往返测的是 IPC 和调度，不是跨核扩展能力或网络延迟。
 
 tmpfs 在 guest 内单独挂载，用 `statfs` 验证 `TMPFS_MAGIC`，不假设 `/tmp` 是 tmpfs。
-磁盘项要求证据目录在宿主磁盘上的 ext4、XFS 或 btrfs；pVisor 使用可写 virtio-fs
-根目录（Rust native 没有 virtio-blk），Firecracker 使用独占 ext4 镜像、virtio-blk
-和 Writeback 模式以传递 flush。这里测的是各自文件路径的读写，不是裸盘带宽或断电持久性。
+磁盘项要求证据目录在宿主磁盘上的 ext4、XFS 或 btrfs。pVisor 的四个 `disk-*` 项和
+`fs-metadata-tree` 在 `/work` 使用 virtio-fs Stage：空的不可变 lower，每个 VM 新建独占
+upper 和 work，不配置 review/apply 日志或目标；退出后检查 lower 和被挂载覆盖的根目录
+`/work` 没有写入。原探针不变，因此覆写仍测已填满的 upper 文件，而不是首次 copy-up。
+Firecracker 仍使用独占 ext4 镜像、virtio-blk 和 Writeback 模式以传递 flush。这里测的是
+各自文件路径的读写，不是裸盘带宽、断电持久性或等价 Stage 语义。
 
 ## 本地复现
 
 需要可读写的 `/dev/kvm`、`e2fsprogs`、支持静态链接的 C 编译器和两套被测制品。
-在**各自版本**的 checkout 里分别准备 Linux 固件、Rust kernel 和宿主 GNU 目标的 VM API 运行器：
+在**各自版本**的 checkout 里分别准备 Linux 固件和 Rust kernel。构建宿主 GNU 目标的
+VM API 运行器前，将候选 checkout 的 `crates/pvisor-vm/src/probes/vm_api_case.rs`
+复制到基线 checkout 的同一路径（CI 也用同一份探针适配器）。两个运行器必须支持
+`--stage-workspace`；比较工具不会读取旧的直通 `vm_guest` 基线。
 
 ```sh
 mise run fw -- build --target x86_64-unknown-linux-musl  # 记下输出的 Linux 固件文件路径
@@ -126,6 +132,7 @@ VMM 和固件哈希，在新 VM 中交替执行 16 对试次；先后顺序在�
 runner 上两版在 `auto`、`1` 和 `0` 下的各 16 对试次；每组随机交替模式，
 并用独立 VM 记录交接协商、
 命中、未命中和内联次数。该诊断不参与门禁判定。
+交接诊断仍测普通直通根：它是传输对照，不解释 Stage 负载的变化。
 
 **同一候选的 handoff 对照。** 在上述批次首次执行 `--diagnose` 前另设：
 

@@ -1,7 +1,11 @@
 //! Hardware-contract probe for the public VM API; not a pvisor product command.
 use std::path::PathBuf;
 
-use pvisor_vm::api::{RuntimeSupport, VmBuilder, VmConfiguration, VmPlatform, VmRuntime};
+use pvisor_core::overlay::LayerMutability;
+use pvisor_vm::api::{
+    OverlayConfig, PermissionSemantics, RuntimeSupport, VmBuilder, VmConfiguration, VmPlatform,
+    VmRuntime,
+};
 
 #[derive(Debug, clap::Parser)]
 struct Args {
@@ -24,6 +28,9 @@ struct Args {
     /// exclusive ownership of the rootfs for the VM lifetime.
     #[arg(long)]
     root_metadata_ttl_ms: Option<u64>,
+    /// Empty fixture directory, disjoint from rootfs; mount a fresh overlay at /work.
+    #[arg(long)]
+    stage_workspace: Option<PathBuf>,
     /// Route stdin, stdout and stderr through the named virtio-serial ports (requires pipes).
     #[arg(long)]
     task_stdio: bool,
@@ -74,6 +81,45 @@ fn run(args: Args) -> anyhow::Result<()> {
         stdio_ports: Some([args.task_stdio; 3]),
         ..Default::default()
     };
+    if let Some(stage) = args.stage_workspace {
+        let stage = stage.canonicalize()?;
+        anyhow::ensure!(
+            !stage.starts_with(&root) && !root.starts_with(&stage),
+            "stage workspace and rootfs must be disjoint directories"
+        );
+        anyhow::ensure!(
+            stage.read_dir()?.next().is_none(),
+            "stage workspace must be empty"
+        );
+        let lower = stage.join("lower");
+        let upper = stage.join("upper");
+        let work = stage.join("work");
+        for directory in [&lower, &upper, &work] {
+            std::fs::create_dir(directory)?;
+        }
+        vm.overlay(
+            "benchmark-stage",
+            OverlayConfig {
+                lower_dirs: vec![lower],
+                lower_mutability: vec![LayerMutability::Immutable],
+                upper_dir: upper,
+                work_dir: Some(work),
+                preimage_dir: None,
+                apply_target: None,
+                baseline_lower: None,
+                baseline_content_index: None,
+                excluded_paths: vec![],
+                access_policy: Default::default(),
+                semantics: PermissionSemantics::LinuxComplete,
+            },
+            0,
+        )?;
+        config.shares.push(pvisor_guest::api::GuestShare {
+            tag: "benchmark-stage".into(),
+            path: "/work".into(),
+            read_only: false,
+        });
+    }
     if let Some(readonly) = args.readonly {
         let readonly = readonly.canonicalize()?;
         anyhow::ensure!(readonly.is_dir(), "readonly must be a directory");

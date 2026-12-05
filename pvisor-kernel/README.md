@@ -202,7 +202,8 @@ negotiates device feature bit 23. An idle ordinary queue can use bit 31 in its
 MMIO notification value for `LOOKUP` or `GETATTR`. The guest checks the used
 ring on return and waits for the ordinary IRQ if the worker owns the request.
 On eligible Linux x86_64/KVM shares it defaults on for single-vCPU guests
-or a single ordinary queue. SMP with multiple queues keeps parallel workers.
+or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
+`GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
 Set `PVISOR_VM_FS_INLINE_METADATA=0` to disable it.
 
 On eligible single-vCPU mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF`
