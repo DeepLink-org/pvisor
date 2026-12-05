@@ -1349,8 +1349,11 @@ upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
 pVisor 协议。无 DAX 共享区和宿主写回时，物理 lower 均为 `Immutable` 或显式请求
 逻辑目录缓存的 OverlayFS 会通告该协议；通告不代表成功取得租约，服务端仍在枚举前检查。
-下面的完整目录、负项、`readdir` 和惰性 `OPEN`
-行为仍是 Linux FW 的能力。
+下面的完整目录、负项、`readdir` 和 OverlayFS 惰性 `OPEN`
+行为仍是 Linux FW 的能力。对于未注入虚拟条目的显式 `immutable_filesystem` 共享，
+Linux x86_64/KVM 上的 Rust native guest 也支持[惰性只读 open](../../pvisor-kernel/README.md#lazy-read-only-open-on-immutable-shares)：
+同一 inode 和凭据须先通过普通 `OPEN`，后续普通只读打开才延迟绑定。
+可变工作区和普通只读共享不使用此资格。
 
 已导入且完整的目录上，lookup、getattr 所依赖的
 dentry、readdir，以及普通文件和目录的只读 open，都在 guest 内核内完成。

@@ -36,6 +36,7 @@ const INLINE_METADATA_FEATURE: u64 = 1 << 23;
 const READ_INDEX_FEATURE: u64 = 1 << 24;
 const SMP_INLINE_GETATTR_FEATURE: u64 = 1 << 25;
 const SMP_INLINE_LOOKUP_FEATURE: u64 = 1 << 26;
+const IMMUTABLE_LAZY_OPEN_FEATURE: u64 = 1 << 27;
 const SMP_INLINE_FEATURES: u64 = SMP_INLINE_GETATTR_FEATURE | SMP_INLINE_LOOKUP_FEATURE;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -452,6 +453,17 @@ impl VirtioDevice for Fs {
             && !self.profile.host_writeback
             && self.overlay_cfg.is_some()
             && self.shm_region.is_none();
+        // Only immutable_filesystem creates a read-only passthrough window.
+        // Synthetic entries can have independent authorization and lifetimes.
+        let immutable_lazy_open = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && self.profile.rust_native_guest
+            && self.profile.guest_cache
+            && self.read_only
+            && self.allow_idmap
+            && self.shm_region.is_some()
+            && self.overlay_cfg.is_none()
+            && self.passthrough_cfg.is_some()
+            && self.virtual_entries.is_empty();
         let offered = if inline {
             self.avail_features | INLINE_METADATA_FEATURE
         } else {
@@ -460,6 +472,11 @@ impl VirtioDevice for Fs {
         offered
             | if read_index { READ_INDEX_FEATURE } else { 0 }
             | if data_objects { DATA_OBJECT_FEATURE } else { 0 }
+            | if immutable_lazy_open {
+                IMMUTABLE_LAZY_OPEN_FEATURE
+            } else {
+                0
+            }
     }
 
     fn acked_features(&self) -> u64 {
@@ -588,6 +605,50 @@ impl VirtioDevice for Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::immutable(true, true, true, true, true)]
+    #[case::ordinary_readonly(true, true, false, true, false)]
+    #[case::writable(true, false, true, true, false)]
+    #[case::linux_firmware(false, true, true, true, false)]
+    #[case::disabled(true, true, true, false, false)]
+    fn immutable_lazy_open_offer(
+        #[case] native: bool,
+        #[case] read_only: bool,
+        #[case] window: bool,
+        #[case] cache: bool,
+        #[case] offered: bool,
+    ) {
+        let profile = crate::env::fs::FsProfile::parse_for_guest(native, |key| {
+            (key == crate::env::fs::GUEST_CACHE).then(|| if cache { "1" } else { "0" }.into())
+        })
+        .unwrap();
+        let mut fs = Fs::new_with_profile(
+            &crate::vmm::vmm_config::fs::FsDeviceConfig {
+                fs_id: "share".into(),
+                semantics: PermissionSemantics::LinuxComplete,
+                shared_dir: Some("/shared".into()),
+                shm_size: window.then_some(2 << 20),
+                read_only,
+                managed: false,
+                metadata_ttl: Duration::ZERO,
+                virtual_entries: vec![],
+                overlay: None,
+            },
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(profile),
+        )
+        .unwrap();
+        if window {
+            fs.set_shm_region(VirtioShmRegion {
+                host_addr: 0,
+                guest_addr: 0,
+                size: 2 << 20,
+            });
+        }
+        assert_eq!(fs.avail_features() & IMMUTABLE_LAZY_OPEN_FEATURE != 0, offered);
+    }
 
     #[rstest::rstest]
     #[case::physical(Some(true), &[], true)]

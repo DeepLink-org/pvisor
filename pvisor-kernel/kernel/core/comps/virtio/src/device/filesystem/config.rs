@@ -16,13 +16,17 @@ bitflags::bitflags! {
         const PVISOR_DATA_OBJECT = 1 << 19;
         const PVISOR_INLINE_METADATA = 1 << 23;
         const PVISOR_READ_INDEX = 1 << 24;
+        const PVISOR_IMMUTABLE_LAZY_OPEN = 1 << 27;
     }
 }
 
 impl FileSystemFeatures {
     /// Returns the virtio-fs feature bits supported by this driver.
     pub(super) fn supported_features() -> Self {
-        Self::PVISOR_DATA_OBJECT | Self::PVISOR_INLINE_METADATA | Self::PVISOR_READ_INDEX
+        Self::PVISOR_DATA_OBJECT
+            | Self::PVISOR_INLINE_METADATA
+            | Self::PVISOR_READ_INDEX
+            | Self::PVISOR_IMMUTABLE_LAZY_OPEN
     }
 }
 

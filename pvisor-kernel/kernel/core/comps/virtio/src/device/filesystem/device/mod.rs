@@ -158,9 +158,27 @@ impl FileSystemDevice {
         data_bufs: Option<FuseDataBuf>,
         complete_fn: Option<FuseCompleteFn>,
     ) -> Result<Arc<FuseWaiter>, FuseError> {
+        self.submit_fuse_op_as(
+            nodeid,
+            operation,
+            data_bufs,
+            complete_fn,
+            request_credentials(),
+        )
+    }
+
+    fn submit_fuse_op_as<Op: FuseOperation>(
+        &self,
+        nodeid: FuseNodeId,
+        operation: &mut Op,
+        data_bufs: Option<FuseDataBuf>,
+        complete_fn: Option<FuseCompleteFn>,
+        credentials: (u32, u32, u32),
+    ) -> Result<Arc<FuseWaiter>, FuseError> {
         let opcode = operation.opcode();
         let deferred = complete_fn.is_some();
-        let request = self.prepare_request(nodeid, operation, data_bufs, complete_fn)?;
+        let request =
+            self.prepare_request(nodeid, operation, data_bufs, complete_fn, credentials)?;
         let waiter = request.waiter().clone();
 
         let queue = self.select_request_queue(request.nodeid());
@@ -183,6 +201,7 @@ impl FileSystemDevice {
         operation: &mut Op,
         data_bufs: Option<FuseDataBuf>,
         complete_fn: Option<FuseCompleteFn>,
+        credentials: (u32, u32, u32),
     ) -> Result<FuseRequest, FuseError> {
         let unique = self.alloc_unique();
         let reply_expectation = operation.reply_expectation();
@@ -194,7 +213,7 @@ impl FileSystemDevice {
         };
 
         let request_buf =
-            self.alloc_and_fill_request_buf(nodeid, operation, unique, data_buf_len)?;
+            self.alloc_and_fill_request_buf(nodeid, operation, unique, data_buf_len, credentials)?;
 
         let (request_bufs, reply_bufs) = match data_bufs {
             Some(FuseDataBuf::Read(data_bufs)) => {
@@ -262,6 +281,7 @@ impl FileSystemDevice {
         operation: &mut impl FuseOperation,
         unique: FuseUnique,
         data_buf_len: usize,
+        credentials: (u32, u32, u32),
     ) -> Result<FuseRequestBuf, FuseError> {
         let request_buf_len = (size_of::<ReqHeader>() as u32)
             .checked_add(operation.body_len() as u32)
@@ -275,7 +295,7 @@ impl FileSystemDevice {
         let request_buf = FuseRequestBuf::control(&self.to_device_pool, request_buf_len as usize)
             .map_err(FuseError::ResourceAlloc)?;
 
-        let (uid, gid, pid) = request_credentials();
+        let (uid, gid, pid) = credentials;
         let request_header = ReqHeader::new(total_len, operation.opcode() as u32, unique, nodeid)
             .with_credentials(uid, gid, pid);
 

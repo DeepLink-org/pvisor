@@ -41,6 +41,12 @@ impl VirtioFsInode {
         let session_flags = fs.session().negotiated_flags();
 
         let mut inner = self.inner.write();
+        if matches!(stale_action, StaleAttrAction::Open)
+            && inner.page_cache.as_ref().is_some_and(|cache| cache.exposed)
+        {
+            // Invalidating an exposed mapping can write back after OPEN's stat.
+            return Ok(None);
+        }
         let old_size = self.size();
         let old_mtime = inner.metadata.last_modify_at;
 
@@ -50,7 +56,7 @@ impl VirtioFsInode {
             inner.commit_attr_snapshot(metadata, attr_valid_until, attr_version);
         } else {
             match stale_action {
-                StaleAttrAction::Discard => {}
+                StaleAttrAction::Discard | StaleAttrAction::Open => {}
                 StaleAttrAction::MergeSetattr(valid) => {
                     let attr_version = fs.session().bump_attr_version();
                     inner.merge_stale_setattr(metadata, valid, now, attr_version);
@@ -195,6 +201,8 @@ impl InodeInner {
 pub(super) enum StaleAttrAction {
     /// Discards the stale reply without changing cached metadata or TTL.
     Discard,
+    /// Discards stale OPEN attributes or those predating mapped writeback.
+    Open,
     /// Merges fields changed by a successful `SETATTR` request.
     MergeSetattr(SetattrValid),
     /// Merges fields changed by a successful `LINK` request.

@@ -10,7 +10,7 @@
 use bitflags::bitflags;
 use ostd::mm::{Infallible, VmReader, VmWriter};
 
-use super::util::read_payload;
+use super::{getattr::FuseAttrReply, util::read_payload};
 use crate::{FuseError, FuseFileHandle, FuseOpcode, FuseOperation, FuseResult, ReplyExpectation};
 
 #[repr(C)]
@@ -19,14 +19,14 @@ pub struct OpenReq {
     /// POSIX open flags.
     flags: u32,
     /// FUSE-specific open flags.
-    open_flags: FuseOpenFlags,
+    open_flags: u32,
 }
 
 impl OpenReq {
     pub const fn new(flags: u32) -> Self {
         Self {
             flags,
-            open_flags: FuseOpenFlags::empty(),
+            open_flags: 0,
         }
     }
 }
@@ -110,16 +110,29 @@ bitflags! {
 pub struct OpenOperation {
     open_req: OpenReq,
     extended: bool,
+    want_attr: bool,
 }
 
 impl OpenOperation {
     pub fn new(open_req: OpenReq, extended: bool) -> Self {
-        Self { open_req, extended }
+        Self {
+            open_req,
+            extended,
+            want_attr: false,
+        }
+    }
+
+    /// Requests attributes of the opened handle after INIT negotiation.
+    pub fn with_attributes(mut self) -> Self {
+        assert!(self.extended);
+        self.want_attr = true;
+        self.open_req.open_flags |= 1 << 31;
+        self
     }
 }
 
 impl FuseOperation for OpenOperation {
-    type Output = (OpenReply, Option<u64>);
+    type Output = (OpenReply, Option<u64>, Option<FuseAttrReply>);
 
     fn opcode(&self) -> FuseOpcode {
         FuseOpcode::Open
@@ -136,7 +149,12 @@ impl FuseOperation for OpenOperation {
     }
 
     fn reply_expectation(&self) -> ReplyExpectation {
-        ReplyExpectation::payload(size_of::<OpenReply>() + if self.extended { 8 } else { 0 })
+        let size = size_of::<OpenReply>() + if self.extended { 8 } else { 0 };
+        if self.want_attr {
+            ReplyExpectation::variable_payload(size + size_of::<FuseAttrReply>())
+        } else {
+            ReplyExpectation::payload(size)
+        }
     }
 
     fn parse_reply(
@@ -146,18 +164,22 @@ impl FuseOperation for OpenOperation {
         if reader.remain() < payload_len {
             return Err(FuseError::BufferTooSmall);
         }
-        let extended = match payload_len {
-            16 => false,
-            24 => true,
-            _ => return Err(FuseError::MalformedResponse),
-        };
+        let full = 24 + size_of::<FuseAttrReply>();
+        if ![16, 24, full].contains(&payload_len) {
+            return Err(FuseError::MalformedResponse);
+        }
         let reply = read_payload(payload_len, reader)?;
-        let size = if extended {
+        let size = if payload_len >= 24 {
             Some(read_payload(8, reader)?)
         } else {
             None
         };
-        Ok((reply, size))
+        let attributes = if payload_len == full {
+            Some(read_payload(size_of::<FuseAttrReply>(), reader)?)
+        } else {
+            None
+        };
+        Ok((reply, size, attributes))
     }
 }
 
@@ -229,8 +251,9 @@ mod tests {
             (flag, 1, u64::MAX, false),
         ] {
             let bytes = wire(flags, id, size);
-            let (open, end) =
+            let (open, end, attributes) =
                 OpenOperation::parse_reply(24, &mut VmReader::from(&bytes[..])).unwrap();
+            assert!(attributes.is_none());
             let object = open.data_object(end);
             assert_eq!(object.is_ok(), valid);
             if valid {
@@ -238,12 +261,27 @@ mod tests {
             }
         }
         let bytes = wire(flag, 7, 5);
-        let (open, end) =
+        let (open, end, attributes) =
             OpenOperation::parse_reply(16, &mut VmReader::from(&bytes[..16])).unwrap();
+        assert!(attributes.is_none());
         assert!(open.data_object(end).is_err());
         for len in [0, 15, 17, 23, 25] {
             assert!(OpenOperation::parse_reply(len, &mut VmReader::from(&bytes[..])).is_err());
         }
         assert!(OpenOperation::parse_reply(24, &mut VmReader::from(&bytes[..16])).is_err());
+    }
+
+    #[ktest]
+    fn appended_open_attributes_keep_the_data_object_prefix() {
+        let mut bytes = [0; 24 + size_of::<FuseAttrReply>()];
+        bytes[..24].copy_from_slice(&wire(0, 0, 0));
+        bytes[24..32].copy_from_slice(&2u64.to_le_bytes());
+        let (open, size, attrs) =
+            OpenOperation::parse_reply(bytes.len(), &mut VmReader::from(&bytes[..])).unwrap();
+        assert_eq!(open.data_object(size).unwrap(), None);
+        assert_eq!(attrs.unwrap().attr_valid(), 2);
+        assert!(
+            OpenOperation::parse_reply(bytes.len() - 1, &mut VmReader::from(&bytes[..])).is_err()
+        );
     }
 }

@@ -300,6 +300,21 @@ This is a bound on **idle data pages per mount**, not on active mappings or
 total VM memory. `PVISOR_VM_FS_LOWER_DATA_CACHE=0` disables the automatic
 data policy. Plain mutable passthrough and unqualified bind mounts are unchanged.
 
+### Lazy read-only open on immutable shares
+
+On an explicit `immutable_filesystem` attachment without synthetic entries,
+pVisor can advertise the native guest's immutable-open capability. The first
+plain read-only open of a regular inode still needs a successful host `OPEN`.
+With the same wire credentials and flags, later opens can stay guest-local.
+Read, `mmap`, `SEEK_END`, and sync bind once with the opener's saved
+credentials. Closing an unbound file does not issue `RELEASE`.
+
+The inode remains referenced while the file is open. The optimization relies
+on the caller keeping the share's bytes, metadata, ancestors and aliases
+unchanged. Ordinary read-only passthrough, overlays, and older hosts keep
+eager opens. `PVISOR_VM_GUEST_CACHE=0` disables the capability.
+See the [KVM contract and request counts](../benchmark/evidence/native-lazy-open.md).
+
 ### Wall-clock deadline diagnostic
 
 Wall-clock timer queues request their earliest APIC deadline instead of
