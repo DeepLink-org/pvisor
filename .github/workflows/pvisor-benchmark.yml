@@ -44,6 +44,10 @@ jobs:
       fail-fast: false
       matrix:
         cohort: [main, candidate]
+    env:
+      SCCACHE_PILOT: ${{ matrix.cohort == 'candidate' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'ci/sccache-zstd22-pilot' }}
+      SCCACHE_CACHE_SIZE: 512M
+      SCCACHE_CACHE_ZSTD_LEVEL: '22'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +59,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target/pvisor-benchmark-build
-          shared-key: pvisor-benchmark-${{ matrix.cohort }}
+          shared-key: pvisor-benchmark-${{ matrix.cohort }}${{ env.SCCACHE_PILOT == 'true' && '-registry-only' || '' }}
+          cache-targets: ${{ env.SCCACHE_PILOT != 'true' }}
+      - name: Install pinned sccache
+        if: env.SCCACHE_PILOT == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          release=sccache-v0.21.0-x86_64-unknown-linux-musl
+          archive="$RUNNER_TEMP/$release.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/mozilla/sccache/releases/download/v0.21.0/$release.tar.gz" \
+            --output "$archive"
+          echo "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$release/sccache"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/pvisor-benchmark-sccache"
+          echo "SCCACHE_DIR=$RUNNER_TEMP/pvisor-benchmark-sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache seed
+        if: env.SCCACHE_PILOT == 'true'
+        id: sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          # One seed per PR cache scope, not a new archive per revision.
+          key: pvisor-benchmark-sccache-v1-zstd22-${{ runner.os }}-${{ runner.arch }}
       - name: Resolve and build the selected revision
         env:
           COHORT: ${{ matrix.cohort }}
@@ -89,6 +117,10 @@ jobs:
           (
             cd "$repo"
             export CARGO_TARGET_DIR="$build"
+            if [[ "$SCCACHE_PILOT" == true ]]; then
+              sccache --start-server
+              export RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0
+            fi
             python3 scripts/packaging/stage_wheel_binaries.py --profile release --target-dir "$build" --all
             # Reuse this revision's content-addressed firmware builds.
             fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
@@ -106,6 +138,30 @@ jobs:
             tar -chzf "$artifact/runtime.tgz" pvisor pvisor-replay pvisor-daemon libkrunfw*
           )
           (cd "$artifact" && sha256sum runtime.tgz > runtime.sha256)
+      - name: Report sccache statistics
+        if: env.SCCACHE_PILOT == 'true'
+        env:
+          SEED_HIT: ${{ steps.sccache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### sccache pilot"
+            echo
+            echo "Restored seed: ${SEED_HIT:-false}"
+            echo
+            echo '```text'
+            sccache --stop-server
+            printf 'Local seed bytes: '
+            du -sb "$SCCACHE_DIR" | cut -f1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save sccache seed
+        if: env.SCCACHE_PILOT == 'true' && steps.sccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ steps.sccache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         with:
           name: benchmark-build-${{ matrix.cohort }}
