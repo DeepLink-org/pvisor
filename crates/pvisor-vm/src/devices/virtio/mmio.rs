@@ -15,7 +15,7 @@ use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 
 use super::device_status;
 use super::*;
-use crate::devices::bus::BusDevice;
+use crate::devices::bus::{BusDevice, WriteAction};
 use crate::devices::legacy::IrqChip;
 use crate::utils::{byte_order, eventfd::EventFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -25,6 +25,7 @@ const PVISOR_VENDOR_ID: u32 = u32::from_le_bytes(*b"pVis");
 pub(super) const FS_IRQ_READ_ACK: u64 = 1 << 22;
 // Private virtio-fs configuration word, not a standard transport register.
 const FS_IRQ_TAKE: u64 = 0x1fc;
+const INLINE_KICK: u32 = 1 << 31;
 
 //required by the virtio mmio device register layout at offset 0 from base
 const MMIO_MAGIC_VALUE: u32 = 0x7472_6976;
@@ -883,6 +884,22 @@ impl BusDevice for MmioTransport {
         };
     }
 
+    fn prepare_write(&mut self, vcpuid: u64, offset: u64, data: &[u8]) -> Option<WriteAction> {
+        if offset == 0x50 && data.len() == 4 {
+            let value = byte_order::read_le_u32(data);
+            if value & INLINE_KICK != 0 {
+                if !self.check_device_status(device_status::DRIVER_OK, device_status::FAILED) {
+                    return None;
+                }
+                let queue = (value & !INLINE_KICK) as usize;
+                let event = self.queue_evts.get(queue)?;
+                return self.locked_device().prepare_inline_queue_kick(queue, event);
+            }
+        }
+        self.write(vcpuid, offset, data);
+        None
+    }
+
     fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
         fn hi(v: &mut GuestAddress, x: u32) {
             *v = (*v & 0xffff_ffff) | (u64::from(x) << 32)
@@ -916,21 +933,8 @@ impl BusDevice for MmioTransport {
                     0x38 => self.update_queue_field(|q| q.size = v as u16),
                     0x44 => self.update_queue_field(|q| q.ready = v == 1),
                     0x50 => {
-                        const INLINE_KICK: u32 = 1 << 31;
-                        let queue = if v & INLINE_KICK != 0 {
-                            if !self.check_device_status(device_status::DRIVER_OK, 0) {
-                                return;
-                            }
-                            let queue = (v & !INLINE_KICK) as usize;
-                            match self.locked_device().inline_queue_kick(queue) {
-                                Some(true) | None => return,
-                                Some(false) => queue,
-                            }
-                        } else {
-                            v as usize
-                        };
                         // Queue notification - write to the eventfd for the specified queue.
-                        if let Some(eventfd) = self.queue_evts.get(queue) {
+                        if let Some(eventfd) = self.queue_evts.get(v as usize) {
                             eventfd.write(1).unwrap();
                         } else {
                             warn!("invalid queue index for notification: {v}");

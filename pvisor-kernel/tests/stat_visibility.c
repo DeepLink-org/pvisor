@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <linux/magic.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -174,13 +176,54 @@ static void expect_linux_transport(const char *expected)
     }
     FILE *f = fopen(paths.gl_pathv[0], "r");
     char bits[80];
-    if (!f || !fgets(bits, sizeof(bits), f) || strlen(bits) < 24 ||
-        strlen(expected) != 2 || strncmp(bits + 22, expected, 2)) {
-        fprintf(stderr, "expected negotiated virtio-fs bits 22,23 = %s\n", expected);
+    size_t count = strlen(expected);
+    if (!f || !fgets(bits, sizeof(bits), f) || strlen(bits) < 26 ||
+        (count != 2 && count != 3) || strncmp(bits + 22, expected, 2) ||
+        (count == 3 && bits[25] != expected[2])) {
+        fprintf(stderr, "unexpected negotiated virtio-fs features (expected %s)\n", expected);
         exit(25);
     }
     fclose(f);
     globfree(&paths);
+}
+
+static void parallel_reads(void)
+{
+    enum { READERS = 4 };
+    int start[2];
+    pid_t readers[READERS];
+    assert(sysconf(_SC_NPROCESSORS_ONLN) == READERS);
+    assert(pipe(start) == 0);
+    for (int i = 0; i < READERS; i++) {
+        readers[i] = fork();
+        assert(readers[i] >= 0);
+        if (readers[i] != 0)
+            continue;
+        cpu_set_t cpus;
+        CPU_ZERO(&cpus);
+        CPU_SET(i, &cpus);
+        assert(sched_setaffinity(0, sizeof(cpus), &cpus) == 0);
+        assert(close(start[1]) == 0);
+        char path[32], value[2] = {(char)('0' + i), '\0'};
+        snprintf(path, sizeof(path), "/reader-%d", i);
+        int own = open(path, O_RDONLY), shared = open("/subject", O_RDONLY);
+        assert(own >= 0 && shared >= 0);
+        char signal;
+        assert(read(start[0], &signal, 1) == 1);
+        for (int j = 0; j < 128; j++) {
+            expect_read(own, 0, value);
+            expect_read(shared, 0, "old");
+        }
+        _exit(0);
+    }
+    assert(close(start[0]) == 0);
+    assert(write(start[1], "go!!", READERS) == READERS);
+    assert(close(start[1]) == 0);
+    for (int i = 0; i < READERS; i++) {
+        int status;
+        assert(waitpid(readers[i], &status, 0) == readers[i]);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
 }
 
 static int wide_directory(unsigned count)
@@ -252,8 +295,13 @@ int main(int argc, char **argv)
         return scan_metadata(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--wide-dir") == 0)
         return wide_directory(strtoul(argv[2], NULL, 10));
-    if (argc == 2)
+    if (argc == 3 && strcmp(argv[2], "--parallel") == 0) {
+        if (strcmp(argv[1], "native"))
+            expect_linux_transport(argv[1]);
+        parallel_reads();
+    } else if (argc == 2) {
         expect_linux_transport(argv[1]);
+    }
     expect_stat(AT_FDCWD, "/subject", 0, 3, S_IFREG | 0644);
     expect_stat(AT_FDCWD, "/link", AT_SYMLINK_NOFOLLOW, 7, S_IFLNK | 0777);
     expect_stat(AT_FDCWD, "/link", 0, 3, S_IFREG | 0644);

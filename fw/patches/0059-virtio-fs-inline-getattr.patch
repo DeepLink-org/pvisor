@@ -9,15 +9,16 @@ still armed. Never retry the request or send a second kick.
 diff --git a/drivers/virtio/virtio_mmio.c b/drivers/virtio/virtio_mmio.c
 --- a/drivers/virtio/virtio_mmio.c
 +++ b/drivers/virtio/virtio_mmio.c
-@@ -81,6 +81,7 @@
+@@ -81,6 +81,8 @@
  
  #define PVISOR_VENDOR_ID		0x73695670 /* "pVis", little endian */
  #define PVISOR_FS_F_IRQ_READ_ACK		22
 +#define PVISOR_FS_F_INLINE_METADATA	23
++#define PVISOR_FS_F_SMP_INLINE_GETATTR	25
  #define PVISOR_FS_IRQ_TAKE		0x1fc
  
  #define to_virtio_mmio_device(_plat_dev) \
-@@ -142,10 +143,17 @@ static int vm_finalize_features(struct virtio_device *vdev)
+@@ -142,10 +144,23 @@ static int vm_finalize_features(struct virtio_device *vdev)
  	}
  
  	if (vm_dev->pvisor_fs_mmio) {
@@ -29,14 +30,20 @@ diff --git a/drivers/virtio/virtio_mmio.c b/drivers/virtio/virtio_mmio.c
  		else
  			__virtio_clear_bit(vdev, PVISOR_FS_F_IRQ_READ_ACK);
 +		if ((offered & BIT_ULL(PVISOR_FS_F_INLINE_METADATA)) &&
-+		    !__virtio_test_bit(vdev, VIRTIO_F_NOTIFICATION_DATA))
++		    !__virtio_test_bit(vdev, VIRTIO_F_NOTIFICATION_DATA)) {
 +			__virtio_set_bit(vdev, PVISOR_FS_F_INLINE_METADATA);
-+		else
++			if (offered & BIT_ULL(PVISOR_FS_F_SMP_INLINE_GETATTR))
++				__virtio_set_bit(vdev, PVISOR_FS_F_SMP_INLINE_GETATTR);
++			else
++				__virtio_clear_bit(vdev, PVISOR_FS_F_SMP_INLINE_GETATTR);
++		} else {
 +			__virtio_clear_bit(vdev, PVISOR_FS_F_INLINE_METADATA);
++			__virtio_clear_bit(vdev, PVISOR_FS_F_SMP_INLINE_GETATTR);
++		}
  	}
  
  	writel(1, vm_dev->base + VIRTIO_MMIO_DRIVER_FEATURES_SEL);
-@@ -314,6 +322,19 @@ static bool vm_notify(struct virtqueue *vq)
+@@ -314,6 +329,21 @@ static bool vm_notify(struct virtqueue *vq)
  	return true;
  }
  
@@ -46,6 +53,8 @@ diff --git a/drivers/virtio/virtio_mmio.c b/drivers/virtio/virtio_mmio.c
 +
 +	if (!vm_dev->pvisor_fs_mmio ||
 +	    !__virtio_test_bit(vq->vdev, PVISOR_FS_F_INLINE_METADATA) ||
++	    (num_online_cpus() != 1 &&
++	     !__virtio_test_bit(vq->vdev, PVISOR_FS_F_SMP_INLINE_GETATTR)) ||
 +	    virtqueue_is_broken(vq))
 +		return false;
 +
@@ -56,7 +65,7 @@ diff --git a/drivers/virtio/virtio_mmio.c b/drivers/virtio/virtio_mmio.c
  static bool vm_notify_with_data(struct virtqueue *vq)
  {
  	struct virtio_mmio_device *vm_dev = to_virtio_mmio_device(vq->vdev);
-@@ -621,6 +642,7 @@ static const struct virtio_config_ops virtio_mmio_config_ops = {
+@@ -621,6 +650,7 @@ static const struct virtio_config_ops virtio_mmio_config_ops = {
  	.bus_name	= vm_bus_name,
  	.get_shm_region = vm_get_shm_region,
  	.synchronize_cbs = vm_synchronize_cbs,
@@ -84,7 +93,7 @@ diff --git a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
 +	    req->in.h.opcode == FUSE_GETATTR &&
 +	    !test_bit(FR_BACKGROUND, &req->flags) &&
 +	    !test_bit(FR_ASYNC, &req->flags) && !req->args->may_block &&
-+	    num_online_cpus() == 1 && vq->vdev->config->pvisor_notify_metadata &&
++	    vq->vdev->config->pvisor_notify_metadata &&
 +	    vq->vdev->config->pvisor_notify_metadata(vq)) {
 +		/* Sole request; the IRQ callback schedules work taking this lock. */
 +		notify = false;

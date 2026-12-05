@@ -34,6 +34,7 @@ pub(crate) const MAX_DMA_BUFS_PER_REQUEST: usize = 64;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SubmitMode {
     Interrupt,
+    InlineGetattr,
     InlineMetadata,
     Handoff,
     Auto {
@@ -154,6 +155,7 @@ impl FsRequestQueue {
             let eligible = alone && (metadata || opcode == FuseOpcode::Write);
             let (inline_metadata, poll) = match self.mode {
                 SubmitMode::Interrupt => (false, false),
+                SubmitMode::InlineGetattr => (opcode == FuseOpcode::Getattr, false),
                 SubmitMode::InlineMetadata => (true, false),
                 SubmitMode::Handoff => (false, eligible),
                 SubmitMode::Auto {

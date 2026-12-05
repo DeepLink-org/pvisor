@@ -3,7 +3,7 @@
 use super::*;
 use crate::env::fs::QueueHandoff;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, Weak};
+use std::sync::{Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const STEAL_DELAY: Duration = Duration::from_millis(2);
@@ -66,17 +66,28 @@ struct Runtime {
 }
 
 #[derive(Clone, Default)]
-pub(in crate::devices::virtio::fs) struct InlineDispatch(Arc<Mutex<Weak<Runtime>>>);
+pub(in crate::devices::virtio::fs) struct InlineDispatch(Arc<RwLock<Weak<Runtime>>>);
 
 impl InlineDispatch {
-    pub(in crate::devices::virtio::fs) fn try_metadata(&self, queue: usize) -> bool {
-        // Keep teardown from reclaiming the queues until this call publishes.
-        let Ok(registration) = self.0.try_lock() else {
+    pub(in crate::devices::virtio::fs) fn prepare(
+        &self,
+        queue: usize,
+        getattr_only: bool,
+    ) -> Option<impl FnOnce() -> bool + use<>> {
+        let generation = self.0.try_read().ok()?.clone();
+        let dispatch = self.clone();
+        Some(move || dispatch.try_metadata(&generation, queue, getattr_only))
+    }
+
+    fn try_metadata(&self, generation: &Weak<Runtime>, queue: usize, getattr_only: bool) -> bool {
+        // Teardown takes the writer after stopping admission and waits for publication.
+        let Ok(registration) = self.0.try_read() else {
             return false;
         };
-        registration
-            .upgrade()
-            .is_some_and(|runtime| runtime.try_metadata(queue))
+        registration.ptr_eq(generation)
+            && registration
+                .upgrade()
+                .is_some_and(|runtime| runtime.try_metadata(queue, getattr_only))
     }
 }
 
@@ -214,7 +225,7 @@ impl Runtime {
         }
     }
 
-    fn try_metadata(&self, queue: usize) -> bool {
+    fn try_metadata(&self, queue: usize, getattr_only: bool) -> bool {
         if !(REQ_INDEX..self.lanes.len()).contains(&queue) {
             return false;
         }
@@ -242,7 +253,8 @@ impl Runtime {
             ring.undo_pop();
             return false;
         };
-        if !matches!(header.opcode, x if x == Opcode::Lookup as u32 || x == Opcode::Getattr as u32)
+        if header.opcode != Opcode::Getattr as u32
+            && (getattr_only || header.opcode != Opcode::Lookup as u32)
         {
             ring.undo_pop();
             return false;
@@ -432,7 +444,7 @@ pub(super) fn serve(
         profile,
     });
     if let Some(dispatch) = inline_dispatch {
-        *dispatch.0.lock().unwrap() = Arc::downgrade(&runtime);
+        *dispatch.0.write().unwrap() = Arc::downgrade(&runtime);
     }
     let epoll = Epoll::new().unwrap();
     epoll
@@ -521,7 +533,7 @@ pub(super) fn serve(
         thread.join().unwrap_or_else(|_| std::process::abort());
     }
     if let Some(dispatch) = inline_dispatch {
-        *dispatch.0.lock().unwrap() = Weak::new();
+        *dispatch.0.write().unwrap() = Weak::new();
     }
     // Every accepted request has executed and published before queue ownership
     // returns to the frozen device. Pending guest descriptors stay in the ring.
@@ -596,22 +608,28 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::lookup(Opcode::Lookup, true)]
-    #[case::getattr(Opcode::Getattr, true)]
-    #[case::read(Opcode::Read, false)]
-    #[case::write(Opcode::Write, false)]
-    fn inline_metadata_claims_only_metadata(#[case] opcode: Opcode, #[case] inline: bool) {
+    #[case::lookup(Opcode::Lookup, false, true)]
+    #[case::smp_lookup(Opcode::Lookup, true, false)]
+    #[case::getattr(Opcode::Getattr, false, true)]
+    #[case::smp_getattr(Opcode::Getattr, true, true)]
+    #[case::read(Opcode::Read, false, false)]
+    #[case::write(Opcode::Write, true, false)]
+    fn inline_metadata_claims_only_metadata(
+        #[case] opcode: Opcode,
+        #[case] getattr_only: bool,
+        #[case] inline: bool,
+    ) {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let high = VirtQueue::new(GuestAddress(0), &mem, 8);
         let first = VirtQueue::new(GuestAddress(0x400), &mem, 8);
         fill(&first, &mem, 0x4000, &[opcode]);
         let runtime = runtime(mem.clone(), vec![high.create_queue(), first.create_queue()]);
 
-        assert!(!runtime.try_metadata(HPQ_INDEX));
-        assert_eq!(runtime.try_metadata(REQ_INDEX), inline);
+        assert!(!runtime.try_metadata(HPQ_INDEX, getattr_only));
+        assert_eq!(runtime.try_metadata(REQ_INDEX, getattr_only), inline);
         assert_eq!(first.used.idx.get(), u16::from(inline));
         if inline {
-            assert!(!runtime.try_metadata(REQ_INDEX));
+            assert!(!runtime.try_metadata(REQ_INDEX, getattr_only));
         } else {
             let request = runtime.take(REQ_INDEX, REQ_INDEX).unwrap();
             assert_eq!(request.index, 0);
@@ -631,7 +649,7 @@ mod tests {
         let lane = &runtime.lanes[REQ_INDEX];
 
         lane.busy.store(busy, Ordering::Release);
-        assert!(!runtime.try_metadata(REQ_INDEX));
+        assert!(!runtime.try_metadata(REQ_INDEX, true));
         assert_eq!(first.used.idx.get(), 0);
         lane.busy.store(false, Ordering::Release);
         let request = runtime.take(REQ_INDEX, REQ_INDEX).unwrap();
@@ -661,9 +679,9 @@ mod tests {
 
         // The guest submitted while kicks were suppressed, then retried via MMIO.
         first.avail.idx.set(2);
-        assert!(runtime.try_metadata(REQ_INDEX));
+        assert!(runtime.try_metadata(REQ_INDEX, false));
         assert_eq!(first.used.idx.get(), 2);
-        assert!(!runtime.try_metadata(REQ_INDEX));
+        assert!(!runtime.try_metadata(REQ_INDEX, false));
         assert!(runtime.take(REQ_INDEX, REQ_INDEX).is_none());
         assert_eq!(first.used.idx.get(), 2);
         assert_eq!(first.used.flags.get(), 0);
@@ -691,18 +709,44 @@ mod tests {
             ],
         );
         let blocked = runtime.take(1, 1).unwrap();
-        assert!(runtime.try_metadata(2));
+        assert!(runtime.try_metadata(2, true));
         assert_eq!(second.used.idx.get(), 1);
         std::thread::sleep(STEAL_DELAY);
         let stolen = runtime.take(2, 1).unwrap();
         runtime.publish(blocked, 16);
         runtime.lanes[1].busy.store(false, Ordering::Release);
-        assert!(!runtime.try_metadata(1));
+        assert!(!runtime.try_metadata(1, true));
         runtime.publish(stolen, 16);
-        assert!(runtime.try_metadata(1));
+        assert!(runtime.try_metadata(1, true));
         assert_eq!(first.used.idx.get(), 3);
         assert_eq!(first.used.flags.get(), 0);
-        assert!(!runtime.try_metadata(3));
+        assert!(!runtime.try_metadata(3, true));
+    }
+
+    #[rstest::rstest]
+    #[case::parallel_reader(false)]
+    #[case::stale_generation(true)]
+    fn prepared_inline_kick_uses_only_its_registered_runtime(#[case] stale: bool) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let high = VirtQueue::new(GuestAddress(0), &mem, 8);
+        let first = VirtQueue::new(GuestAddress(0x400), &mem, 8);
+        fill(&first, &mem, 0x4000, &[Opcode::Getattr]);
+        let current = Arc::new(runtime(
+            mem.clone(),
+            vec![high.create_queue(), first.create_queue()],
+        ));
+        let dispatch = InlineDispatch::default();
+        if !stale {
+            *dispatch.0.write().unwrap() = Arc::downgrade(&current);
+        }
+        let finish = dispatch.prepare(REQ_INDEX, true).unwrap();
+        if stale {
+            *dispatch.0.write().unwrap() = Arc::downgrade(&current);
+        }
+        let other_reader = dispatch.0.read().unwrap();
+        assert_eq!(finish(), !stale);
+        assert_eq!(first.used.idx.get(), u16::from(!stale));
+        drop(other_reader);
     }
 
     #[test]

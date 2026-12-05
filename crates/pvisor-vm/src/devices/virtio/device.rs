@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::{ActivateResult, InterruptTransport, Queue};
+use crate::devices::bus::WriteAction;
 use crate::devices::virtio::AsAny;
 use crate::utils::eventfd::EventFd;
 use vm_memory::GuestMemoryMmap;
@@ -113,9 +114,12 @@ pub enum DeviceSnapshotState {
 /// during activation, transferring ownership. After reset, the transport recreates queues
 /// from queue_config() for the next negotiation cycle.
 pub trait VirtioDevice: AsAny + Send {
-    /// `None` rejects the private notification; `Some(false)` wakes the
-    /// ordinary worker, and `Some(true)` means the request completed inline.
-    fn inline_queue_kick(&self, _queue: usize) -> Option<bool> {
+    /// Qualify the private kick under the transport lock. Finish it without the lock.
+    fn prepare_inline_queue_kick(
+        &self,
+        _queue: usize,
+        _event: &Arc<EventFd>,
+    ) -> Option<WriteAction> {
         None
     }
 

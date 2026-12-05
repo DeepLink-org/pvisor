@@ -250,7 +250,7 @@ impl VirtioTransport for VirtioMmioTransport {
                         offered & crate::transport::FS_QUEUE_HANDOFF
                     }
                 } else {
-                    0
+                    offered & crate::transport::FS_SMP_INLINE_GETATTR
                 }
         } else {
             0
