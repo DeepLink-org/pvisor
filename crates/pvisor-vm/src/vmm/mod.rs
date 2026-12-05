@@ -658,7 +658,11 @@ impl Vmm {
     }
 
     /// Starts the microVM vcpus.
-    pub fn start_vcpus(&mut self, mut vcpus: Vec<Vcpu>) -> Result<()> {
+    pub fn start_vcpus(
+        &mut self,
+        mut vcpus: Vec<Vcpu>,
+        #[cfg(target_os = "linux")] sched_ext_generation: Option<u64>,
+    ) -> Result<()> {
         let vcpu_count = vcpus.len();
         self.vcpu_observation = Arc::new(crate::vcpu_observation::Collector::new(vcpu_count));
 
@@ -674,8 +678,11 @@ impl Vmm {
             }
             vcpu.set_mmio_bus(self.mmio_device_manager.bus.clone());
 
-            self.vcpus_handles
-                .push(vcpu.start_threaded().map_err(Error::VcpuHandle)?);
+            let handle = vcpu.start_threaded(
+                #[cfg(target_os = "linux")]
+                sched_ext_generation,
+            );
+            self.vcpus_handles.push(handle.map_err(Error::VcpuHandle)?);
         }
 
         // Keep every fresh or restored CPU parked until its owner releases it.

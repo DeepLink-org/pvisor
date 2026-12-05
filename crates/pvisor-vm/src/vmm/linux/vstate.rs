@@ -988,7 +988,6 @@ type VcpuCell = Cell<Option<*mut Vcpu>>;
 
 /// A wrapper around creating and using a kvm-based VCPU.
 pub struct Vcpu {
-    pub(crate) sched_ext_generation: Option<u64>,
     pub(crate) idle: Option<std::sync::Arc<crate::guest_idle::IdleGate>>,
     pub(crate) observation: Option<std::sync::Arc<crate::vcpu_observation::Collector>>,
     fd: VcpuFd,
@@ -1167,7 +1166,6 @@ impl Vcpu {
         // Initially the cpuid per vCPU is the one supported by this VM.
         Ok(Vcpu {
             fd: kvm_vcpu,
-            sched_ext_generation: None,
             observation: None,
             idle: None,
             id,
@@ -1211,7 +1209,6 @@ impl Vcpu {
             mmio_bus: None,
             exit_evt,
             mpidr: 0,
-            sched_ext_generation: None,
             event_receiver,
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
@@ -1234,7 +1231,6 @@ impl Vcpu {
         let (response_sender, response_receiver) = unbounded();
 
         Ok(Vcpu {
-            sched_ext_generation: None,
             fd: kvm_vcpu,
             observation: None,
             idle: None,
@@ -1425,15 +1421,14 @@ impl Vcpu {
 
     /// Moves the vcpu to its own thread and constructs a VcpuHandle.
     /// The handle can be used to control the remote vcpu.
-    pub fn start_threaded(mut self) -> Result<VcpuHandle> {
+    pub fn start_threaded(mut self, sched_ext_generation: Option<u64>) -> Result<VcpuHandle> {
         let event_sender = self.event_sender.take().unwrap();
         let response_receiver = self.response_receiver.take().unwrap();
         let (init_tls_sender, init_tls_receiver) = unbounded();
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
             .spawn(move || {
-                if let Err(error) = self
-                    .sched_ext_generation
+                if let Err(error) = sched_ext_generation
                     .map(crate::sched_ext::enroll_current)
                     .transpose()
                 {
@@ -2245,10 +2240,9 @@ mod tests {
 
     #[test]
     fn stale_scheduler_prevents_vcpu_start_ack() {
-        let (_vm, mut vcpu, _memory) = setup_vcpu(0x1000);
-        vcpu.sched_ext_generation = Some(u64::MAX);
+        let (_vm, vcpu, _memory) = setup_vcpu(0x1000);
         assert!(matches!(
-            vcpu.start_threaded(),
+            vcpu.start_threaded(Some(u64::MAX)),
             Err(Error::VcpuScheduling(_))
         ));
     }
@@ -2257,7 +2251,7 @@ mod tests {
     fn owner_drop_joins_vcpu_before_first_resume() {
         Vcpu::register_kick_signal_handler();
         let (_vm, vcpu, _memory) = setup_vcpu(0x1000);
-        let handle = vcpu.start_threaded().unwrap();
+        let handle = vcpu.start_threaded(None).unwrap();
         // The initial paused recv must wake on owner disconnection, without a
         // resume or a test-only Drop implementation.
         drop(handle);
@@ -2323,7 +2317,7 @@ mod tests {
         for mut vcpu in vcpus {
             assert!(idle.parked_cpu(vcpu.id));
             vcpu.idle = Some(idle.clone());
-            let handle = vcpu.start_threaded().unwrap();
+            let handle = vcpu.start_threaded(None).unwrap();
             handle.send_event(VcpuEvent::Resume).unwrap();
             assert_eq!(
                 handle
